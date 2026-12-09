@@ -1,5 +1,17 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { join } from "node:path";
+
+import {
+  detectModulePresence,
+  listOpumCommandsOnPath,
+  planLaunch,
+  resolveLauncherCommand,
+  type DetectedCommand,
+  type ResolvedCommand,
+} from "./launcher/presence.js";
+import { KNOWN_MODULES } from "./modules/known-modules.js";
 
 /**
  * The streams the CLI writes through. Injecting them keeps the command
@@ -9,6 +21,29 @@ import { join } from "node:path";
 export interface CliIo {
   stdout: { write(chunk: string): void };
   stderr: { write(chunk: string): void };
+}
+
+/**
+ * The child-process and signal seam, injectable so dispatch, stdio and
+ * exit-code passthrough are testable without spawning a real command. The bin
+ * uses {@link defaultDeps}; tests supply fakes. Presence-detection intent lives
+ * in `./launcher/presence.ts` (the ONE seam for open point 7); this object just
+ * threads it, plus the exec and signal behaviour, through `main`.
+ */
+export interface LauncherDeps {
+  /** Strict `opum-<name>` lookup for dispatch (never a legacy exec). */
+  resolve(name: string): ResolvedCommand | null;
+  /** Presence detection with the legacy-alias fallback, for the bare listing. */
+  detect(name: string): DetectedCommand | null;
+  /** Every `opum-*` command on PATH. */
+  list(): readonly ResolvedCommand[];
+  /** Run the module, inheriting the standard streams; report how it ended. */
+  run(path: string, args: readonly string[]): {
+    status: number | null;
+    signal: NodeJS.Signals | null;
+  };
+  /** Re-raise a signal on this process; returns the 128+N fallback if it cannot terminate. */
+  rethrowSignal(signal: NodeJS.Signals): number;
 }
 
 const USAGE = `Usage: opum <command> [options]
@@ -32,18 +67,62 @@ export function packageVersion(): string {
   return manifest.version;
 }
 
+const defaultDeps: LauncherDeps = {
+  resolve: (name) => resolveLauncherCommand(name),
+  detect: (name) => detectModulePresence(name),
+  list: () => listOpumCommandsOnPath(),
+  run: (path, args) => {
+    // planLaunch resolves Windows `.cmd` shims to their JS entry (no cmd.exe),
+    // falls back to escaped cmd.exe for an unresolvable batch file, and passes
+    // a POSIX command or Windows executable straight through. `shell` is never
+    // set, so an argument can never be interpreted by a shell (OCORE-5 (b)).
+    const plan = planLaunch(path, args);
+    const result = spawnSync(plan.file, [...plan.argv], {
+      stdio: "inherit",
+      windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
+    });
+    return { status: result.status, signal: result.signal };
+  },
+  rethrowSignal: (signal) => rethrowSignal(signal),
+};
+
 /**
- * Runs one `opum` invocation and returns its exit code. The launcher dispatch,
- * the installer commands and the module listing land in OCORE-5 and OCORE-6;
- * this skeleton exists so the package, the Node bin and CI can be proved first.
+ * Re-raise `signal` on this process, returning the 128+N convention where the
+ * re-raise cannot happen — Windows, where POSIX signals do not exist and
+ * process.kill cannot deliver one (OCORE-5 Q2 A). `kill` is injectable so the
+ * fallback is testable without terminating the test runner; on POSIX the
+ * default kill ends this process before the return is reached.
+ */
+export function rethrowSignal(
+  signal: NodeJS.Signals,
+  kill: (pid: number, signal: NodeJS.Signals) => void = (pid, sig) =>
+    process.kill(pid, sig),
+): number {
+  try {
+    kill(process.pid, signal);
+  } catch {
+    // Re-raising is not possible on this platform (Windows); fall through.
+  }
+  const number =
+    (osConstants.signals as Record<string, number | undefined>)[signal] ?? 15;
+  return 128 + number;
+}
+
+/**
+ * Runs one `opum` invocation and returns its exit code. Reserved subcommands
+ * (`list`, `add`, `update`, `remove`) are Core's and are never dispatched; every
+ * other name runs `opum-<name>` from PATH, passing argv, the standard streams
+ * and the exit code through unchanged (ADR section 2).
  */
 export function main(
   argv: readonly string[],
   io: CliIo = { stdout: process.stdout, stderr: process.stderr },
+  deps: LauncherDeps = defaultDeps,
 ): number {
-  const command = argv[0];
+  const [command, ...rest] = argv;
   switch (command) {
     case undefined:
+      return listModules(io, deps);
     case "--help":
     case "-h":
       io.stdout.write(USAGE);
@@ -53,15 +132,66 @@ export function main(
       io.stdout.write(`${packageVersion()}\n`);
       return 0;
     case "list":
-      io.stdout.write("no modules installed\n");
-      return 0;
+      return listModules(io, deps);
     case "add":
     case "update":
     case "remove":
       io.stderr.write(`opum: '${command}' is not implemented in this build yet\n`);
       return 2;
     default:
-      io.stderr.write(`opum: unknown command '${command}'\n\n${USAGE}`);
-      return 2;
+      return dispatch(command, rest, io, deps);
   }
+}
+
+function dispatch(
+  name: string,
+  args: readonly string[],
+  io: CliIo,
+  deps: LauncherDeps,
+): number {
+  const resolved = deps.resolve(name);
+  if (!resolved) {
+    io.stderr.write(
+      `opum: no module '${name}' (looked for opum-${name} on PATH); run 'opum list' to see installed modules\n`,
+    );
+    return 1;
+  }
+  const { status, signal } = deps.run(resolved.path, args);
+  if (signal !== null) return deps.rethrowSignal(signal);
+  return status ?? 1;
+}
+
+/**
+ * The bare listing and `opum list`: the Core-known modules first, then any
+ * other `opum-*` command found on PATH under a separate heading (OCORE-5 AC3).
+ * A known module counts as installed when either its command or its legacy
+ * alias is on PATH (presence detection, never a version comparison).
+ */
+function listModules(io: CliIo, deps: LauncherDeps): number {
+  const installed = deps.list();
+  const knownCommands = new Set(KNOWN_MODULES.map((module) => module.command));
+  const lines: string[] = ["Opum modules:"];
+
+  for (const module of KNOWN_MODULES) {
+    const detected = deps.detect(module.id);
+    if (!detected) {
+      lines.push(`  ${module.id} (${module.command})  not installed`);
+    } else if (detected.legacy) {
+      lines.push(
+        `  ${module.id} (${module.command})  ${detected.path} (legacy ${detected.command})`,
+      );
+    } else {
+      lines.push(`  ${module.id} (${module.command})  ${detected.path}`);
+    }
+  }
+
+  const other = installed.filter((entry) => !knownCommands.has(entry.command));
+  if (other.length > 0) {
+    lines.push("");
+    lines.push("Other opum-* commands on PATH:");
+    for (const entry of other) lines.push(`  ${entry.command}  ${entry.path}`);
+  }
+
+  io.stdout.write(`${lines.join("\n")}\n`);
+  return 0;
 }

@@ -77,6 +77,11 @@ jobs:
       - name: list on a fresh install
         run: node bin/opum.cjs list
         shell: bash
+      - name: launcher dispatch, stdio and exit passthrough (this OS)
+        run: bun test test/launcher-dispatch.test.ts
+        shell: bash
+        env:
+          OPUM_LAUNCHER_INTEGRATION: "1"
 
   package-content:
     name: package content

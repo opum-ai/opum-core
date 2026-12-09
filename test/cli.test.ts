@@ -2,7 +2,21 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { main, packageVersion, type CliIo } from "../src/cli.js";
+import {
+  main,
+  packageVersion,
+  rethrowSignal,
+  type CliIo,
+  type LauncherDeps,
+} from "../src/cli.js";
+import type { DetectedCommand, ResolvedCommand } from "../src/launcher/presence.js";
+
+/**
+ * OCORE-5: launcher behaviour with an injected child/signal seam, so dispatch,
+ * passthrough and reserved-command handling are tested without spawning a real
+ * command. The real stdio/exit/signal passthrough is proven on each OS by
+ * test/launcher-dispatch.test.ts under the node-smoke matrix.
+ */
 
 const root = join(__dirname, "..");
 
@@ -16,6 +30,47 @@ function memoryIo(): CliIo & { out: string; err: string } {
   return io;
 }
 
+interface Calls {
+  resolve: string[];
+  detect: string[];
+  run: { path: string; args: readonly string[] }[];
+  rethrow: NodeJS.Signals[];
+}
+
+function fakeDeps(
+  overrides: Partial<LauncherDeps> = {},
+): LauncherDeps & { calls: Calls } {
+  const calls: Calls = { resolve: [], detect: [], run: [], rethrow: [] };
+  const deps: LauncherDeps = {
+    resolve: (name) => {
+      calls.resolve.push(name);
+      return overrides.resolve ? overrides.resolve(name) : null;
+    },
+    detect: (name) => {
+      calls.detect.push(name);
+      return overrides.detect ? overrides.detect(name) : null;
+    },
+    list: overrides.list ?? (() => []),
+    run:
+      overrides.run ??
+      ((path, args) => {
+        calls.run.push({ path, args });
+        return { status: 0, signal: null };
+      }),
+    rethrowSignal:
+      overrides.rethrowSignal ??
+      ((signal) => {
+        calls.rethrow.push(signal);
+        return 143;
+      }),
+  };
+  return Object.assign(deps, { calls });
+}
+
+function resolved(command: string): ResolvedCommand {
+  return { command, path: `/fake/bin/${command}` };
+}
+
 test("packageVersion reads the version from package.json", () => {
   const manifest = JSON.parse(
     readFileSync(join(root, "package.json"), "utf8"),
@@ -23,39 +78,121 @@ test("packageVersion reads the version from package.json", () => {
   expect(packageVersion()).toBe(manifest.version);
 });
 
-test("bare opum and --help print the usage and exit 0", () => {
-  for (const argv of [[], ["--help"], ["-h"]]) {
+test("--help and -h print the usage and exit 0", () => {
+  for (const argv of [["--help"], ["-h"]]) {
     const io = memoryIo();
-    expect(main(argv, io)).toBe(0);
+    expect(main(argv, io, fakeDeps())).toBe(0);
     expect(io.out).toContain("Usage: opum");
     expect(io.err).toBe("");
   }
 });
 
-test("--version prints the package version and exits 0", () => {
-  const io = memoryIo();
-  expect(main(["--version"], io)).toBe(0);
-  expect(io.out).toBe(`${packageVersion()}\n`);
-});
-
-test("list exits 0 and names no modules on a fresh install", () => {
-  const io = memoryIo();
-  expect(main(["list"], io)).toBe(0);
-  expect(io.out).toContain("no modules installed");
-});
-
-test("an unimplemented installer command exits 2 and writes to stderr", () => {
-  for (const command of ["add", "update", "remove"]) {
+test("--version and -v print the package version and exit 0", () => {
+  for (const argv of [["--version"], ["-v"]]) {
     const io = memoryIo();
-    expect(main([command], io)).toBe(2);
-    expect(io.err).toContain("not implemented");
-    expect(io.out).toBe("");
+    expect(main(argv, io, fakeDeps())).toBe(0);
+    expect(io.out).toBe(`${packageVersion()}\n`);
   }
 });
 
-test("an unknown command exits 2 and prints the usage to stderr", () => {
+test("bare opum and list print Core-known modules and other opum-* under a separate heading", () => {
+  for (const argv of [[], ["list"]]) {
+    const io = memoryIo();
+    const deps = fakeDeps({
+      detect: (name) =>
+        name === "tasks"
+          ? ({ command: "opum-tasks", path: "/bin/opum-tasks", legacy: false } satisfies DetectedCommand)
+          : null,
+      list: () => [resolved("opum-foo")],
+    });
+    expect(main(argv, io, deps)).toBe(0);
+    expect(io.out).toContain("Opum modules:");
+    expect(io.out).toContain("tasks (opum-tasks)  /bin/opum-tasks");
+    expect(io.out).toContain("context (opum-context)  not installed");
+    expect(io.out).toContain("Other opum-* commands on PATH:");
+    expect(io.out).toContain("opum-foo  /fake/bin/opum-foo");
+    // The listing never dispatches.
+    expect(deps.calls.resolve).toEqual([]);
+  }
+});
+
+test("a known module installed only via its legacy alias is reported as such", () => {
   const io = memoryIo();
-  expect(main(["nonsense"], io)).toBe(2);
-  expect(io.err).toContain("unknown command 'nonsense'");
-  expect(io.err).toContain("Usage: opum");
+  const deps = fakeDeps({
+    detect: (name) =>
+      name === "tasks"
+        ? ({ command: "quest", path: "/bin/quest", legacy: true } satisfies DetectedCommand)
+        : null,
+  });
+  expect(main(["list"], io, deps)).toBe(0);
+  expect(io.out).toContain("tasks (opum-tasks)  /bin/quest (legacy quest)");
+});
+
+test("add, update and remove are Core's and are never dispatched", () => {
+  for (const command of ["add", "update", "remove"]) {
+    const io = memoryIo();
+    const deps = fakeDeps();
+    expect(main([command, "x"], io, deps)).toBe(2);
+    expect(io.err).toContain("not implemented");
+    expect(deps.calls.resolve).toEqual([]);
+  }
+});
+
+test("an unknown name exits non-zero naming opum list and never runs a command", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({ resolve: () => null });
+  expect(main(["nope"], io, deps)).toBe(1);
+  expect(io.err).toContain("opum list");
+  expect(io.err).toContain("opum-nope");
+  expect(deps.calls.run).toEqual([]);
+});
+
+test("dispatch runs opum-<name> with the remaining argv and passes the exit code through", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    resolve: () => resolved("opum-greet"),
+    run: (path, args) => {
+      expect(path).toBe("/fake/bin/opum-greet");
+      expect(args).toEqual(["a", "b"]);
+      return { status: 7, signal: null };
+    },
+  });
+  expect(main(["greet", "a", "b"], io, deps)).toBe(7);
+});
+
+test("a child killed by a signal is re-raised through rethrowSignal", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    resolve: () => resolved("opum-x"),
+    run: () => ({ status: null, signal: "SIGTERM" }),
+    rethrowSignal: (signal) => {
+      expect(signal).toBe("SIGTERM");
+      return 143;
+    },
+  });
+  expect(main(["x"], io, deps)).toBe(143);
+});
+
+test("a signal death with re-raising unavailable falls back to exit 128+N", () => {
+  // The Windows fallback (OCORE-5 Q2 A), exercised on every OS: the child dies
+  // by SIGTERM, re-raising it is impossible (kill throws), so the launcher must
+  // exit 128+15 = 143. Uses the REAL rethrowSignal with kill stubbed to throw so
+  // the test runner is never signalled.
+  const io = memoryIo();
+  const deps = fakeDeps({
+    resolve: () => resolved("opum-x"),
+    run: () => ({ status: null, signal: "SIGTERM" }),
+    rethrowSignal: (signal) =>
+      rethrowSignal(signal, () => {
+        throw new Error("re-raising is unavailable on this platform");
+      }),
+  });
+  expect(main(["x"], io, deps)).toBe(143);
+});
+
+test("a non-opum name is looked up as opum-<name> only (never a bare command)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({ resolve: () => resolved("opum-control") });
+  main(["control"], io, deps);
+  expect(deps.calls.resolve).toEqual(["control"]);
 });
