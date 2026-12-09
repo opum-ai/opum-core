@@ -18,9 +18,11 @@ coverage/
 .claude/handovers/
 .claude/sessions/
 .claude/.session-id
-# Agent worktrees and local permission overrides are machine-local.
+# Agent worktrees are machine-local.
 .claude/worktrees/
-.claude/settings.json
+# .claude/settings.json IS committed: it supplies OPUM_HOOK_ACTOR and
+# OPUM_HOOK_ACCOUNTABLE_HUMAN, without which the opum-workflow flush hook
+# silently writes nothing to the tracker. Only the local override is ignored.
 .claude/settings.local.json
 
 # .quest/ is committed and tracked — never gitignore it.

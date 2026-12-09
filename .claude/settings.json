@@ -1,0 +1,6 @@
+{
+  "env": {
+    "OPUM_HOOK_ACTOR": "opum-core",
+    "OPUM_HOOK_ACCOUNTABLE_HUMAN": "jdnewhouse"
+  }
+}
