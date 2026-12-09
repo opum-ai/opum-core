@@ -54,6 +54,20 @@ function writeStubJs(dir: string): void {
   writeFileSync(join(dir, "stub.js"), STUB_JS);
 }
 
+/** A fake `npm` program that answers detection/view and records the install argv. */
+const NPM_STUB_JS = `"use strict";
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "root" && args[1] === "-g") { process.stdout.write((process.env.OPUM_PM_PREFIX || "") + "\\n"); process.exit(0); }
+if (args[0] === "view") { process.stdout.write((process.env.OPUM_PM_LATEST || "0.0.0") + "\\n"); process.exit(0); }
+if (args[0] === "install" || args[0] === "add") { fs.writeFileSync(process.env.OPUM_PM_OUT, JSON.stringify(args)); process.exit(0); }
+process.exit(0);
+`;
+
+function writeNpmStub(dir: string): void {
+  writeFileSync(join(dir, "npm-stub.js"), NPM_STUB_JS);
+}
+
 /** A faithful modern npm/cmd-shim `.cmd` wrapping `stub.js` (condition (b), option (a)). */
 function npmShim(target: string): string {
   return [
@@ -79,7 +93,11 @@ function npmShim(target: string): string {
 }
 
 function writeWindowsShim(dir: string, name: string): void {
-  writeFileSync(join(dir, `${name}.cmd`), npmShim("stub.js"));
+  writeWindowsShimTo(dir, name, "stub.js");
+}
+
+function writeWindowsShimTo(dir: string, name: string, target: string): void {
+  writeFileSync(join(dir, `${name}.cmd`), npmShim(target));
 }
 
 /** A `.cmd` that forwards `%*` to node but is NOT a resolvable node shim (condition (b), option (b)). */
@@ -296,4 +314,32 @@ runTest("Windows raw .cmd (option b): escaped argv cannot inject", () => {
   expect(recorded).toContain("a b");
   expect(recorded).toContain("%PATH%");
   expect(recorded).toContain("%~dp0");
+});
+
+runTest("Windows opum add reaches the package manager through the shell-free path", () => {
+  // Cross-platform invariant: a POSIX manager executable is never shelled.
+  expect(planLaunch("/usr/bin/npm", ["root", "-g"], { platform: "linux" }).file).toBe(
+    "/usr/bin/npm",
+  );
+  if (!isWindows) return;
+
+  const dir = fixtureDir();
+  writeNpmStub(dir);
+  // A real npm-style .cmd shim: if the installer spawned it through a shell,
+  // the metachar-free argv would still work, but it would go through cmd.exe;
+  // planLaunch instead resolves it to node npm-stub.js with no shell at all.
+  writeWindowsShimTo(dir, "npm", "npm-stub.js");
+  const out = join(dir, "pm-args.json");
+  const result = runBin(dir, ["add", "tasks"], {
+    OPUM_PM_OUT: out,
+    OPUM_PM_PREFIX: join(dir, "global", "node_modules"),
+    OPUM_PM_LATEST: "9.9.9",
+  });
+  expect(result.status).toBe(0);
+  expect(JSON.parse(readFileSync(out, "utf8"))).toEqual([
+    "install",
+    "-g",
+    "--ignore-scripts",
+    "@opum-ai/tasks@9.9.9",
+  ]);
 });

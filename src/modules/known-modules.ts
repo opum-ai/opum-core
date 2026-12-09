@@ -15,9 +15,29 @@ export interface KnownModule {
   readonly command: string;
   /** The pre-rebrand command, tried when `command` is not found on PATH. */
   readonly legacyCommand?: string;
+  /** The published package `opum add` installs. */
+  readonly packageName: string;
+  /**
+   * The version-line group: modules with the same `pair` move to one exact
+   * version together under `opum update` (DEC-330 D2 A). Context and Tasks
+   * share one version line and release as a pair.
+   */
+  readonly pair: string;
 }
 
 export const KNOWN_MODULES: readonly KnownModule[] = Object.freeze([
-  Object.freeze({ id: "context", command: "opum-context", legacyCommand: "lore" }),
-  Object.freeze({ id: "tasks", command: "opum-tasks", legacyCommand: "quest" }),
+  Object.freeze({
+    id: "context",
+    command: "opum-context",
+    legacyCommand: "lore",
+    packageName: "@opum-ai/context",
+    pair: "context-tasks",
+  }),
+  Object.freeze({
+    id: "tasks",
+    command: "opum-tasks",
+    legacyCommand: "quest",
+    packageName: "@opum-ai/tasks",
+    pair: "context-tasks",
+  }),
 ]);

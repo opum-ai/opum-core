@@ -26,9 +26,9 @@ import { KNOWN_MODULES } from "../modules/known-modules.js";
 
 /** The environment a lookup reads; injectable so tests never touch the real one. */
 export interface PresenceEnv {
-  readonly path?: string;
-  readonly pathExt?: string;
-  readonly platform?: NodeJS.Platform;
+  readonly path?: string | undefined;
+  readonly pathExt?: string | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
 }
 
 /** A command found on PATH. */
@@ -247,10 +247,32 @@ export function escapeForCmdShim(file: string, args: readonly string[]): string 
 
 /** The environment {@link planLaunch} reads: presence env plus the shell/node it may use. */
 export interface LaunchEnv extends PresenceEnv {
-  /** cmd.exe to use for the fallback; defaults to ComSpec then "cmd.exe". */
-  readonly comspec?: string;
+  /** cmd.exe to use for the fallback; defaults to ComSpec then System32. */
+  readonly comspec?: string | undefined;
+  /** Windows directory root for the absolute cmd.exe default. */
+  readonly systemRoot?: string | undefined;
   /** Node binary for a resolved shim; defaults to the running node. */
-  readonly execPath?: string;
+  readonly execPath?: string | undefined;
+}
+
+/** The environment that decides which cmd.exe the fallback runs. */
+export interface CmdEnv {
+  readonly comspec?: string | undefined;
+  readonly systemRoot?: string | undefined;
+  readonly windir?: string | undefined;
+}
+
+/**
+ * The cmd.exe to run for the escaping fallback. Prefers an explicit ComSpec,
+ * otherwise the absolute `<SystemRoot>\System32\cmd.exe`. It NEVER returns a
+ * bare `cmd.exe`: Windows process search resolves that against the current
+ * directory, so a checked-out repository could plant one (OCORE-13, from
+ * opum-doc's review of opum-ai/opum-core#8).
+ */
+export function resolveComspec(env: CmdEnv = {}): string {
+  if (env.comspec) return env.comspec;
+  const root = env.systemRoot || env.windir || "C:\\Windows";
+  return win32.join(root, "System32", "cmd.exe");
 }
 
 /**
@@ -271,7 +293,11 @@ export function planLaunch(
   if (entry !== null && existsSync(entry))
     return { file: env.execPath ?? process.execPath, argv: [entry, ...args] };
 
-  const comspec = env.comspec ?? process.env.ComSpec ?? "cmd.exe";
+  const comspec = resolveComspec({
+    comspec: env.comspec ?? process.env.ComSpec,
+    systemRoot: env.systemRoot ?? process.env.SystemRoot,
+    windir: process.env.windir,
+  });
   return {
     file: comspec,
     argv: ["/d", "/s", "/c", `"${escapeForCmdShim(commandPath, args)}"`],

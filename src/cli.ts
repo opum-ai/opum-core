@@ -11,6 +11,13 @@ import {
   type DetectedCommand,
   type ResolvedCommand,
 } from "./launcher/presence.js";
+import {
+  addModule,
+  listInstalled,
+  realInstallerDeps,
+  updateAll,
+  type InstallerDeps,
+} from "./installer/install.js";
 import { KNOWN_MODULES } from "./modules/known-modules.js";
 
 /**
@@ -109,6 +116,15 @@ export function rethrowSignal(
 }
 
 /**
+ * The real installer seam: `packageRoot` is the directory containing `dist/`
+ * (this file compiles to `dist/cli.js`), which detection matches against each
+ * package manager's global prefix (DEC-330 D3 A).
+ */
+const defaultInstallerDeps: InstallerDeps = realInstallerDeps({
+  packageRoot: join(__dirname, ".."),
+});
+
+/**
  * Runs one `opum` invocation and returns its exit code. Reserved subcommands
  * (`list`, `add`, `update`, `remove`) are Core's and are never dispatched; every
  * other name runs `opum-<name>` from PATH, passing argv, the standard streams
@@ -118,6 +134,7 @@ export function main(
   argv: readonly string[],
   io: CliIo = { stdout: process.stdout, stderr: process.stderr },
   deps: LauncherDeps = defaultDeps,
+  installer: InstallerDeps = defaultInstallerDeps,
 ): number {
   const [command, ...rest] = argv;
   switch (command) {
@@ -132,11 +149,21 @@ export function main(
       io.stdout.write(`${packageVersion()}\n`);
       return 0;
     case "list":
-      return listModules(io, deps);
-    case "add":
+      return listInstalled(io, installer);
+    case "add": {
+      const [id, ...extra] = rest;
+      if (id === undefined || extra.length > 0) {
+        io.stderr.write("opum: usage: opum add <module>\n");
+        return 2;
+      }
+      return addModule(id, io, installer);
+    }
     case "update":
+      return updateAll(io, installer);
     case "remove":
-      io.stderr.write(`opum: '${command}' is not implemented in this build yet\n`);
+      io.stderr.write(
+        "opum: 'remove' is not implemented in this build yet (post-1.0.0)\n",
+      );
       return 2;
     default:
       return dispatch(command, rest, io, deps);
