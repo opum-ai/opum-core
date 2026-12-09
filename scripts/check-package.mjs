@@ -1,0 +1,81 @@
+// OCORE-3: the package-content check. It asserts that the bytes `npm pack`
+// would publish are exactly the declared set and that the manifest carries the
+// fields the release needs. It writes and publishes nothing: `npm pack
+// --dry-run` builds the file list without producing a tarball, and
+// `--ignore-scripts` keeps a lifecycle hook from running.
+import { execFile as execFileCallback } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFile = promisify(execFileCallback);
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+
+/** Exactly the files the published package may contain. */
+export const EXPECTED_FILES = Object.freeze([
+  "LICENSE",
+  "README.md",
+  "bin/opum.cjs",
+  "dist/cli.d.ts",
+  "dist/cli.js",
+  "dist/index.d.ts",
+  "dist/index.js",
+  "package.json",
+]);
+
+function sorted(values) {
+  return [...values].sort();
+}
+
+export function assertFileList(files) {
+  const actual = sorted(files);
+  const expected = sorted(EXPECTED_FILES);
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(
+      `the package would contain ${JSON.stringify(actual)}, expected exactly ${JSON.stringify(expected)}`,
+    );
+  }
+}
+
+export function assertManifest(manifest) {
+  const checks = [
+    ["name", manifest.name, "@opum-ai/core"],
+    ["bin.opum", manifest.bin?.opum, "./bin/opum.cjs"],
+    ["engines.node", manifest.engines?.node, ">=22"],
+    ["publishConfig.access", manifest.publishConfig?.access, "public"],
+  ];
+  for (const [field, actual, expected] of checks)
+    if (actual !== expected)
+      throw new Error(
+        `${field} is ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
+      );
+}
+
+async function main() {
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  assertManifest(manifest);
+
+  const { stdout } = await execFile(
+    "npm",
+    ["pack", "--dry-run", "--ignore-scripts", "--json"],
+    { cwd: root, maxBuffer: 8 * 1024 * 1024 },
+  );
+  const parsed = JSON.parse(stdout);
+  const entries = Array.isArray(parsed) ? parsed : Object.values(parsed ?? {});
+  const entry = entries.find((candidate) => candidate?.name === manifest.name);
+  if (!entry?.files) throw new Error("npm pack reported no file list");
+  const files = entry.files.map((file) => file?.path);
+  assertFileList(files);
+
+  process.stdout.write(
+    `package content OK: ${sorted(files).join(", ")}\n`,
+  );
+  return 0;
+}
+
+if (
+  process.argv[1] &&
+  fileURLToPath(import.meta.url) === process.argv[1]
+)
+  process.exitCode = await main();
