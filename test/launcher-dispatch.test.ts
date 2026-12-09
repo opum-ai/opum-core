@@ -1,56 +1,193 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
+
+import {
+  parseNpmShimEntry,
+  planLaunch,
+} from "../src/launcher/presence.js";
 
 /**
- * OCORE-5 AC5: real dispatch, stdio and exit-code passthrough, proven on each
- * OS. It spawns the built `bin/opum.cjs` under Node against a fake PATH holding
- * a stub module, so it exercises the true spawn path (not the injected fakes in
- * test/cli.test.ts). It is GATED on OPUM_LAUNCHER_INTEGRATION=1, set only by the
- * node-smoke CI matrix (ubuntu/macos/windows); elsewhere it skips. Requires
- * `dist/` to be built, which the node-smoke job does before this step.
+ * OCORE-5 AC5: real dispatch, stdio, exit-code and signal passthrough, proven
+ * on each OS through the BUILT bin under plain Node (`node bin/opum.cjs ...`),
+ * not `main()` under bun — spawnSync and process.kill signal semantics differ
+ * between the two. It runs against a fake PATH holding a stub module, so it
+ * exercises the true spawn path (not the injected fakes in test/cli.test.ts).
+ *
+ * GATED on OPUM_LAUNCHER_INTEGRATION=1, set only by the node-smoke CI matrix
+ * (ubuntu/macos/windows). When the gate is set NOTHING here skips: every test
+ * runs and asserts a real per-OS outcome. Requires `dist/` to be built, which
+ * the node-smoke job does before this step.
  */
 
 const integration = process.env.OPUM_LAUNCHER_INTEGRATION === "1";
 const runTest = integration ? test : test.skip;
 const isWindows = process.platform === "win32";
-const separator = isWindows ? ";" : ":";
 const bin = join(__dirname, "..", "bin", "opum.cjs");
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
 
 function fixtureDir(): string {
   return mkdtempSync(join(tmpdir(), "opum-launcher-int-"));
 }
 
-/** A stub `opum-<name>` that echoes each argument on its own line and exits with `exitCode`. */
-function writeStub(dir: string, name: string, exitCode: number): void {
-  if (isWindows) {
-    writeFileSync(
-      join(dir, `${name}.cmd`),
-      `@echo off\r\nfor %%A in (%*) do echo %%~A\r\n@exit /b ${exitCode}\r\n`,
-    );
-    return;
-  }
+/** A Node program that records its argv to OPUM_STUB_OUT, echoes, and exits. */
+const STUB_JS = `"use strict";
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (process.env.OPUM_STUB_OUT) fs.writeFileSync(process.env.OPUM_STUB_OUT, JSON.stringify(args));
+if (process.env.OPUM_STUB_ECHO === "1") for (const a of args) process.stdout.write(a + "\\n");
+process.exitCode = Number(process.env.OPUM_STUB_CODE || "0");
+`;
+
+function writeStubJs(dir: string): void {
+  writeFileSync(join(dir, "stub.js"), STUB_JS);
+}
+
+/** A faithful modern npm/cmd-shim `.cmd` wrapping `stub.js` (condition (b), option (a)). */
+function npmShim(target: string): string {
+  return [
+    "@ECHO off",
+    "GOTO start",
+    ":find_dp0",
+    "SET dp0=%~dp0",
+    "EXIT /b",
+    ":start",
+    "SETLOCAL",
+    "CALL :find_dp0",
+    "",
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ") ELSE (",
+    '  SET "_prog=node"',
+    "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+    ")",
+    "",
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%~dp0${target}" %*`,
+    "",
+  ].join("\r\n");
+}
+
+function writeWindowsShim(dir: string, name: string): void {
+  writeFileSync(join(dir, `${name}.cmd`), npmShim("stub.js"));
+}
+
+/** A `.cmd` that forwards `%*` to node but is NOT a resolvable node shim (condition (b), option (b)). */
+function writeRawWindowsCmd(dir: string, name: string): void {
+  writeFileSync(join(dir, `${name}.cmd`), "@ECHO off\r\nnode %~dp0stub.js %*\r\n");
+}
+
+function writePosixScript(dir: string, name: string, body: string): void {
   const path = join(dir, name);
-  writeFileSync(
-    path,
-    `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done\nexit ${exitCode}\n`,
-  );
+  writeFileSync(path, `#!/bin/sh\n${body}\n`);
   chmodSync(path, 0o755);
 }
 
-function runBin(dir: string, args: string[]) {
+function runBin(
+  dir: string,
+  args: string[],
+  extraEnv: Record<string, string> = {},
+) {
   return spawnSync("node", [bin, ...args], {
-    env: { ...process.env, PATH: `${dir}${separator}${process.env.PATH ?? ""}` },
+    env: {
+      ...process.env,
+      PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
+      ...extraEnv,
+    },
     encoding: "utf8",
   });
 }
 
+/** Install an `opum-echo`-style module on `dir` for this OS, echoing argv and exiting `code`. */
+function installEchoModule(dir: string, name: string, code: number): Record<string, string> {
+  if (isWindows) {
+    writeStubJs(dir);
+    writeWindowsShim(dir, name);
+    return { OPUM_STUB_ECHO: "1", OPUM_STUB_CODE: String(code) };
+  }
+  // POSIX carries the exit code in the script itself.
+  const path = join(dir, name);
+  writeFileSync(
+    path,
+    `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done\nexit ${code}\n`,
+  );
+  chmodSync(path, 0o755);
+  return {};
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (ungated, every OS): the Windows spawn planner. These assert the
+// platform rules without a Windows host; the e2e tests below prove them for real.
+// ---------------------------------------------------------------------------
+
+test("parseNpmShimEntry resolves a modern npm shim's JS entry (win32 rules)", () => {
+  const shim = "C:\\tools\\node_modules\\.bin\\opum-context.cmd";
+  expect(parseNpmShimEntry(shim, npmShim("opum-context.js"))).toBe(
+    "C:\\tools\\node_modules\\.bin\\opum-context.js",
+  );
+});
+
+test("parseNpmShimEntry resolves the older cmd-shim template too", () => {
+  const shim = "C:\\tools\\node_modules\\.bin\\opum-tasks.cmd";
+  const body = [
+    '@IF EXIST "%~dp0\\node.exe" (',
+    '  "%~dp0\\node.exe"  "%~dp0\\..\\opum-tasks\\bin.js" %*',
+    ") ELSE (",
+    '  node  "%~dp0\\..\\opum-tasks\\bin.js" %*',
+    ")",
+  ].join("\r\n");
+  const entry = parseNpmShimEntry(shim, body);
+  expect(entry).not.toBeNull();
+  expect(entry).toContain("opum-tasks\\bin.js");
+  expect(entry).not.toContain("%~dp0");
+});
+
+test("parseNpmShimEntry rejects a .cmd that is not a node shim", () => {
+  expect(
+    parseNpmShimEntry("C:\\x\\opum-raw.cmd", "@ECHO off\r\nnode %~dp0stub.js %*\r\n"),
+  ).toBeNull();
+});
+
+test("planLaunch on POSIX returns the command directly, never a shell", () => {
+  const plan = planLaunch("/usr/bin/opum-x", ["a&b"], { platform: "linux" });
+  expect(plan.file).toBe("/usr/bin/opum-x");
+  expect(plan.argv).toEqual(["a&b"]);
+  expect(plan.windowsVerbatimArguments).toBeUndefined();
+});
+
+test("planLaunch falls back to escaped cmd.exe when a shim's %~dp0 target does not exist", () => {
+  const dir = fixtureDir();
+  const shim = join(dir, "opum-broken.cmd");
+  writeFileSync(shim, npmShim("missing.js"));
+  const plan = planLaunch(shim, ["a&b"], {
+    platform: "win32",
+    comspec: "cmd.exe",
+    execPath: "node",
+  });
+  // No resolvable JS entry -> option (b): cmd.exe with a pre-escaped line.
+  expect(plan.file).toBe("cmd.exe");
+  expect(plan.windowsVerbatimArguments).toBe(true);
+  expect(plan.argv.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end through the built bin (integration-gated)
+// ---------------------------------------------------------------------------
+
 runTest("dispatch passes argv through and the child's exit code out", () => {
   const dir = fixtureDir();
-  writeStub(dir, "opum-echo", 3);
-  const result = runBin(dir, ["echo", "alpha", "beta"]);
+  const env = installEchoModule(dir, "opum-echo", 3);
+  const result = runBin(dir, ["echo", "alpha", "beta"], env);
   expect(result.status).toBe(3);
   expect(result.stdout).toBe("alpha\nbeta\n");
   expect(result.stderr).toBe("");
@@ -63,14 +200,100 @@ runTest("an unknown module exits non-zero, names opum list, and runs nothing", (
   expect(result.stderr).toContain("opum list");
 });
 
-test.skipIf(isWindows || !integration)(
-  "a child killed by a signal makes the launcher die by the same signal",
-  () => {
-    const dir = fixtureDir();
-    const path = join(dir, "opum-suicide");
-    writeFileSync(path, `#!/bin/sh\nkill -TERM $$\n`);
-    chmodSync(path, 0o755);
-    const result = runBin(dir, ["suicide"]);
-    expect(result.signal).toBe("SIGTERM");
-  },
-);
+runTest("a child terminated abnormally yields the per-OS outcome", () => {
+  const dir = fixtureDir();
+  if (isWindows) {
+    // Windows reports abnormal termination as an exit code, never a signal
+    // (spawnSync.signal is always null there; re-raising is POSIX-only). The
+    // launcher passes the 128+15 convention through end to end.
+    writeStubJs(dir);
+    writeWindowsShim(dir, "opum-kill");
+    const result = runBin(dir, ["kill"], { OPUM_STUB_CODE: "143" });
+    expect(result.status).toBe(143);
+    return;
+  }
+  writePosixScript(dir, "opum-suicide", "kill -TERM $$");
+  const result = runBin(dir, ["suicide"]);
+  expect(result.signal).toBe("SIGTERM");
+});
+
+/** The hazardous arguments: cmd metacharacters, variable syntax, spaces and quotes. */
+function hazardousArgs(): { plain: string; args: string[] } {
+  const plain = "hello world";
+  const args = [
+    plain,
+    "a b",
+    "a&b",
+    "a|b",
+    "a^b",
+    '100%',
+    "%PATH%",
+    "%~dp0",
+    '"quoted"',
+    "a<b>c",
+  ];
+  return { plain, args };
+}
+
+runTest("Windows shim (option a): argv arrives literally and cannot inject", () => {
+  // Cross-platform invariant: a POSIX command is never shelled.
+  expect(planLaunch("/usr/bin/opum-x", ["a&b"], { platform: "linux" }).file).toBe(
+    "/usr/bin/opum-x",
+  );
+  if (!isWindows) return;
+
+  const dir = fixtureDir();
+  writeStubJs(dir);
+  writeWindowsShim(dir, "opum-shim");
+  const out = join(dir, "argv.json");
+  const marker = join(dir, "INJECTED.txt");
+  const malicious = `x & echo INJECTED> "${marker}"`;
+  const { plain, args } = hazardousArgs();
+  const input = [...args, malicious];
+
+  const result = runBin(dir, ["shim", ...input], {
+    OPUM_STUB_OUT: out,
+    OPUM_STUB_CODE: "0",
+  });
+  expect(result.status).toBe(0);
+  // Option (a) spawns node with an argv array: every argument is exact.
+  expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(input);
+  expect(input).toContain(plain);
+  expect(input).toContain("%PATH%");
+  expect(input).toContain("%~dp0");
+  // calc-style injection would have created the marker; it must not exist.
+  expect(existsSync(marker)).toBe(false);
+});
+
+runTest("Windows raw .cmd (option b): escaped argv cannot inject", () => {
+  expect(planLaunch("/usr/bin/opum-x", ["a&b"], { platform: "darwin" }).file).toBe(
+    "/usr/bin/opum-x",
+  );
+  if (!isWindows) return;
+
+  const dir = fixtureDir();
+  writeStubJs(dir);
+  writeRawWindowsCmd(dir, "opum-raw");
+  const out = join(dir, "argv.json");
+  const marker = join(dir, "INJECTED.txt");
+  const malicious = `x & echo INJECTED> "${marker}"`;
+  const { plain, args } = hazardousArgs();
+  const input = [...args, malicious];
+
+  const result = runBin(dir, ["raw", ...input], {
+    OPUM_STUB_OUT: out,
+    OPUM_STUB_CODE: "0",
+  });
+  expect(result.status).toBe(0);
+  const recorded = JSON.parse(readFileSync(out, "utf8")) as string[];
+
+  // No argument was split on & | < > and none ran: the argument count is intact
+  // and the injected echo never created its marker (calc-style injection).
+  expect(recorded).toHaveLength(input.length);
+  expect(existsSync(marker)).toBe(false);
+  // Positive control and variable syntax arrive literally, not expanded.
+  expect(recorded).toContain(plain);
+  expect(recorded).toContain("a b");
+  expect(recorded).toContain("%PATH%");
+  expect(recorded).toContain("%~dp0");
+});

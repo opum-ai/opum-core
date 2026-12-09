@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   main,
   packageVersion,
+  rethrowSignal,
   type CliIo,
   type LauncherDeps,
 } from "../src/cli.js";
@@ -168,6 +169,23 @@ test("a child killed by a signal is re-raised through rethrowSignal", () => {
       expect(signal).toBe("SIGTERM");
       return 143;
     },
+  });
+  expect(main(["x"], io, deps)).toBe(143);
+});
+
+test("a signal death with re-raising unavailable falls back to exit 128+N", () => {
+  // The Windows fallback (OCORE-5 Q2 A), exercised on every OS: the child dies
+  // by SIGTERM, re-raising it is impossible (kill throws), so the launcher must
+  // exit 128+15 = 143. Uses the REAL rethrowSignal with kill stubbed to throw so
+  // the test runner is never signalled.
+  const io = memoryIo();
+  const deps = fakeDeps({
+    resolve: () => resolved("opum-x"),
+    run: () => ({ status: null, signal: "SIGTERM" }),
+    rethrowSignal: (signal) =>
+      rethrowSignal(signal, () => {
+        throw new Error("re-raising is unavailable on this platform");
+      }),
   });
   expect(main(["x"], io, deps)).toBe(143);
 });

@@ -12,8 +12,15 @@
  * versions (DEC-305 (5)). The environment is injectable, so every rule here is
  * testable off any real PATH.
  */
-import { accessSync, constants, readdirSync, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+} from "node:fs";
+import { delimiter, join, win32 } from "node:path";
 
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 
@@ -149,4 +156,133 @@ function stripExtension(entry: string, extensions: readonly string[]): string {
       return entry.slice(0, entry.length - ext.length);
   }
   return entry;
+}
+
+// ---------------------------------------------------------------------------
+// Spawn planning (OCORE-5 condition (b), the Windows command-injection fix).
+//
+// This lives beside presence detection in the ONE seam on purpose: deciding
+// how a resolved command is started on Windows is the same class of
+// platform-dependent lookup. The launcher never sets `shell: true`.
+// ---------------------------------------------------------------------------
+
+/**
+ * How the launcher will start one resolved command, already resolved for the
+ * platform. On POSIX this is the command itself. On Windows it is one of three
+ * shapes, in this order of preference:
+ *
+ * 1. an npm `.cmd` shim is resolved to the JS entry it wraps and run as
+ *    `node <entry> <args...>` with no shell, so no cmd.exe ever sees an
+ *    argument (this is the common npm-install case);
+ * 2. a `.cmd`/`.bat` that cannot be resolved to a JS entry is run through
+ *    cmd.exe with every argument escaped by cross-spawn's algorithm;
+ * 3. an `.exe`/`.com` runs directly.
+ */
+export interface LaunchPlan {
+  readonly file: string;
+  readonly argv: readonly string[];
+  /** True when `argv` is an already-escaped cmd.exe command line. */
+  readonly windowsVerbatimArguments?: boolean;
+}
+
+/** cmd.exe metacharacters cross-spawn caret-escapes (v7.0.6 lib/util/escape.js). */
+const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
+
+/**
+ * Parse an npm/cmd-shim `.cmd` body for the JS entry it wraps (condition (b),
+ * option (a)). Returns the entry path normalized for Windows, or `null` when
+ * the body is not a recognizable node shim. Existence is NOT checked here;
+ * {@link planLaunch} checks it and falls back when the entry is missing.
+ *
+ * Recognizes the modern cmd-shim invocation
+ *   ... "%_prog%"  "%~dp0\..\pkg\cli.js" %*
+ * and the older
+ *   "%~dp0\node.exe"  "%~dp0\..\pkg\cli.js" %*   /   node  "%~dp0\..\pkg\cli.js" %*
+ * The `%~dp0` token is the shim's own directory; it is replaced and the result
+ * normalized with win32 path rules regardless of the host running this code.
+ */
+export function parseNpmShimEntry(shimPath: string, body: string): string | null {
+  if (!/\bnode(?:\.exe)?\b/i.test(body)) return null;
+  const match = /"((?:%~dp0)[^"\r\n]+?\.(?:c?js|mjs))"\s+%\*/i.exec(body);
+  const reference = match?.[1];
+  if (reference === undefined) return null;
+  const shimDir = win32.dirname(shimPath);
+  return win32.normalize(reference.replace(/%~dp0/g, `${shimDir}\\`));
+}
+
+function escapeCommandToken(token: string): string {
+  return win32.normalize(token).replace(CMD_META, "^$1");
+}
+
+function escapeArgumentToken(value: string, doubleEscape: boolean): string {
+  // cross-spawn's escapeArgument (v7.0.6): C-runtime backslash/quote rules
+  // (qntm.org/cmd onward), quote, then caret-escape cmd metacharacters.
+  let arg = `${value}`;
+  arg = arg.replace(/(?=(\\+?)?)\1"/g, "$1$1\\\"");
+  arg = arg.replace(/(?=(\\+?)?)\1$/, "$1$1");
+  arg = `"${arg}"`;
+  arg = arg.replace(CMD_META, "^$1");
+  // A batch target re-parses its arguments (`%*`), so the caret escapes are
+  // consumed once more: double them (cross-spawn's node_modules/.bin rule).
+  if (doubleEscape) arg = arg.replace(CMD_META, "^$1");
+  return arg;
+}
+
+/**
+ * Build the cmd.exe command line for a `.cmd`/`.bat` that could not be
+ * resolved to a JS entry (condition (b), option (b)). This is cross-spawn
+ * v7.0.6's exact escape (lib/util/escape.js + lib/parse.js): caret-escape the
+ * command, then quote-and-caret-escape every argument, doubly for a batch
+ * target. The caller runs the result through `cmd.exe /d /s /c "<line>"` with
+ * `windowsVerbatimArguments`, so nothing is re-quoted afterwards.
+ */
+export function escapeForCmdShim(file: string, args: readonly string[]): string {
+  const doubleEscape = /\.(?:bat|cmd)$/i.test(file);
+  const tokens = [
+    escapeCommandToken(file),
+    ...args.map((arg) => escapeArgumentToken(arg, doubleEscape)),
+  ];
+  return tokens.join(" ");
+}
+
+/** The environment {@link planLaunch} reads: presence env plus the shell/node it may use. */
+export interface LaunchEnv extends PresenceEnv {
+  /** cmd.exe to use for the fallback; defaults to ComSpec then "cmd.exe". */
+  readonly comspec?: string;
+  /** Node binary for a resolved shim; defaults to the running node. */
+  readonly execPath?: string;
+}
+
+/**
+ * Plan how to start one resolved command on this platform (see
+ * {@link LaunchPlan}). Pure apart from reading the shim file and checking the
+ * wrapped entry exists, both of which decide between options (a) and (b).
+ */
+export function planLaunch(
+  commandPath: string,
+  args: readonly string[],
+  env: LaunchEnv = {},
+): LaunchPlan {
+  const passthrough = { file: commandPath, argv: [...args] } as const;
+  if (!isWindows(env)) return passthrough;
+  if (!/\.(?:cmd|bat)$/i.test(commandPath)) return passthrough;
+
+  const entry = readShimEntry(commandPath);
+  if (entry !== null && existsSync(entry))
+    return { file: env.execPath ?? process.execPath, argv: [entry, ...args] };
+
+  const comspec = env.comspec ?? process.env.ComSpec ?? "cmd.exe";
+  return {
+    file: comspec,
+    argv: ["/d", "/s", "/c", `"${escapeForCmdShim(commandPath, args)}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+function readShimEntry(shimPath: string): string | null {
+  try {
+    return parseNpmShimEntry(shimPath, readFileSync(shimPath, "utf8"));
+  } catch {
+    return null;
+  }
 }

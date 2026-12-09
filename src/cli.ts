@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   detectModulePresence,
   listOpumCommandsOnPath,
+  planLaunch,
   resolveLauncherCommand,
   type DetectedCommand,
   type ResolvedCommand,
@@ -71,26 +72,41 @@ const defaultDeps: LauncherDeps = {
   detect: (name) => detectModulePresence(name),
   list: () => listOpumCommandsOnPath(),
   run: (path, args) => {
-    // On Windows a module command resolves to an npm .cmd/.bat shim, which only
-    // spawns through the command shell; POSIX spawns the executable directly.
-    const result =
-      process.platform === "win32"
-        ? spawnSync(path, [...args], { stdio: "inherit", shell: true })
-        : spawnSync(path, [...args], { stdio: "inherit" });
+    // planLaunch resolves Windows `.cmd` shims to their JS entry (no cmd.exe),
+    // falls back to escaped cmd.exe for an unresolvable batch file, and passes
+    // a POSIX command or Windows executable straight through. `shell` is never
+    // set, so an argument can never be interpreted by a shell (OCORE-5 (b)).
+    const plan = planLaunch(path, args);
+    const result = spawnSync(plan.file, [...plan.argv], {
+      stdio: "inherit",
+      windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
+    });
     return { status: result.status, signal: result.signal };
   },
-  rethrowSignal: (signal) => {
-    try {
-      process.kill(process.pid, signal);
-    } catch {
-      // Re-raising this signal is not possible on this platform (Windows);
-      // fall through to the 128+N convention.
-    }
-    const number =
-      (osConstants.signals as Record<string, number | undefined>)[signal] ?? 15;
-    return 128 + number;
-  },
+  rethrowSignal: (signal) => rethrowSignal(signal),
 };
+
+/**
+ * Re-raise `signal` on this process, returning the 128+N convention where the
+ * re-raise cannot happen — Windows, where POSIX signals do not exist and
+ * process.kill cannot deliver one (OCORE-5 Q2 A). `kill` is injectable so the
+ * fallback is testable without terminating the test runner; on POSIX the
+ * default kill ends this process before the return is reached.
+ */
+export function rethrowSignal(
+  signal: NodeJS.Signals,
+  kill: (pid: number, signal: NodeJS.Signals) => void = (pid, sig) =>
+    process.kill(pid, sig),
+): number {
+  try {
+    kill(process.pid, signal);
+  } catch {
+    // Re-raising is not possible on this platform (Windows); fall through.
+  }
+  const number =
+    (osConstants.signals as Record<string, number | undefined>)[signal] ?? 15;
+  return 128 + number;
+}
 
 /**
  * Runs one `opum` invocation and returns its exit code. Reserved subcommands
