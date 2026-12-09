@@ -10,11 +10,12 @@ promotion tool refuses the rc as a prerelease prior, or leaves the rc on
 | --- | --- |
 | `core/` | `@opum-ai/core` (launcher; bin prints the reservation notice and exits 1) |
 
-Core's release set is the launcher alone: the launcher and installer are
-Node-compatible CJS and the shared library is compiled into each module, so no
-platform package is needed. If opum-doc rules otherwise (D1), the platform rows
-are added to the packer's `STUBS` table and to this table; the packer needs no
-code change.
+Core's release set is the launcher alone. D1 is ruled A (DEC-330):
+`@opum-ai/core` is a Node-compatible CommonJS package with no platform
+packages, because the launcher and installer have no compiled logic and the
+shared library is compiled into each module. If the set ever grows, the
+platform rows are added to the packer's `STUBS` table and to this table; the
+packer needs no code change.
 
 Tarballs are build artefacts and are not committed. Pack them, verify their
 hashes and print the exact operator commands with:

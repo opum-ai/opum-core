@@ -1,7 +1,7 @@
 {
   "name": "@opum-ai/core",
   "version": "0.0.0",
-  "description": "Reserved name. Not released yet; install @opum-ai/context and @opum-ai/tasks.",
+  "description": "Reserved name. Not released yet; install @opum-ai/lore and @opum-ai/quest.",
   "license": "MIT",
   "repository": {
     "type": "git",

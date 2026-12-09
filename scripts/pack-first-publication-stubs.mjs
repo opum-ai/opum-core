@@ -19,11 +19,11 @@
 // `postinstall` or an extra file is refused rather than hashed. Each stub is
 // then packed TWICE and the two tarballs compared.
 //
-// The release set is DATA, not code (OCORE-2). Core ships the launcher alone
-// today, so STUBS holds one row. If opum-doc rules Core is Bun-compiled like
-// the modules (D1), add the six platform rows marked below and nothing else
-// changes: the packer, the runbook table and the operator commands all follow
-// the table.
+// The release set is DATA, not code (OCORE-2). D1 is ruled A (DEC-330):
+// @opum-ai/core is a Node-compatible CommonJS package with no platform
+// packages, so STUBS holds one row. If the release set ever grows, add the
+// rows marked below and nothing else changes: the packer, the runbook table
+// and the operator commands all follow the table.
 //
 // Usage:
 //   node scripts/pack-first-publication-stubs.mjs               # fresh temp dir
@@ -53,11 +53,11 @@ export const LAUNCHER = "@opum-ai/core";
 export const LAUNCHER_DIRECTORY = "core";
 export const RESERVED_VERSION = "0.0.0";
 
-/** PENDING D4 (opum-doc): the exact notice, kept in step with the stub bin. */
+/** DEC-330 D4: the exact notice, kept in step with the stub bin. */
 export const LAUNCHER_NOTICE =
-  "not released yet; install @opum-ai/context and @opum-ai/tasks";
+  "not released yet; install @opum-ai/lore and @opum-ai/quest";
 export const PLATFORM_NOTICE =
-  "not released yet; not installable on its own - install @opum-ai/context and @opum-ai/tasks";
+  "not released yet; not installable on its own - install @opum-ai/lore and @opum-ai/quest";
 
 /** The only registry this release tooling reads or writes. */
 const REGISTRY = "https://registry.npmjs.org/";
@@ -79,12 +79,14 @@ export const EXPECTED_FILES = Object.freeze({
  * the order the module publisher stages in. Adding a name is a row here plus
  * its directory under release/first-publication/stubs/.
  *
+ * D1 (DEC-330) rules Core one name, so only the launcher row exists today.
+ *
  * @typedef {{ directory: string, kind: "launcher" | "platform" }} StubSpec
  */
 export const STUBS = Object.freeze(
   /** @type {StubSpec[]} */ ([
     { directory: LAUNCHER_DIRECTORY, kind: "launcher" },
-    // If D1 rules Core ships compiled platform packages, add, in this order:
+    // If the release set ever grows to platform packages, add, in this order:
     // { directory: "core-darwin-arm64", kind: "platform" },
     // { directory: "core-darwin-x64", kind: "platform" },
     // { directory: "core-linux-arm64", kind: "platform" },
@@ -315,7 +317,6 @@ async function main() {
         ),
         "",
         "# Operator commands. Every publish is tier 3: run them first-party.",
-        "# The launcher notice text is PENDING D4 (opum-doc).",
         "",
         ...packed.map((entry) => npmCommand(publishArgs(entry.tarball))),
         "",

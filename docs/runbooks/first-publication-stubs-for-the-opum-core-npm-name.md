@@ -26,25 +26,19 @@ The stub is modelled on opum-tasks OTSK-605 (`opum-ai/opum-tasks#28`).
 - Node and npm. The hashes below were measured with **node v24.22.2 and npm
   12.2.1**; the pack script checks reproducibility itself.
 
-## Scope: one name, two confirmations pending
+## Scope: one name, ruled
 
-Core's release set is `@opum-ai/core` alone: the launcher and installer are
-Node-compatible CJS and the shared library is compiled into each module, so no
-platform package is needed (ADR section 2).
+Core's release set is `@opum-ai/core` alone. DEC-330 rules D1 **A**:
+`@opum-ai/core` is a Node-compatible CommonJS package with no platform
+packages, because the launcher and installer have no compiled logic and the
+shared library is compiled into each module. This stub set is therefore one
+name.
 
-Two design confirmations are still open, and either one changes the bytes:
-
-- **D1 (packaging)** — if opum-doc rules Core is Bun-compiled like the modules,
-  the set grows to seven names (the launcher plus six platform packages), and
-  the six rows are added to the packer's `STUBS` table and to this runbook.
-  The packer needs no code change.
-- **D4 (notice text)** — the text below, and the deprecation text, is the
-  proposal in D4: `not released yet; install @opum-ai/context and
-  @opum-ai/tasks`. If opum-doc changes it, rebuild, re-measure, and replace
-  the hash and both texts before publishing.
-
-**Do not run this sitting until D1 and D4 are confirmed.** A published name is
-permanent; the wrong bytes cannot be withdrawn as a rollback step.
+DEC-330 rules D4 the notice and deprecation text: `not released yet; install
+@opum-ai/lore and @opum-ai/quest`. It names the packages that exist on npm
+today; `@opum-ai/context` and `@opum-ai/tasks` are themselves `0.0.0` stubs
+until 28 December, the same reason opum-tasks' stub points at
+`@opum-ai/quest`.
 
 ## Steps
 
@@ -69,7 +63,7 @@ The tarball must match the recorded hash before anything is published:
 
 | package | sha512 integrity | state |
 | --- | --- | --- |
-| `@opum-ai/core` | `sha512-tgT5yFPUNjzuH60kjlaVNP9/yeYxyIzzdpG8prtgXLySiRSvI/JEgYQbqhOUBR6o14+XriS1hKryGf/0HxnDGg==` | confirmed by DEC-325 option A; notice text pending D4 |
+| `@opum-ai/core` | `sha512-pYMsCbFdkyYOBC16RZTVYp0+PuYQd6fwP/74HiBNGzlr71AZ98du+lLvGneMlUY6G8thLTBxJHsnSnErtBrAQQ==` | confirmed by DEC-325 option A; notice text set by DEC-330 D4 |
 
 A hash that differs from this table means the tarball is not the artefact this
 runbook describes: **stop and report, do not publish.**
@@ -95,10 +89,10 @@ not receive the bytes this runbook describes: stop and report.
 
 ### 4. Deprecate the reserved version
 
-The deprecation text is the notice the launcher prints (pending D4):
+The deprecation text is the notice the launcher prints (DEC-330 D4):
 
 ```
-npm deprecate @opum-ai/core@0.0.0 'not released yet; install @opum-ai/context and @opum-ai/tasks' --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/
+npm deprecate @opum-ai/core@0.0.0 'not released yet; install @opum-ai/lore and @opum-ai/quest' --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/
 ```
 
 ### 5. Verify anonymously that the published bytes are the reviewed bytes
