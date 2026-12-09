@@ -1,0 +1,19 @@
+{
+  "name": "@opum-ai/core",
+  "version": "0.0.0",
+  "description": "Reserved name. Not released yet; install @opum-ai/context and @opum-ai/tasks.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/opum-ai/opum-core.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "opum": "./bin/opum.cjs"
+  },
+  "files": [
+    "bin/"
+  ]
+}
