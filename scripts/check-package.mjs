@@ -12,13 +12,25 @@ import { promisify } from "node:util";
 const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
-/** Exactly the files the published package may contain. */
+/**
+ * Exactly the files the published package may contain. The `dist/contract/*`
+ * entries are OCORE-4's shared-library modules, emitted by `tsc` from
+ * `src/contract/`; every new source module under `src/` appears here too.
+ */
 export const EXPECTED_FILES = Object.freeze([
   "LICENSE",
   "README.md",
   "bin/opum.cjs",
   "dist/cli.d.ts",
   "dist/cli.js",
+  "dist/contract/envelope.d.ts",
+  "dist/contract/envelope.js",
+  "dist/contract/exit-codes.d.ts",
+  "dist/contract/exit-codes.js",
+  "dist/contract/index.d.ts",
+  "dist/contract/index.js",
+  "dist/contract/output-mode.d.ts",
+  "dist/contract/output-mode.js",
   "dist/index.d.ts",
   "dist/index.js",
   "package.json",
