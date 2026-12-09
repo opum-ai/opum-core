@@ -62,6 +62,40 @@ export function acceptedSet(): string {
   return KNOWN_MODULES.map((module) => module.id).join(", ");
 }
 
+/**
+ * A strict exact version: `x.y.z` with optional `-prerelease` and `+build`, and
+ * nothing else — no leading `v`, tag, range, URL, whitespace or metacharacter.
+ * Only this form may enter an install spec (a version is untrusted input:
+ * `npm view` stdout, or a version read from an installed manifest which, on
+ * Windows, would otherwise reach the cmd.exe fallback).
+ */
+const EXACT_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+
+/** True for an exact published version, the only form allowed in a spec. */
+export function isExactVersion(value: string): boolean {
+  return EXACT_VERSION.test(value);
+}
+
+/** Strip one trailing newline (LF or CRLF) from a manager's stdout. */
+export function trimTrailingNewline(value: string): string {
+  if (value.endsWith("\r\n")) return value.slice(0, -2);
+  if (value.endsWith("\n")) return value.slice(0, -1);
+  return value;
+}
+
+/** Refuse a version that is not exact: quote it so control characters are escaped. */
+function refuseVersion(
+  io: InstallerIo,
+  packageName: string,
+  value: string,
+  source: string,
+): number {
+  io.stderr.write(
+    `opum: refusing ${source} ${JSON.stringify(value)} for ${packageName}; expected an exact version\n`,
+  );
+  return 1;
+}
+
 /** The install subcommand plus the fixed flags and validated specs. */
 function installArgs(manager: PackageManager, specs: readonly string[]): string[] {
   const verb = manager === "npm" ? "install" : "add";
@@ -99,9 +133,25 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   let version: string | null = null;
   if (ADD_USES_PAIR_MATE_VERSION) {
     const mate = mateOf(module);
-    if (mate !== undefined) version = deps.installedVersion(manager, mate.packageName);
+    if (mate !== undefined) {
+      const mateVersion = deps.installedVersion(manager, mate.packageName);
+      if (mateVersion !== null) {
+        // A corrupt installed mate is a fact the user needs, not a reason to
+        // silently fall back to the registry latest.
+        if (!isExactVersion(mateVersion))
+          return refuseVersion(io, mate.packageName, mateVersion, "the installed mate version");
+        version = mateVersion;
+      }
+    }
   }
-  if (version === null) version = deps.latestVersion(manager, module.packageName);
+  if (version === null) {
+    const latest = deps.latestVersion(manager, module.packageName);
+    if (latest !== null) {
+      if (!isExactVersion(latest))
+        return refuseVersion(io, module.packageName, latest, "the registry version");
+      version = latest;
+    }
+  }
 
   const spec = version === null ? module.packageName : `${module.packageName}@${version}`;
   return report(deps.run(manager, installArgs(manager, [spec])), io);
@@ -159,6 +209,14 @@ function pairTarget(
   const latest = fullPair.map(
     (module) => [module, deps.latestVersion(manager, module.packageName)] as const,
   );
+  for (const [module, version] of latest) {
+    if (version !== null && !isExactVersion(version)) {
+      io.stderr.write(
+        `opum: refusing the registry version ${JSON.stringify(version)} for ${module.packageName}; expected an exact version\n`,
+      );
+      return null;
+    }
+  }
   const distinct = new Set(
     latest.map(([, version]) => version).filter((version): version is string => version !== null),
   );
@@ -270,8 +328,10 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
           : ["view", packageName, "version"];
       const result = runManager(manager, args, env);
       if (result.status !== 0) return null;
-      const version = result.stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0).pop();
-      return version ?? null;
+      // Strip only the trailing newline; anything else (spaces, extra text)
+      // stays and is rejected by isExactVersion rather than silently accepted.
+      const version = trimTrailingNewline(result.stdout);
+      return version.length > 0 ? version : null;
     },
     installedVersion: (manager, packageName) => {
       const root = globalRoot(manager, env);

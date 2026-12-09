@@ -3,7 +3,9 @@ import { expect, test } from "bun:test";
 import {
   acceptedSet,
   addModule,
+  isExactVersion,
   listInstalled,
+  trimTrailingNewline,
   updateAll,
   type InstallerDeps,
   type InstallerIo,
@@ -61,6 +63,86 @@ function fakeDeps(
 
 test("the accepted set names exactly context and tasks", () => {
   expect(acceptedSet()).toBe("context, tasks");
+});
+
+const VALID_VERSIONS = [
+  "1.0.0",
+  "0.0.0",
+  "10.20.30",
+  "1.0.0-rc.1",
+  "1.0.0+build.5",
+  "2.3.4-beta.2+build",
+];
+
+const INVALID_VERSIONS = [
+  "latest",
+  "^1.0.0",
+  "~1.0.0",
+  "1.0.0 --foo",
+  "file:../x",
+  "https://x",
+  "1.0.0&calc",
+  "",
+  "1.0.0\n",
+  "v1.0.0",
+  "1.0",
+  "1.0.0 ",
+];
+
+test("isExactVersion accepts exact and prerelease versions", () => {
+  for (const version of VALID_VERSIONS) {
+    expect({ version, ok: isExactVersion(version) }).toEqual({ version, ok: true });
+  }
+});
+
+test("isExactVersion rejects tags, ranges, URLs and metacharacters", () => {
+  for (const version of INVALID_VERSIONS) {
+    expect({ version, ok: isExactVersion(version) }).toEqual({ version, ok: false });
+  }
+});
+
+test("trimTrailingNewline strips one trailing newline and nothing else", () => {
+  expect(trimTrailingNewline("1.2.3\n")).toBe("1.2.3");
+  expect(trimTrailingNewline("1.2.3\r\n")).toBe("1.2.3");
+  expect(trimTrailingNewline("1.2.3")).toBe("1.2.3");
+  expect(trimTrailingNewline("1.2.3 ")).toBe("1.2.3 ");
+  expect(trimTrailingNewline("1.2.3\n\n")).toBe("1.2.3\n");
+});
+
+test("opum add refuses an invalid registry version and never runs the manager", () => {
+  for (const bad of INVALID_VERSIONS) {
+    const io = memoryIo();
+    const deps = fakeDeps({ latest: { "@opum-ai/tasks": bad } });
+    expect(addModule("tasks", io, deps)).toBe(1);
+    expect(deps.runs).toEqual([]);
+    expect(io.err).toContain(JSON.stringify(bad));
+  }
+});
+
+test("opum add refuses an invalid mate version rather than falling back to latest", () => {
+  for (const bad of INVALID_VERSIONS) {
+    const io = memoryIo();
+    const deps = fakeDeps({
+      installed: { "@opum-ai/context": bad },
+      latest: { "@opum-ai/tasks": "9.9.9" },
+    });
+    expect(addModule("tasks", io, deps)).toBe(1);
+    expect(deps.runs).toEqual([]);
+    expect(io.err).toContain(JSON.stringify(bad));
+  }
+});
+
+test("opum update refuses an invalid registry version and never runs the manager", () => {
+  for (const bad of INVALID_VERSIONS) {
+    const io = memoryIo();
+    const deps = fakeDeps({
+      installed: { "@opum-ai/context": "1.0.0", "@opum-ai/tasks": "1.0.0" },
+      latest: { "@opum-ai/context": "2.0.0", "@opum-ai/tasks": bad },
+    });
+    expect(updateAll(io, deps)).toBe(1);
+    expect(deps.runs).toEqual([]);
+    expect(io.err).toContain(JSON.stringify(bad));
+  }
 });
 
 test("opum add rejects an unknown module and installs nothing (AC1)", () => {
