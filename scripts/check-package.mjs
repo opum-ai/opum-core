@@ -13,9 +13,9 @@ const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
 /**
- * Exactly the files the published package may contain. The `dist/contract/*`
- * entries are OCORE-4's shared-library modules, emitted by `tsc` from
- * `src/contract/`; every new source module under `src/` appears here too.
+ * Exactly the files the published package may contain. The `dist/contract/*`,
+ * `dist/launcher/*` and `dist/modules/*` entries are compiled `src/` modules
+ * (OCORE-4, OCORE-5); every new source module under `src/` appears here too.
  */
 export const EXPECTED_FILES = Object.freeze([
   "LICENSE",
@@ -33,6 +33,10 @@ export const EXPECTED_FILES = Object.freeze([
   "dist/contract/output-mode.js",
   "dist/index.d.ts",
   "dist/index.js",
+  "dist/launcher/presence.d.ts",
+  "dist/launcher/presence.js",
+  "dist/modules/known-modules.d.ts",
+  "dist/modules/known-modules.js",
   "package.json",
 ]);
 
