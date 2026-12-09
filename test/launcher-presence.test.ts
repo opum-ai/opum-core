@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 import {
   detectModulePresence,
   findExecutable,
   listOpumCommandsOnPath,
+  planLaunch,
+  resolveComspec,
   resolveLauncherCommand,
 } from "../src/launcher/presence.js";
 
@@ -92,4 +94,22 @@ test("Windows: PATHEXT is honored when finding and listing opum-* commands", () 
   expect(listOpumCommandsOnPath(env).map((entry) => entry.command)).toEqual([
     "opum-tasks",
   ]);
+});
+
+test("resolveComspec defaults to an absolute System32 cmd.exe, never a bare one (OCORE-13)", () => {
+  expect(resolveComspec({})).toBe("C:\\Windows\\System32\\cmd.exe");
+  expect(resolveComspec({ systemRoot: "D:\\Win" })).toBe("D:\\Win\\System32\\cmd.exe");
+  expect(resolveComspec({ comspec: "D:\\custom\\cmd.exe" })).toBe("D:\\custom\\cmd.exe");
+  expect(resolveComspec({})).not.toBe("cmd.exe");
+});
+
+test("planLaunch's Windows fallback runs an absolute cmd.exe (OCORE-13)", () => {
+  const dir = fixtureDir();
+  const shim = join(dir, "opum-raw.cmd");
+  // Not a recognisable node shim, so planLaunch takes the escaping fallback.
+  writeFileSync(shim, "@ECHO off\r\nnode %~dp0stub.js %*\r\n");
+  const plan = planLaunch(shim, ["x"], { platform: "win32", execPath: "node" });
+  expect(plan.windowsVerbatimArguments).toBe(true);
+  expect(win32.isAbsolute(plan.file)).toBe(true);
+  expect(plan.file).toMatch(/\\cmd\.exe$/i);
 });

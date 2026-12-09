@@ -9,6 +9,7 @@ import {
   type CliIo,
   type LauncherDeps,
 } from "../src/cli.js";
+import type { InstallerDeps } from "../src/installer/install.js";
 import type { DetectedCommand, ResolvedCommand } from "../src/launcher/presence.js";
 
 /**
@@ -71,6 +72,20 @@ function resolved(command: string): ResolvedCommand {
   return { command, path: `/fake/bin/${command}` };
 }
 
+/** A hermetic installer seam so `list`/`add`/`update` never touch the machine. */
+function fakeInstaller(overrides: Partial<InstallerDeps> = {}): InstallerDeps {
+  return {
+    detect: () => "npm",
+    globalRoot: () => "/fake/global",
+    run: () => ({ status: 0, stdout: "", stderr: "" }),
+    latestVersion: () => null,
+    installedVersion: () => null,
+    listOnPath: () => [],
+    detectPresence: () => null,
+    ...overrides,
+  };
+}
+
 test("packageVersion reads the version from package.json", () => {
   const manifest = JSON.parse(
     readFileSync(join(root, "package.json"), "utf8"),
@@ -95,47 +110,62 @@ test("--version and -v print the package version and exit 0", () => {
   }
 });
 
-test("bare opum and list print Core-known modules and other opum-* under a separate heading", () => {
-  for (const argv of [[], ["list"]]) {
-    const io = memoryIo();
-    const deps = fakeDeps({
-      detect: (name) =>
-        name === "tasks"
-          ? ({ command: "opum-tasks", path: "/bin/opum-tasks", legacy: false } satisfies DetectedCommand)
-          : null,
-      list: () => [resolved("opum-foo")],
-    });
-    expect(main(argv, io, deps)).toBe(0);
-    expect(io.out).toContain("Opum modules:");
-    expect(io.out).toContain("tasks (opum-tasks)  /bin/opum-tasks");
-    expect(io.out).toContain("context (opum-context)  not installed");
-    expect(io.out).toContain("Other opum-* commands on PATH:");
-    expect(io.out).toContain("opum-foo  /fake/bin/opum-foo");
-    // The listing never dispatches.
-    expect(deps.calls.resolve).toEqual([]);
-  }
-});
-
-test("a known module installed only via its legacy alias is reported as such", () => {
+test("bare opum lists Core-known modules and other opum-* under a separate heading (AC2)", () => {
   const io = memoryIo();
   const deps = fakeDeps({
     detect: (name) =>
       name === "tasks"
+        ? ({ command: "opum-tasks", path: "/bin/opum-tasks", legacy: false } satisfies DetectedCommand)
+        : null,
+    list: () => [resolved("opum-foo")],
+  });
+  expect(main([], io, deps, fakeInstaller())).toBe(0);
+  expect(io.out).toContain("Opum modules:");
+  expect(io.out).toContain("tasks (opum-tasks)  /bin/opum-tasks");
+  expect(io.out).toContain("context (opum-context)  not installed");
+  expect(io.out).toContain("Other opum-* commands on PATH:");
+  expect(io.out).toContain("opum-foo  /fake/bin/opum-foo");
+  // The listing never dispatches.
+  expect(deps.calls.resolve).toEqual([]);
+});
+
+test("opum list reports installed versions and other opum-* under a separate heading (AC3)", () => {
+  const io = memoryIo();
+  const installer = fakeInstaller({
+    installedVersion: (_manager, pkg) => (pkg === "@opum-ai/tasks" ? "1.0.0" : null),
+    listOnPath: () => [resolved("opum-foo")],
+  });
+  expect(main(["list"], io, fakeDeps(), installer)).toBe(0);
+  expect(io.out).toContain("Opum modules:");
+  expect(io.out).toContain("tasks (opum-tasks)  1.0.0");
+  expect(io.out).toContain("context (opum-context)  not installed");
+  expect(io.out).toContain("Other opum-* commands on PATH:");
+  expect(io.out).toContain("opum-foo  /fake/bin/opum-foo");
+});
+
+test("a known module installed only via its legacy alias is listed as such (Q6 A)", () => {
+  const io = memoryIo();
+  const installer = fakeInstaller({
+    detectPresence: (id) =>
+      id === "tasks"
         ? ({ command: "quest", path: "/bin/quest", legacy: true } satisfies DetectedCommand)
         : null,
   });
-  expect(main(["list"], io, deps)).toBe(0);
-  expect(io.out).toContain("tasks (opum-tasks)  /bin/quest (legacy quest)");
+  expect(main(["list"], io, fakeDeps(), installer)).toBe(0);
+  expect(io.out).toContain("tasks (opum-tasks)  legacy quest (version unknown)");
 });
 
-test("add, update and remove are Core's and are never dispatched", () => {
-  for (const command of ["add", "update", "remove"]) {
+test("add, update and remove are Core's and are never dispatched (AC3)", () => {
+  // add and update are handled by the installer; remove is post-1.0.0 (D6).
+  for (const argv of [["add", "tasks"], ["update"], ["remove"]]) {
     const io = memoryIo();
     const deps = fakeDeps();
-    expect(main([command, "x"], io, deps)).toBe(2);
-    expect(io.err).toContain("not implemented");
+    expect(main(argv, io, deps, fakeInstaller())).not.toBeUndefined();
     expect(deps.calls.resolve).toEqual([]);
   }
+  const io = memoryIo();
+  expect(main(["remove"], io, fakeDeps(), fakeInstaller())).toBe(2);
+  expect(io.err).toContain("post-1.0.0");
 });
 
 test("an unknown name exits non-zero naming opum list and never runs a command", () => {
