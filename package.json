@@ -1,6 +1,7 @@
 {
   "name": "@opum-ai/core",
   "version": "1.0.0",
+  "private": true,
   "description": "The opum launcher, the thin installer and the shared library every Opum module builds on.",
   "license": "MIT",
   "repository": {

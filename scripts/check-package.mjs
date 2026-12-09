@@ -39,6 +39,17 @@ export function assertFileList(files) {
 }
 
 export function assertManifest(manifest) {
+  // OCORE-11: the dev publish guard. This package declares version 1.0.0 but is
+  // not released, so it must stay `private` on dev: a manual `npm publish` from
+  // dev is then refused instead of pushing an untested 1.0.0 straight to
+  // `latest` and skipping the rc path (opum-doc's review of PR opum-ai/opum-core#4).
+  // OCORE-7's release step removes this flag and this check together when it
+  // sets the release version; npm refuses to publish a private package, so a
+  // release that forgets either step fails loudly rather than shipping.
+  if (manifest.private !== true)
+    throw new Error(
+      `private is ${JSON.stringify(manifest.private)}, expected true on dev (OCORE-11; OCORE-7 removes it for release)`,
+    );
   const checks = [
     ["name", manifest.name, "@opum-ai/core"],
     ["bin.opum", manifest.bin?.opum, "./bin/opum.cjs"],
