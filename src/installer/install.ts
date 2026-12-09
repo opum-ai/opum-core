@@ -41,6 +41,13 @@ export const UPDATE_TO_REGISTRY_LATEST = true;
 export const INSTALL_IGNORE_SCRIPTS = true;
 export const LIST_LEGACY_ALIASES = true;
 
+/**
+ * The public registry pnpm's version lookup is pinned to. npm and bun take
+ * `-g` to ignore a cwd config; pnpm rejects `-g` (measured with pnpm 12.28.0),
+ * so it gets an explicit registry and relies on runManager's cwd pin instead.
+ */
+export const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
+
 export interface InstallerIo {
   readonly stdout: { write(chunk: string): void };
   readonly stderr: { write(chunk: string): void };
@@ -124,7 +131,7 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   const module = KNOWN_MODULES.find((candidate) => candidate.id === id);
   if (module === undefined) {
     io.stderr.write(
-      `opum: unknown module '${id}'; accepted modules: ${acceptedSet()}\n`,
+      `opum: unknown module ${JSON.stringify(id)}; accepted modules: ${acceptedSet()}\n`,
     );
     return 1;
   }
@@ -146,14 +153,20 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   }
   if (version === null) {
     const latest = deps.latestVersion(manager, module.packageName);
-    if (latest !== null) {
-      if (!isExactVersion(latest))
-        return refuseVersion(io, module.packageName, latest, "the registry version");
-      version = latest;
+    if (latest === null) {
+      // No unpinned fallback: an install whose version we could not read must
+      // refuse, naming the package and the manager (opum-doc review of #10).
+      io.stderr.write(
+        `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing to install an unpinned spec\n`,
+      );
+      return 1;
     }
+    if (!isExactVersion(latest))
+      return refuseVersion(io, module.packageName, latest, "the registry version");
+    version = latest;
   }
 
-  const spec = version === null ? module.packageName : `${module.packageName}@${version}`;
+  const spec = `${module.packageName}@${version}`;
   return report(deps.run(manager, installArgs(manager, [spec])), io);
 }
 
@@ -221,7 +234,9 @@ function pairTarget(
     latest.map(([, version]) => version).filter((version): version is string => version !== null),
   );
   if (distinct.size === 0) {
-    io.stderr.write(`opum: could not read a registry version for ${pairName(fullPair)}\n`);
+    io.stderr.write(
+      `opum: could not read a registry version for ${pairName(fullPair)} from ${manager}; refusing\n`,
+    );
     return null;
   }
   if (distinct.size > 1) {
@@ -321,11 +336,15 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
     latestVersion: (manager, packageName) => {
-      // npm and pnpm share `view <pkg> version`; bun exposes it under `pm`.
+      // The lookup must not read a registry from the cwd (opum-doc review of
+      // #10): npm and bun take `-g`; pnpm rejects `-g`, so it gets an explicit
+      // registry. runManager additionally pins the cwd to packageRoot.
       const args =
-        manager === "bun"
-          ? ["pm", "view", packageName, "version"]
-          : ["view", packageName, "version"];
+        manager === "npm"
+          ? ["view", "-g", packageName, "version"]
+          : manager === "bun"
+            ? ["pm", "view", "-g", packageName, "version"]
+            : ["view", `--registry=${PUBLIC_REGISTRY}`, packageName, "version"];
       const result = runManager(manager, args, env);
       if (result.status !== 0) return null;
       // Strip only the trailing newline; anything else (spaces, extra text)

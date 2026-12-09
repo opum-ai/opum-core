@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
   acceptedSet,
   addModule,
   isExactVersion,
   listInstalled,
+  PUBLIC_REGISTRY,
+  realInstallerDeps,
   trimTrailingNewline,
   updateAll,
   type InstallerDeps,
@@ -59,6 +64,18 @@ function fakeDeps(
     listOnPath: () => config.onPath ?? [],
     detectPresence: (id: string) => config.legacy?.[id] ?? null,
   };
+}
+
+/** Write a fake manager executable that records its argv and cwd to `out` and prints a version. */
+function writeFakeManager(dir: string, name: string, out: string): void {
+  const content = `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }));
+process.stdout.write("1.2.3\\n");
+`;
+  const path = join(dir, name);
+  writeFileSync(path, content);
+  chmodSync(path, 0o755);
 }
 
 test("the accepted set names exactly context and tasks", () => {
@@ -160,6 +177,43 @@ test("opum add installs the registry latest with --ignore-scripts when no mate i
   expect(deps.runs).toEqual([
     { manager: "npm", args: ["install", "-g", "--ignore-scripts", "@opum-ai/tasks@1.2.3"] },
   ]);
+});
+
+test("opum add refuses a null registry answer and never installs an unpinned spec", () => {
+  const io = memoryIo();
+  const deps = fakeDeps(); // latestVersion returns null
+  expect(addModule("tasks", io, deps)).toBe(1);
+  expect(deps.runs).toEqual([]);
+  expect(io.err).toContain("could not read a registry version");
+  expect(io.err).toContain("refusing to install an unpinned spec");
+});
+
+test("version lookup passes -g (npm/bun) or --registry (pnpm) and pins cwd to packageRoot", () => {
+  const cases: [PackageManager, string[]][] = [
+    ["npm", ["view", "-g", "@opum-ai/tasks", "version"]],
+    ["bun", ["pm", "view", "-g", "@opum-ai/tasks", "version"]],
+    ["pnpm", ["view", `--registry=${PUBLIC_REGISTRY}`, "@opum-ai/tasks", "version"]],
+  ];
+  for (const [manager, expected] of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "opum-pm-"));
+    const packageRoot = mkdtempSync(join(tmpdir(), "opum-root-"));
+    const out = join(dir, "out.json");
+    writeFakeManager(dir, manager, out);
+    const deps = realInstallerDeps({ packageRoot, path: dir, platform: process.platform });
+    expect({ manager, version: deps.latestVersion(manager, "@opum-ai/tasks") }).toEqual({
+      manager,
+      version: "1.2.3",
+    });
+    const recorded = JSON.parse(readFileSync(out, "utf8")) as {
+      argv: string[];
+      cwd: string;
+    };
+    expect({ manager, argv: recorded.argv }).toEqual({ manager, argv: expected });
+    expect({ manager, cwd: realpathSync(recorded.cwd) }).toEqual({
+      manager,
+      cwd: realpathSync(packageRoot),
+    });
+  }
 });
 
 test("opum add pair-locks to the mate's exact version when the mate is installed (Q3 A)", () => {

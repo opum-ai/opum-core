@@ -72,6 +72,10 @@ export function runManager(
   const result = spawnSync(plan.file, [...plan.argv], {
     encoding: "utf8",
     windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
+    // Pin the working directory to Core's own install dir so a checkout cannot
+    // choose the registry through a cwd .npmrc/bunfig.toml (opum-doc's review
+    // of #10). Detection and installs inherit the same pin.
+    cwd: env.packageRoot,
   });
   return {
     status: result.status,
