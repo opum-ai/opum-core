@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-npm/
+*.tsbuildinfo
+
+# Per-platform compiled binaries, should Core ever ship any (release build
+# artefacts). Source launchers and package templates stay tracked.
+npm/*/bin/
+
+# Test / coverage
+coverage/
+
+# Claude Code session-continuity runtime artifacts. Handovers kept for history
+# live under archive/handovers/, not here.
+.claude/handovers/
+.claude/sessions/
+.claude/.session-id
+# Agent worktrees and local permission overrides are machine-local.
+.claude/worktrees/
+.claude/settings.json
+.claude/settings.local.json
+
+# .quest/ is committed and tracked — never gitignore it.
