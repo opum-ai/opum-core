@@ -10,7 +10,10 @@
  * - `DiagnosticErrorType` excludes `uncaught` (point 3: its placement is open)
  *   and `indeterminate` (point 2: exit 7 is not built).
  * - No `input` field on the diagnostic envelope (point 4: its type is open).
- * - `schemaVersion` is the literal `1`, not a per-kind version (point 5).
+ * - `schemaVersion` is the literal `1` and `kind` is a plain `string`: the
+ *   per-kind schema version AND the dotted-kind template literal are both OPEN
+ *   with opum-doc (point 5; opum-tasks types it `${string}.${string}`,
+ *   opum-context types it `string`, so neither shape is settled here).
  *
  * `principal` is the last top-level key of BOTH envelopes (§2), so the
  * constructors below fix that order rather than relying on caller literals.
@@ -33,7 +36,7 @@ export type DiagnosticErrorType =
  */
 export interface ResultEnvelope<TData extends object | readonly unknown[]> {
   readonly schemaVersion: 1;
-  readonly kind: `${string}.${string}`;
+  readonly kind: string;
   readonly data: TData;
   readonly principal: null;
 }
@@ -48,7 +51,7 @@ export interface DiagnosticEnvelope {
 
 /** Wrap a command result in the success envelope, `principal` last. */
 export function success<TData extends object | readonly unknown[]>(
-  kind: `${string}.${string}`,
+  kind: string,
   data: TData,
 ): ResultEnvelope<TData> {
   // Key ORDER is contract: `principal` is the last top-level key (§2).
