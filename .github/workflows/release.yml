@@ -4,8 +4,8 @@ name: Release
 # per opum-ai/opum-doc#2330; OCORE-24, DEC-331 (a7): option B). The GATE, PACKAGE and
 # PLAN jobs hold no credential. The PUBLISH job is the only job with id-token, the
 # npm-release environment and the stage-only token; it has NO checkout and runs NO
-# repository code, and it stays FAIL-CLOSED (its first step refuses every run) until
-# the route-complete change removes that step. Manual dispatch only, from main, so
+# repository code. OCORE-24 PR 2 removed its fail-closed first step once the
+# route-complete test proved every route leg; Manual dispatch only, from main, so
 # committing or tagging can never start a release.
 #
 # gate:    proves WHICH CI run built the dispatched commit (the which-run proof,
@@ -272,11 +272,6 @@ jobs:
       PLAN_SHA512: ${{ needs.plan.outputs.sha512 }}
       ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
     steps:
-      - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)
-        shell: bash
-        run: |
-          echo "::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged."
-          exit 1
       - name: Re-check the values this job received (presence and grammar)
         shell: bash
         run: |

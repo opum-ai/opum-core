@@ -7,10 +7,10 @@ import { join } from "node:path";
 import { ciWorkflowProblems, workflowProblems, yamlKeyProblems } from "./release-workflow-scan";
 
 /**
- * OCORE-20a: hardening of the armed release workflow. Step 0 stays; nothing here changes
- * behaviour. N1 (with: pins), N2 (env values and needs), N3 (every run text), the duplicate
- * and merge key refusal, and N4c (ci.yml refuses a committed .npmrc). Each rule goes red under a
- * mutation and the clean file is the positive control in the same run.
+ * OCORE-20a: hardening of the release workflow. (OCORE-24 PR 2 has since removed step 0 and flipped
+ * ARMED false; nothing in this file depended on the armed state.) N1 (with: pins), N2 (env values and
+ * needs), N3 (every run text), the duplicate and merge key refusal, and N4c (ci.yml refuses a committed
+ * .npmrc). Each rule goes red under a mutation and the clean file is the positive control in the same run.
  */
 
 const root = join(__dirname, "..");

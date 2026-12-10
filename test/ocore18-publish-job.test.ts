@@ -21,9 +21,9 @@ import { verifyWorkflowProblems } from "./release-verify-scan";
 import { workflowProblems, workflowProblemsWithRoute } from "./release-workflow-scan";
 
 /**
- * OCORE-18: the credential job. It lands FAIL-CLOSED (its first step refuses
- * every run) until OCORE-19 and OCORE-20 are on the route. Every refusal below
- * is proved beside a clean case in the same test.
+ * OCORE-18: the credential job. OCORE-24 PR 2 removed its fail-closed first step once the
+ * route-complete test proved every route leg; the job is now the live staging path. Every
+ * refusal below is proved beside a clean case in the same test.
  */
 
 const root = join(__dirname, "..");
@@ -150,7 +150,6 @@ const replaceLast = (source: string, find: string, replace: string) => {
 };
 const PUBLISH_START = text.indexOf("\n  publish:\n");
 const inPublish = (change: (job: string) => string) => text.slice(0, PUBLISH_START) + change(text.slice(PUBLISH_START));
-const REFUSAL = /      - name: Refuse every release until[\s\S]*?exit 1\n/;
 const PUBLISH_CHECKOUT = "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: ${{ needs.gate.outputs.proven_sha }}\n          persist-credentials: false\n";
 
 test("the package job exports the sha512 the publish job compares", () => {

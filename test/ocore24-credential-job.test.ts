@@ -86,8 +86,8 @@ const planSteps: any[] = doc.jobs.plan.steps;
 
 // --- positive control and structure ---------------------------------------------------------------
 
-test("positive control: the real files scan clean, step 0 is armed, and the credential job has the B shape", () => {
-  expect(ARMED).toBe(true);
+test("positive control: the real files scan clean, step 0 is removed (ARMED false), and the credential job has the B shape", () => {
+  expect(ARMED).toBe(false);
   expect(workflowProblems(text)).toEqual([]);
   expect(Object.keys(doc.jobs)).toEqual(["gate", "package", "plan", "publish", "next-step"]);
   const publish = doc.jobs.publish;
@@ -96,11 +96,13 @@ test("positive control: the real files scan clean, step 0 is armed, and the cred
   expect(publish.needs).toEqual(["package", "plan"]);
   expect(publish.permissions).toEqual({ contents: "read", "id-token": "write" });
   expect(Object.keys(publish.env).sort()).toEqual(["ARTIFACT_ID", "PLAN_SHA512", "SHA512", "TAG", "VERSION"]);
-  // no checkout, no repository file, no node: the whole job's run text, tokenised
+  // no checkout, no repository file, no node: the whole job's run text, tokenised — every step,
+  // including the first (INPUTS_RUN) now that the armed refusal is gone
   expect(publishSteps.some((s) => /checkout/.test(s.uses ?? ""))).toBe(false);
-  for (const step of publishSteps.slice(1)) expect(repoCodeProblems(String(step.run ?? "")), step.name).toEqual([]);
-  expect(publishSteps[0].run).toBe(REFUSAL_RUN);
-  expect(publishSteps.length).toBe(11);
+  for (const step of publishSteps) expect(repoCodeProblems(String(step.run ?? "")), step.name).toEqual([]);
+  expect(publishSteps[0].run).toBe(INPUTS_RUN);
+  expect(publishSteps.some((s) => s.run === REFUSAL_RUN)).toBe(false);
+  expect(publishSteps.length).toBe(10);
   // the node-tar parity step is present, opens with the guard, and runs only the one pinned node call
   const nodetarStep = publishSteps.find((s) => s.run === NODETAR_RUN);
   expect(nodetarStep).toBeDefined();
@@ -119,12 +121,32 @@ test("positive control: the real files scan clean, step 0 is armed, and the cred
   // the tarball arrives by the producer's artifact id, and plan re-verifies by the same id
   for (const list of [publishSteps, planSteps])
     expect(list.find((s) => /download-artifact/.test(s.uses ?? "")).with).toEqual({ "artifact-ids": "${{ needs.package.outputs.artifact_id }}", path: "dl", "merge-multiple": true });
-  // an option that tries to supply a route or disarm the scan changes nothing
-  const removed = text.replace(/      - name: Refuse every release until[\s\S]*?exit 1\n/, "");
-  expect(removed).not.toBe(text);
-  expect((workflowProblems as (...args: unknown[]) => string[])(removed, { route: [], armed: false }).join("\n")).toMatch(/first step/);
-  expect(workflowProblemsWithRoute(removed, verifyText, { armed: false })).toEqual([]);
-  expect(workflowProblemsWithRoute(removed, verifyText, {}).join("\n")).toMatch(/first step/);
+  // the seam: the shipped file is disarmed and a caller option cannot change that; the armed form is
+  // accepted ONLY with the refusal as exactly step 0, and re-adding it to the shipped file is red.
+  const REFUSAL_STEP = `      - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)
+        shell: bash
+        run: |
+          echo "::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged."
+          exit 1
+`;
+  const recheck = "      - name: Re-check the values this job received (presence and grammar)";
+  const armedText = text.replace("    steps:\n" + recheck, "    steps:\n" + REFUSAL_STEP + recheck);
+  expect(armedText).not.toBe(text);
+  expect(workflowProblemsWithRoute(armedText, verifyText, { armed: true })).toEqual([]);
+  expect(workflowProblemsWithRoute(armedText, verifyText, { armed: false }).join("\n")).toMatch(/live steps|byte for byte/);
+  expect(workflowProblemsWithRoute(armedText, verifyText).join("\n")).toMatch(/live steps|byte for byte/);
+  expect((workflowProblems as (...args: unknown[]) => string[])(armedText, { route: [], armed: false }).join("\n")).toMatch(/live steps|byte for byte/);
+  expect(workflowProblemsWithRoute(text, verifyText, { armed: true }).join("\n")).toMatch(/first step/);
+  // a softened or key-extended refusal is refused on the armed side too
+  const softened = armedText.replace("          exit 1\n" + recheck, "          exit 0\n" + recheck);
+  expect(softened).not.toBe(armedText);
+  expect(workflowProblemsWithRoute(softened, verifyText, { armed: true }).join("\n")).toMatch(/first step/);
+  const extraKey = armedText.replace(
+    '        shell: bash\n        run: |\n          echo "::error::the credential job is closed',
+    '        shell: bash\n        continue-on-error: true\n        run: |\n          echo "::error::the credential job is closed',
+  );
+  expect(extraKey).not.toBe(armedText);
+  expect(workflowProblemsWithRoute(extraKey, verifyText, { armed: true }).join("\n")).toMatch(/first step|continue-on-error/);
 });
 
 // --- the static rules, each red ------------------------------------------------------------------
@@ -226,7 +248,7 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["actions: write on publish", inPublish((j) => must(j, "      id-token: write\n", "      id-token: write\n      actions: write\n")), /permission/],
     ["a secret in the plan job", inPlan((j) => must(j, "          GH_TOKEN: ${{ github.token }}", "          GH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}")), /secret/],
     ["an environment on the plan job", inPlan((j) => must(j, "    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    environment: npm-release\n")), /environment|keys/],
-    ["a duplicate steps key in publish", inPublish((j) => must(j, "    steps:\n      - name: Refuse", "    steps: []\n    steps:\n      - name: Refuse")), /duplicate key steps/],
+    ["a duplicate steps key in publish", inPublish((j) => must(j, "    steps:\n      - name: Re-check", "    steps: []\n    steps:\n      - name: Re-check")), /duplicate key steps/],
     ["a << merge key in publish", inPublish((j) => must(j, "    env:\n      VERSION:", "    <<: {x: y}\n    env:\n      VERSION:")), /merge key/],
     // the plan job: the preflight, PROVEN == GITHUB_SHA, the inputs
     ["the preflight removed from the plan job", inPlan((j) => j.replace(/      - name: Preflight[\s\S]*$/, "\n")), /plan job has 6 live steps|plan step 7/],
@@ -235,9 +257,9 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["the plan job's outputs from an input", inPlan((j) => must(j, "tag: ${{ steps.verify.outputs.tag }}", "tag: ${{ inputs.tag }}")), /plan job outputs/],
     ["the plan job downloading by name", inPlan((j) => must(j, "          artifact-ids: ${{ needs.package.outputs.artifact_id }}\n", "          name: opum-core-release-tarball\n")), /with: is not exactly/],
     ["the package job exporting no artifact id", must(text, "      artifact_id: ${{ steps.upload.outputs.artifact-id }}\n", ""), /artifact_id/],
-    // step 0
-    ["step 0 with an extra key", must(text, "      - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)\n        shell: bash\n", "      - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)\n        shell: bash\n        continue-on-error: true\n"), /first step|continue-on-error/],
-    ["step 0 softened", must(text, "exit 1\n      - name: Re-check", "exit 0\n      - name: Re-check"), /first step/],
+    // the first live step is scanned for repository code now that the armed refusal is gone: with
+    // ARMED=false an inherited first-step exemption would let this through silently.
+    ["a repository invocation planted in the first live step", must(text, "          [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]", "          node scripts/evil.mjs\n          [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]"), /runs node|names the script/],
   ];
   for (const [label, mutated, re] of cases) {
     expect(mutated, `${label} did not change the file`).not.toBe(text);
@@ -269,7 +291,7 @@ test("the tokenised repository-code rule refuses a runtime, a script and an unpi
     ["the pinned call with one changed byte", NODETAR_NODE_CALL.replace("strict:true", "strict:false") + "\n", /runs node/],
   ];
   for (const [label, run, re] of reds) expect(repoCodeProblems(run).join("\n"), label).toMatch(re);
-  for (const step of publishSteps.slice(1)) expect(repoCodeProblems(String(step.run ?? "")), String(step.name)).toEqual([]);
+  for (const step of publishSteps) expect(repoCodeProblems(String(step.run ?? "")), String(step.name)).toEqual([]);
   expect(repoCodeProblems(INSTALL_RUN)).toEqual([]);
   expect(repoCodeProblems(TOKEN_RUN)).toEqual([]);
   expect(repoCodeProblems(STAGE_RUN)).toEqual([]);

@@ -8,8 +8,9 @@ import { checkEnvironmentPolicy } from "../scripts/release-plan.mjs";
 import { workflowProblemsWithRoute } from "./release-workflow-scan";
 
 /**
- * OCORE-20b2a: the credential job's guards, with step 0 STILL ARMED (OCORE-24 PR 2 removes it after the
- * design ruling). The route is scanned from release-verify.yml on disk by workflowProblems itself; the
+ * OCORE-20b2a: the credential job's guards, with step 0 REMOVED and ARMED flipped false (OCORE-24 PR 2);
+ * the armed side is still proved through workflowProblemsWithRoute({armed:true}). The route is scanned
+ * from release-verify.yml on disk by workflowProblems itself; the
  * environment-policy preflight (custom policy AND main-only branch list, token on stdin, https only)
  * runs before the first token read; a secretless guard step sits directly before the token step and
  * the same guard opens both token steps (N4a, N4d); both npm calls name the registries (N4b).
@@ -147,12 +148,23 @@ test("b: the real curl refuses a non-https URL under --proto =https, and the sea
   const plain = spawnSync("curl", ["-sS", "--proto", "=https", "-o", "/dev/null", "http://127.0.0.1:9/"], { encoding: "utf8" });
   expect(plain.status).not.toBe(0);
   expect(plain.stderr).toMatch(/protocol|not supported|disabled/i);
-  // a: the armed default cannot be flipped by an empty or undefined option
-  const removed = text.replace(/      - name: Refuse every release until[\s\S]*?exit 1\n/, "");
-  expect(removed).not.toBe(text);
-  expect(workflowProblemsWithRoute(removed, verifyText, {}).join("\n")).toMatch(/first step/);
-  expect(workflowProblemsWithRoute(removed, verifyText, { armed: undefined }).join("\n")).toMatch(/first step/);
-  expect(workflowProblemsWithRoute(removed, verifyText).join("\n")).toMatch(/first step/);
-  expect(workflowProblemsWithRoute(removed, verifyText, { armed: false })).toEqual([]);
-  expect(workflowProblemsWithRoute(text, verifyText, {})).toEqual([]);
+  // a: ARMED is a module constant, not a caller switch. The shipped file is disarmed (OCORE-24 PR 2);
+  // arm it only by constructing the pinned refusal as exactly step 0, and the disarmed default refuses
+  // that text as an extra step. An empty or undefined option resolves to the same constant.
+  const recheck = "      - name: Re-check the values this job received (presence and grammar)";
+  const REFUSAL_STEP = `      - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)
+        shell: bash
+        run: |
+          echo "::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged."
+          exit 1
+`;
+  const armed = text.replace("    steps:\n" + recheck, "    steps:\n" + REFUSAL_STEP + recheck);
+  expect(armed).not.toBe(text);
+  expect(workflowProblemsWithRoute(armed, verifyText, { armed: true })).toEqual([]);
+  expect(workflowProblemsWithRoute(armed, verifyText).join("\n")).toMatch(/live steps|byte for byte/);
+  expect(workflowProblemsWithRoute(armed, verifyText, { armed: undefined }).join("\n")).toMatch(/live steps|byte for byte/);
+  expect(workflowProblemsWithRoute(armed, verifyText, {}).join("\n")).toMatch(/live steps|byte for byte/);
+  expect(workflowProblemsWithRoute(text, verifyText)).toEqual([]);
+  expect(workflowProblemsWithRoute(text, verifyText, { armed: false })).toEqual([]);
+  expect(workflowProblemsWithRoute(text, verifyText, { armed: true }).join("\n")).toMatch(/first step/);
 });
