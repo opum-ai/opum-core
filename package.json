@@ -43,8 +43,6 @@
   "devDependencies": {
     "@types/bun": "1.3.14",
     "@types/node": "22.20.7",
-    "pacote": "22.0.1",
-    "tar": "7.5.22",
     "typescript": "5.9.3"
   }
 }
