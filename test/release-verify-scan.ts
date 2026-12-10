@@ -1,13 +1,16 @@
 // The structural scanner over .github/workflows/release-verify.yml (OCORE-19). Like
 // release-workflow-scan.ts it scans the PARSED document. Every rule is mutated red in
 // test/ocore19-verify-workflow.test.ts.
-import { PUBLISH_USES } from "./release-workflow-scan";
+import { PUBLISH_USES, yamlKeyProblems } from "./release-workflow-scan";
 
 /** The only actions this workflow may run, at their pinned SHAs (checkout and setup-node). */
 export const VERIFY_USES = PUBLISH_USES.filter((uses) => !uses.startsWith("actions/download-artifact"));
 /** The first step and the proof step's run text, byte for byte, like G3's: verify's green is the only gate in front of finalize's tag. */
 export const REFUSE_RUN = "# %q makes a value one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\nif [[ \"$REF\" != \"refs/heads/main\" ]]; then\n  echo \"::error::release-verify.yml must be dispatched from main, not $(safe \"$REF\")\"\n  exit 1\nfi\nif ! [[ $RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then\n  echo \"::error::run_id $(safe \"$RUN_ID\") is not a plain positive integer\"\n  exit 1\nfi\nif ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n  echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n  exit 1\nfi\n";
 export const PROVE_RUN = "gh api \"repos/$REPO/actions/runs/$RUN_ID\" > run.json\nenv -u GH_TOKEN node scripts/prove-staging-run.mjs --run-json run.json --run-id \"$RUN_ID\" --repo \"$REPO\" | tee proof.txt\ngrep -E '^proven_sha=' proof.txt >> \"$GITHUB_OUTPUT\"\n";
+/** finalize's two run steps, byte for byte (OCORE-20b1): the tag is created at the proven SHA and its remote peel is asserted. */
+export const FINALIZE_CHECK_RUN = "[[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo \"::error::the verified run's proven_sha is empty or not 40 hex characters\"; exit 1; }\ntest \"$(git rev-parse HEAD)\" = \"$PROVEN\"\n";
+export const FINALIZE_TAG_RUN = "[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]] || { echo \"::error::version is not 1.0.0 or 1.0.0-rc.N\"; exit 1; }\ngit tag \"v$VERSION\" \"$PROVEN\"\nauth=\"$(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64 | tr -d '\\n')\"\necho \"::add-mask::$auth\"\nGIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0=\"AUTHORIZATION: basic $auth\" git push origin \"refs/tags/v$VERSION\"\ngit tag -d \"v$VERSION\"\ngit fetch --no-tags origin \"+refs/tags/v$VERSION:refs/tags/v$VERSION\"\ntest \"$(git rev-parse \"refs/tags/v$VERSION^{commit}\")\" = \"$PROVEN\" || { echo \"::error::the remote tag v$VERSION does not peel to the proven SHA\"; exit 1; }\necho \"tag v$VERSION peels to the proven SHA\"\n";
 export const JOB_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"];
 const STEP_KEYS = ["name", "id", "uses", "with", "shell", "env", "run"];
 const VERSION_RE = "^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$";
@@ -25,9 +28,9 @@ export const STEP_KEY_SETS: string[][] = [
   ["env", "name", "run", "shell"],
 ];
 
-/** `jobs` is the exact set of job names; OCORE-20 widens it to verify and finalize in its own change. */
-export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["verify"] }: { jobs?: string[] } = {}): string[] {
-  const problems: string[] = [];
+/** `jobs` is the exact set of job names: verify and finalize (OCORE-20b1). */
+export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["verify", "finalize"] }: { jobs?: string[] } = {}): string[] {
+  const problems: string[] = yamlKeyProblems(source);
   const doc = Bun.YAML.parse(source) as Record<string, any>;
   const whole = JSON.stringify(doc);
   // Nothing in this workflow reads a secret, mints a token, names an environment or stages anything.
@@ -106,5 +109,39 @@ export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["
   if (g3Run !== 'node scripts/verify-attestation.mjs --spec "@opum-ai/core@$VERSION" --proven-sha "$PROVEN"') problems.push("the G3 step is not byte for byte its pinned text");
   if (JSON.stringify(steps[g3]?.env) !== '{"VERSION":"${{ inputs.version }}","PROVEN":"${{ steps.prove.outputs.proven_sha }}"}') problems.push("the G3 step env is not exactly inputs.version and the proof's proven_sha (never an input)");
   if (JSON.stringify(verify.outputs) !== '{"proven_sha":"${{ steps.prove.outputs.proven_sha }}"}') problems.push("the verify job outputs are not exactly proven_sha from the proof step");
+
+  if (expectedJobs.includes("finalize")) problems.push(...finalizeProblems(jobs.finalize));
+  return problems;
+}
+
+/**
+ * finalize (OCORE-20b1): the only contents: write job. It needs exactly verify, runs three steps in
+ * order (a checkout at the verified SHA, a HEAD check, the tag step), and takes the SHA ONLY from
+ * needs.verify.outputs.proven_sha through env. Every key, `with`, env value and run text is pinned.
+ */
+function finalizeProblems(job: Record<string, any> | undefined): string[] {
+  if (job === undefined) return ["there is no finalize job"];
+  const problems: string[] = [];
+  const PROVEN_EXPR = "${{ needs.verify.outputs.proven_sha }}";
+  if (JSON.stringify([job.needs].flat()) !== '["verify"]') problems.push("the finalize job does not need exactly verify");
+  if (Object.keys(job).sort().join() !== ["name", "needs", "permissions", "runs-on", "steps", "timeout-minutes"].join()) problems.push("the finalize job keys are not exactly name, needs, runs-on, timeout-minutes, permissions, steps");
+  if (JSON.stringify(job.permissions) !== '{"contents":"write"}') problems.push("the finalize permissions are not exactly contents: write");
+  const steps: Step[] = job.steps ?? [];
+  if (steps.length !== 3) problems.push(`the finalize job has ${steps.length} steps, expected exactly 3`);
+  const wantKeys = [["uses", "with"], ["env", "name", "run", "shell"], ["env", "name", "run", "shell"]];
+  steps.forEach((step, i) => {
+    if (wantKeys[i] !== undefined && Object.keys(step).sort().join() !== wantKeys[i]!.join()) problems.push(`finalize step ${i} has keys [${Object.keys(step).sort()}], not exactly [${wantKeys[i]}]`);
+    if (step.if !== undefined) problems.push(`finalize step ${i} has an if:`);
+  });
+  if (!/^actions\/checkout@[0-9a-f]{40}( |$)/.test(steps[0]?.uses ?? "")) problems.push("the finalize first step is not the pinned checkout");
+  if (JSON.stringify(steps[0]?.with) !== JSON.stringify({ ref: PROVEN_EXPR, "persist-credentials": false })) problems.push("the finalize checkout `with` is not exactly ref: needs.verify.outputs.proven_sha and persist-credentials: false");
+  if (runOf(steps[1]) !== FINALIZE_CHECK_RUN) problems.push("the finalize HEAD check is not byte for byte its pinned text");
+  if (JSON.stringify(steps[1]?.env) !== JSON.stringify({ PROVEN: PROVEN_EXPR })) problems.push("the finalize HEAD check env is not exactly PROVEN from needs.verify.outputs.proven_sha");
+  if (runOf(steps[2]) !== FINALIZE_TAG_RUN) problems.push("the finalize tag step is not byte for byte its pinned text (real ^{commit} peel against $PROVEN)");
+  if (JSON.stringify(steps[2]?.env) !== JSON.stringify({ GH_TOKEN: "${{ github.token }}", VERSION: "${{ inputs.version }}", PROVEN: PROVEN_EXPR })) problems.push("the finalize tag step env is not exactly github.token, inputs.version and PROVEN from needs.verify.outputs.proven_sha (never an input or a ref)");
+  // The tag SHA comes from the verified run record alone.
+  if ((JSON.stringify(job).match(/needs\.verify\.outputs\.proven_sha/g) ?? []).length !== 3) problems.push("needs.verify.outputs.proven_sha appears in finalize other than in the checkout ref and the two PROVEN envs");
+  if (/github\.(sha|ref|event|head_ref)|steps\./.test(JSON.stringify(job))) problems.push("finalize reads github.sha, github.ref, github.event or a step output: the tag SHA comes only from needs.verify.outputs.proven_sha");
+  if (/inputs\./.test(JSON.stringify({ ...job, steps: steps.map((step) => ({ ...step, env: { ...step.env, VERSION: undefined } })) }))) problems.push("finalize reads an input other than inputs.version");
   return problems;
 }

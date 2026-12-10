@@ -8,9 +8,11 @@ name: Release verify
 # and G3 fails closed, so "not yet approved" can never read as a pass.
 #
 # The `verify` job holds NO credential, NO environment and NO id-token, by construction: it reads
-# public registry data and one run record. OCORE-20 adds `finalize` here, `needs: verify`, the only
-# job with `contents: write`, which creates the tag at the proven SHA and asserts the peel; so the
-# tag exists only after G3. Manual dispatch from main only, refused in the job itself.
+# public registry data and one run record. `finalize` (OCORE-20b1) needs `verify`, is the only job
+# with `contents: write`, creates the tag at the proven SHA read ONLY from the verified run record
+# (needs.verify.outputs.proven_sha, never an input and never a ref) and asserts the tag it reads
+# back from the remote peels to that SHA; so the tag exists only after G3. Manual dispatch from
+# main only, refused in the job itself.
 
 on:
   workflow_dispatch:
@@ -83,3 +85,40 @@ jobs:
           VERSION: ${{ inputs.version }}
           PROVEN: ${{ steps.prove.outputs.proven_sha }}
         run: node scripts/verify-attestation.mjs --spec "@opum-ai/core@$VERSION" --proven-sha "$PROVEN"
+
+  finalize:
+    name: finalize (create the tag at the proven SHA and assert its peel)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The ONLY job with contents: write. It runs no repository script: only git, at the proven SHA.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.verify.outputs.proven_sha }}
+          persist-credentials: false
+      - name: Check out the proven SHA, not a moved ref
+        shell: bash
+        env:
+          PROVEN: ${{ needs.verify.outputs.proven_sha }}
+        run: |
+          [[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the verified run's proven_sha is empty or not 40 hex characters"; exit 1; }
+          test "$(git rev-parse HEAD)" = "$PROVEN"
+      - name: Create the tag at the proven SHA and assert the remote tag peels to it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PROVEN: ${{ needs.verify.outputs.proven_sha }}
+        run: |
+          [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version is not 1.0.0 or 1.0.0-rc.N"; exit 1; }
+          git tag "v$VERSION" "$PROVEN"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin "refs/tags/v$VERSION"
+          git tag -d "v$VERSION"
+          git fetch --no-tags origin "+refs/tags/v$VERSION:refs/tags/v$VERSION"
+          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || { echo "::error::the remote tag v$VERSION does not peel to the proven SHA"; exit 1; }
+          echo "tag v$VERSION peels to the proven SHA"
