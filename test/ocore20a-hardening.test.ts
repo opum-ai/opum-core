@@ -1,10 +1,10 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { workflowProblems, yamlKeyProblems } from "./release-workflow-scan";
+import { ciWorkflowProblems, workflowProblems, yamlKeyProblems } from "./release-workflow-scan";
 
 /**
  * OCORE-20a: hardening of the armed release workflow. Step 0 stays; nothing here changes
@@ -112,22 +112,97 @@ test("N4c: ci.yml carries a step that refuses a committed .npmrc, run red and gr
   expect(String(steps[at - 1].uses)).toMatch(/actions\/checkout/);
   expect(steps.findIndex((s) => /bun install/.test(s.run ?? ""))).toBeGreaterThan(at);
   const run: string = steps[at].run;
-  const treeWith = (file?: string) => {
+  const treeWith = (file?: string, kind?: "symlink" | "dir") => {
     const dir = mkdtempSync(join(tmpdir(), "ocore20a-"));
     made.push(dir);
     mkdirSync(join(dir, ".git"));
     writeFileSync(join(dir, ".git", ".npmrc"), "ignored: inside .git\n");
     mkdirSync(join(dir, "pkg/deep"), { recursive: true });
     writeFileSync(join(dir, "package.json"), "{}\n");
-    if (file) writeFileSync(join(dir, file), "registry=https://evil.example/\n");
+    if (file) {
+      mkdirSync(join(dir, file, ".."), { recursive: true });
+      writeFileSync(join(dir, file), "registry=https://evil.example/\n");
+    }
+    if (kind === "symlink") symlinkSync("/nonexistent-target", join(dir, "pkg/.npmrc"));
+    if (kind === "dir") mkdirSync(join(dir, "pkg/.npmrc"));
     return spawnSync("bash", ["-eo", "pipefail", "-c", run], { cwd: dir, encoding: "utf8" });
   };
   const clean = treeWith();
   expect(clean.status, clean.stderr).toBe(0);
   expect(clean.stdout).toContain("no .npmrc in the tree");
-  for (const file of [".npmrc", "pkg/deep/.npmrc", ".NPMRC"]) {
+  for (const file of [".npmrc", "pkg/deep/.npmrc", ".NPMRC", ".hidden/sub/.npmrc"]) {
     const red = treeWith(file);
     expect(red.status, file).toBe(1);
     expect(red.stdout, file).toContain("::error::a committed .npmrc is refused");
+  }
+  for (const kind of ["symlink", "dir"] as const) {
+    const red = treeWith(undefined, kind);
+    expect(red.status, kind).toBe(1);
+    expect(red.stdout, kind).toContain("::error::a committed .npmrc is refused");
+  }
+});
+
+test("N4c cannot be disabled: ci.yml is scanned structurally, the real file is the clean control", () => {
+  const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
+  expect(ciWorkflowProblems(ci)).toEqual([]);
+  const STEP = "      - name: refuse a committed .npmrc anywhere in the tree\n        shell: bash\n";
+  const JOB = "    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n";
+  expect(ci).toContain(STEP);
+  expect(ci).toContain(JOB);
+  const cases: Array<[string, string, RegExp]> = [
+    ["continue-on-error on the step", ci.replace(STEP, STEP + "        continue-on-error: true\n"), /keys name, shell, run/],
+    ["if: false on the step", ci.replace(STEP, STEP + "        if: false\n"), /keys name, shell, run/],
+    ["a working-directory on the step", ci.replace(STEP, STEP + "        working-directory: .github\n"), /keys name, shell, run/],
+    ["a custom shell", ci.replace(STEP, STEP.replace("shell: bash", "shell: python {0}")), /shell is not bash/],
+    ["BASH_ENV on the step", ci.replace(STEP, STEP + "        env:\n          BASH_ENV: ./x.sh\n"), /keys name, shell, run/],
+    ["the step's run softened", ci.replace("            exit 1\n          fi\n          echo \"no .npmrc", "            exit 0\n          fi\n          echo \"no .npmrc"), /run text/],
+    ["the step moved after the install", ci.replace(/      # N4c[\s\S]*?echo "no \.npmrc in the tree"\n/, "").replace("      - name: typecheck", STEP + '        run: echo "no .npmrc in the tree"\n      - name: typecheck'), /directly after the checkout/],
+    ["continue-on-error on the job", ci.replace(JOB, "    continue-on-error: true\n" + JOB), /source-gates has continue-on-error/],
+    ["if on the job", ci.replace(JOB, "    if: false\n" + JOB), /source-gates has if/],
+    ["env on the job", ci.replace(JOB, "    env:\n      BASH_ENV: ./x.sh\n" + JOB), /source-gates has env/],
+    ["defaults on the job", ci.replace(JOB, "    defaults:\n      run:\n        shell: sh\n" + JOB), /source-gates has defaults/],
+    ["a workflow-level env", ci.replace("\njobs:\n", "\nenv:\n  BASH_ENV: ./x.sh\n\njobs:\n"), /workflow-level env/],
+    ["workflow-level defaults", ci.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: sh\n\njobs:\n"), /workflow-level defaults/],
+    ["a self-hosted runner", ci.replace(JOB, JOB.replace("ubuntu-latest", "self-hosted")), /ubuntu-latest/],
+  ];
+  for (const [label, source, re] of cases) {
+    expect(source, `${label} did not change the file`).not.toBe(ci);
+    expect(ciWorkflowProblems(source).join("\n"), label).toMatch(re);
+  }
+});
+
+test("a non-secret env on a publish uses step hits the key-set rule and the allowlist rule", () => {
+  const cases: Array<[string, (j: string) => string]> = [
+    ["GIT_CONFIG_COUNT on the checkout", (j) => j.replace("      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:", "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        env:\n          GIT_CONFIG_COUNT: \"1\"\n        with:")],
+    ["LD_PRELOAD on setup-node", (j) => j.replace("          registry-url: https://registry.npmjs.org\n", "          registry-url: https://registry.npmjs.org\n        env:\n          LD_PRELOAD: ./x.so\n")],
+  ];
+  for (const [label, change] of cases) {
+    const mutated = inPublish(change);
+    expect(mutated, label).not.toBe(text);
+    const problems = workflowProblems(mutated).join("\n");
+    expect(problems, `${label}: key-set rule`).toMatch(/publish step \d+ keys/);
+    expect(problems, `${label}: allowlist rule`).toMatch(/outside the exact allowlist/);
+  }
+});
+
+test("yamlKeyProblems unquotes and trims keys, so a quoted or space-padded duplicate is caught", () => {
+  for (const dup of ['"publish":', "'publish':", "publish :"]) {
+    const source = text + `\n  ${dup}\n    runs-on: ubuntu-latest\n    steps: []\n`;
+    expect(yamlKeyProblems(source).join("\n"), dup).toMatch(/duplicate key publish/);
+  }
+  expect(yamlKeyProblems(text + '\n  "<<": {x: y}\n').join("\n")).toMatch(/merge key/);
+});
+
+test("step 0's keys and the publish permissions are pinned exactly", () => {
+  const cases: Array<[string, (j: string) => string, RegExp]> = [
+    ["an id on the refusal", (j) => j.replace("      - name: Refuse every release until G3 and the finalize peel are on the route\n        shell: bash\n", "      - name: Refuse every release until G3 and the finalize peel are on the route\n        id: x\n        shell: bash\n"), /first step/],
+    ["a working-directory on the refusal", (j) => j.replace("      - name: Refuse every release until G3 and the finalize peel are on the route\n        shell: bash\n", "      - name: Refuse every release until G3 and the finalize peel are on the route\n        shell: bash\n        working-directory: /tmp\n"), /first step/],
+    ["a second permission on the publish job", (j) => j.replace("      id-token: write\n", "      id-token: write\n      actions: read\n"), /permissions are not exactly|permission actions/],
+    ["publish contents widened to write", (j) => j.replace("      contents: read\n      id-token: write", "      contents: write\n      id-token: write"), /permissions are not exactly|permission contents/],
+  ];
+  for (const [label, change, re] of cases) {
+    const mutated = inPublish(change);
+    expect(mutated, label).not.toBe(text);
+    expect(workflowProblems(mutated).join("\n"), label).toMatch(re);
   }
 });

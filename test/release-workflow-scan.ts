@@ -84,8 +84,9 @@ export function yamlKeyProblems(source: string): string[] {
       fresh = true;
     }
     if (/(^|[:\s])[&*][\w-]+/.test(rest.replace(/\$\{\{.*?\}\}/g, "").replace(/(["']).*?\1/g, ""))) problems.push(`line ${n + 1}: a YAML anchor or alias`);
-    const key = /^("[^"]*"|'[^']*'|[^\s#'"][^:]*?):(\s|$)/.exec(rest)?.[1];
-    if (key === undefined) return;
+    const rawKey = /^("[^"]*"|'[^']*'|[^\s#'"][^:]*?):(\s|$)/.exec(rest)?.[1];
+    if (rawKey === undefined) return;
+    const key = rawKey.trim().replace(/^(["'])(.*)\1$/, "$2").trim();
     if (key === "<<") problems.push(`line ${n + 1}: a << merge key`);
     while (frames.length && frames[frames.length - 1]!.col > col) frames.pop();
     if (fresh || frames.length === 0 || frames[frames.length - 1]!.col < col) {
@@ -140,6 +141,7 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
       if (!(credentialed && perm === "id-token" && level === "write") && level !== "read")
         problems.push(`job ${name}: permission ${perm} is ${level}`);
     if (credentialed && job.permissions?.["id-token"] !== "write") problems.push("the publish job lacks id-token: write");
+    if (credentialed && canon(job.permissions) !== canon({ contents: "read", "id-token": "write" })) problems.push("the publish job permissions are not exactly contents: read and id-token: write");
     if (!credentialed && /id-token/i.test(text)) problems.push(`job ${name} mentions id-token`);
     // The environment, the secret and the publish command belong to the publish job alone.
     if (credentialed) {
@@ -225,7 +227,7 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   if (canon(job.env) !== canon(PUBLISH_ENV)) problems.push("the publish job env values are not exactly the pinned expressions");
   const first = armed ? 0 : -1;
   if (armed) {
-    if (steps[0]?.uses !== undefined || runOf(steps[0]) !== REFUSAL_RUN)
+    if (steps[0]?.uses !== undefined || runOf(steps[0]) !== REFUSAL_RUN || Object.keys(steps[0] ?? {}).sort().join() !== "name,run,shell")
       problems.push("the fail-closed refusal is not the publish job's first step");
   }
   if (!armed) {
@@ -279,5 +281,33 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   if (stageCount !== 1) problems.push(`npm stage publish appears ${stageCount} times in the publish job's run text, expected exactly 1`);
   for (const step of steps) if (/\bbun\b|\btsc\b|npm pack|npm run|prepare-release-manifest/.test(runOf(step))) problems.push("the publish job rebuilds instead of staging the artifact");
   for (const step of steps) if (step.if !== undefined) problems.push("a publish step has an if:");
+  return problems;
+}
+
+/** N4c (OCORE-20a): the ci.yml step that refuses a committed .npmrc, byte for byte. */
+export const NPMRC_STEP_RUN =
+  'found="$(find . -path ./.git -prune -o -iname \'.npmrc\' -print)"\nif [ -n "$found" ]; then\n  echo "::error::a committed .npmrc is refused (it can redirect the release registry or token): $(printf \'%s\' "$found" | tr \'\\n\' \' \')"\n  exit 1\nfi\necho "no .npmrc in the tree"\n';
+
+/**
+ * The structural scan over ci.yml. prove-run requires a successful ci.yml run at the SHA, so the
+ * .npmrc step is the effective N4c gate and must not be disableable: a step key, a job key or a
+ * workflow-level env or defaults that could skip, soften or redirect it is a problem.
+ */
+export function ciWorkflowProblems(source: string): string[] {
+  const problems: string[] = yamlKeyProblems(source);
+  const doc = Bun.YAML.parse(source) as any;
+  if (doc.env !== undefined) problems.push("ci.yml has a workflow-level env");
+  if (doc.defaults !== undefined) problems.push("ci.yml has workflow-level defaults");
+  const job = doc.jobs?.["source-gates"];
+  if (job === undefined) return [...problems, "ci.yml has no source-gates job"];
+  for (const key of ["if", "continue-on-error", "env", "defaults", "container", "services"])
+    if (job[key] !== undefined) problems.push(`source-gates has ${key}`);
+  if (job["runs-on"] !== "ubuntu-latest") problems.push("source-gates does not run on exactly ubuntu-latest");
+  const steps: Step[] = job.steps ?? [];
+  if (!isCheckout(steps[0]) || Object.keys(steps[0] ?? {}).sort().join() !== "uses,with") problems.push("source-gates does not start with a bare checkout");
+  const step = steps[1];
+  if (step === undefined || Object.keys(step).sort().join() !== "name,run,shell") problems.push("the .npmrc step is not directly after the checkout with exactly the keys name, shell, run");
+  if (step?.shell !== "bash") problems.push("the .npmrc step shell is not bash");
+  if (runOf(step) !== NPMRC_STEP_RUN) problems.push("the .npmrc step run text is not byte for byte its pinned text");
   return problems;
 }
