@@ -118,8 +118,11 @@ if (fsp !== fs.promises) {
 }
 
 // --- the host-runtime guard ----------------------------------------------------------------------
-const nodePath = cp.spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
-if (nodePath === "") throw new Error("fixture guard: node is not on PATH; the suite needs it to exercise the pinned scripts");
+// Ask node for its own native execPath: bash's `command -v node` yields a POSIX path on Windows
+// (/c/hostedtoolcache/...) that fs cannot stat, and this preload runs on every test file there too.
+const nodeProbe = cp.spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" });
+const nodePath = (nodeProbe.stdout ?? "").trim();
+if (nodeProbe.status !== 0 || nodePath === "") throw new Error(`fixture guard: node is not on PATH; the suite needs it to exercise the pinned scripts (${(nodeProbe.stderr ?? "").trim()})`);
 const HOSTS = [nodePath, process.execPath];
 for (const p of HOSTS) assertHostRuntime(p);
 const HASHES = new Map(HOSTS.map((p) => [p, sha256(p)]));
