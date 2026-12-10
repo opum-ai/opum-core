@@ -5,8 +5,8 @@ name: Release
 # PLAN jobs hold no credential. The PUBLISH job is the only job with id-token, the
 # npm-release environment and the stage-only token; it has NO checkout and runs NO
 # repository code. OCORE-24 PR 2 removed its fail-closed first step once the
-# route-complete test proved every route leg; Manual dispatch only, from main, so
-# committing or tagging can never start a release.
+# route-complete test proved every route leg. Manual dispatch only (from main),
+# so committing or tagging can never start a release.
 #
 # gate:    proves WHICH CI run built the dispatched commit (the which-run proof,
 #          DEC-331 (a4)(i)) and fixes the PROVEN SHA every later job checks out.
