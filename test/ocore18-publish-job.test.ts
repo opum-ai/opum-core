@@ -17,6 +17,7 @@ import {
   escapeCommand,
   planRelease,
 } from "../scripts/release-plan.mjs";
+import { verifyWorkflowProblems } from "./release-verify-scan";
 import { workflowProblems } from "./release-workflow-scan";
 
 /**
@@ -183,20 +184,22 @@ const inPublish = (change: (job: string) => string) => text.slice(0, PUBLISH_STA
 const REFUSAL = /      - name: Refuse every release until[\s\S]*?exit 1\n/;
 const PUBLISH_CHECKOUT = "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: ${{ needs.gate.outputs.proven_sha }}\n          persist-credentials: false\n";
 
-test("the publish job is clean armed and, with the refusal removed, clean unarmed; the armed scan refuses the removal", () => {
+test("the publish job is clean armed and, with the refusal removed, clean unarmed given a clean route; the armed scan refuses the removal", () => {
   expect(workflowProblems(text)).toEqual([]);
   const removed = text.replace(REFUSAL, "");
   expect(removed).not.toBe(text);
-  // Removing the refusal alone is not enough: G3 and the finalize peel must be on the route.
-  expect(workflowProblems(removed, { armed: false }).join("\n")).toMatch(/verify-attestation[\s\S]*finalize/);
+  const verifyText = readFileSync(join(root, ".github/workflows/release-verify.yml"), "utf8");
+  const route = verifyWorkflowProblems(verifyText);
+  expect(route).toEqual([]);
+  // Removing the refusal alone is not enough: the release-verify.yml route must be scanned and clean.
+  expect(workflowProblems(removed, { armed: false }).join("\n")).toMatch(/route .* was not scanned/);
   expect(workflowProblems(removed).join("\n")).toMatch(/first step/);
-  // Refusal removed AND G3 and a finalize peel present: the unarmed scan accepts.
-  const onRoute =
-    removed +
-    "\n  finalize:\n    needs: publish\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - name: G3\n        shell: bash\n        run: node scripts/verify-attestation.mjs\n      - name: tag\n        shell: bash\n        run: |\n          git tag v\n          test \"$(git rev-parse v^{commit})\" = \"$PROVEN\"\n";
-  expect(workflowProblems(onRoute, { armed: false })).toEqual([]);
-  expect(workflowProblems(onRoute.replace("git tag v", "true"), { armed: false }).join("\n")).toMatch(/finalize/);
-  expect(workflowProblems(onRoute.replace("verify-attestation.mjs", "x.mjs"), { armed: false }).join("\n")).toMatch(/verify-attestation/);
+  expect(workflowProblems(removed, { armed: false, route })).toEqual([]);
+  // A softened G3 step or a finalize without its peel turns the unarmed scan red.
+  const softG3 = verifyWorkflowProblems(verifyText.replace('--proven-sha "$PROVEN"', '--proven-sha "$PROVEN" --skip'));
+  expect(workflowProblems(removed, { armed: false, route: softG3 }).join("\n")).toMatch(/release-verify\.yml: the G3 step is not byte for byte/);
+  const noPeel = verifyWorkflowProblems(verifyText.replace('test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || ', ""));
+  expect(workflowProblems(removed, { armed: false, route: noPeel }).join("\n")).toMatch(/release-verify\.yml: the finalize tag step is not byte for byte/);
 });
 
 test("each publish-job rule goes red when its line is mutated", () => {

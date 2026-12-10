@@ -9,8 +9,6 @@ const PUBLISH = "publish";
 /** OCORE-18's step 0, pinned byte for byte so it can only be removed, never softened. */
 export const REFUSAL_RUN =
   'echo "::error::the credential job is closed: OCORE-19 (G3, the attestation bind) and OCORE-20 (the finalize peel) are not on the release route yet, and OCORE-20 removes this step in the same change that adds the peel. Nothing was staged."\nexit 1\n';
-/** What OCORE-19 and OCORE-20 must put on the route before the refusal may go. */
-export const G3_MARKER = "verify-attestation.mjs";
 
 type Step = Record<string, any>;
 const runOf = (step: Step | undefined) => String(step?.run ?? "");
@@ -107,7 +105,7 @@ const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
  * OCORE-18 fail-closed refusal is the credential job's first step; OCORE-20
  * removes it, and the scan must still pass over the job that remains.
  */
-export function workflowProblems(source: string, { armed = true } = {}): string[] {
+export function workflowProblems(source: string, { armed = true, route }: { armed?: boolean; route?: string[] } = {}): string[] {
   const problems: string[] = yamlKeyProblems(source);
   const doc = Bun.YAML.parse(source) as {
     on: Record<string, unknown>;
@@ -231,11 +229,11 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
       problems.push("the fail-closed refusal is not the publish job's first step");
   }
   if (!armed) {
-    const anyRun = Object.values(doc.jobs).flatMap((j: any) => (j.steps ?? []).map(runOf));
-    if (!anyRun.some((run) => run.includes(G3_MARKER))) problems.push(`the refusal is gone but no step runs ${G3_MARKER} (G3, OCORE-19)`);
-    const finalize = (doc.jobs.finalize?.steps ?? []).map(runOf).join("\n");
-    if (!(finalize.includes("git tag") && finalize.includes("^{commit}")))
-      problems.push("the refusal is gone but there is no finalize job that creates the tag and asserts its peeled commit (OCORE-20)");
+    // The route that replaces step 0 lives in release-verify.yml (OCORE-19 and OCORE-20b1): its own
+    // scan, with G3 and finalize's tag and peel byte-pinned, must be clean. It is passed in so this
+    // module does not import release-verify-scan (which imports this one).
+    if (route === undefined) problems.push("the refusal is gone but the release route (release-verify.yml) was not scanned");
+    else for (const problem of route) problems.push(`release-verify.yml: ${problem}`);
   }
   const body = steps.slice(first + 1);
   if (body.length !== PUBLISH_BODY.length) problems.push(`the publish job has ${body.length} live steps after step 0, expected exactly ${PUBLISH_BODY.length}`);

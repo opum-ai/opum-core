@@ -27,7 +27,7 @@ const SHA = "a".repeat(40);
 
 test("the workflow scans clean, and the scanner is not vacuous", () => {
   expect(verifyWorkflowProblems(text)).toEqual([]);
-  expect(Object.keys(doc.jobs)).toEqual(["verify"]);
+  expect(Object.keys(doc.jobs)).toEqual(["verify", "finalize"]);
   expect(steps.length).toBeGreaterThan(3);
 });
 
@@ -63,10 +63,10 @@ const mutations: Array<[string, string, RegExp]> = [
   ["the proof not bound to the run id", text.replace('--run-id "$RUN_ID" ', ""), /proof step does not bind/],
   ["G3 given an input as the SHA", text.replace("          PROVEN: ${{ steps.prove.outputs.proven_sha }}", "          PROVEN: ${{ inputs.version }}"), /never an input/],
   ["G3 softened", text.replace('--proven-sha "$PROVEN"', '--proven-sha "$PROVEN" --skip'), /byte for byte/],
-  ["a step after G3", text + "      - name: x\n        shell: bash\n        run: true\n", /not the last verify step/],
+  ["a step after G3", text.replace("\n  finalize:\n", "      - name: x\n        shell: bash\n        run: true\n\n  finalize:\n"), /not the last verify step/],
   ["the verify outputs changed", text.replace("proven_sha: ${{ steps.prove.outputs.proven_sha }}", "proven_sha: ${{ inputs.version }}"), /outputs are not exactly/],
   ["a second job holding contents: write", text + "\n  tagger:\n    name: x\n    runs-on: ubuntu-latest\n    needs: verify\n    permissions:\n      contents: write\n    steps:\n      - name: x\n        shell: bash\n        run: true\n", /non-read permission/],
-  ["a finalize without needs verify", text + "\n  finalize:\n    name: x\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - name: x\n        shell: bash\n        run: true\n", /non-read permission/],
+  ["the real finalize without needs verify", text.replace("    needs: verify\n    runs-on", "    runs-on"), /non-read permission/],
   ["step 0's exit 1 changed to exit 0", text.replace('release-verify.yml must be dispatched from main, not $(safe "$REF")"\n            exit 1', 'release-verify.yml must be dispatched from main, not $(safe "$REF")"\n            exit 0'), /first step is not byte for byte/],
   ["|| true appended to step 0's version refusal", text.replace('is not 1.0.0 or 1.0.0-rc.N"\n            exit 1', 'is not 1.0.0 or 1.0.0-rc.N"\n            exit 1 || true'), /first step is not byte for byte/],
   ["a ref under checkout's with", text.replace("          persist-credentials: false\n", "          persist-credentials: false\n          ref: dev\n"), /checkout `with`/],
@@ -92,11 +92,10 @@ test("each rule of the verify scanner goes red when its line is mutated", () => 
   }
 });
 
-test("a finalize that needs verify and holds only contents: write is the one allowed writer", () => {
-  const withFinalize = text + "\n  finalize:\n    name: x\n    runs-on: ubuntu-latest\n    needs: verify\n    permissions:\n      contents: write\n    steps:\n      - name: x\n        shell: bash\n        run: true\n";
-  expect(verifyWorkflowProblems(withFinalize)).toEqual([expect.stringContaining("job names are")]); // widened only by OCORE-20
-  expect(verifyWorkflowProblems(withFinalize, { jobs: ["verify", "finalize"] })).toEqual([]);
-  expect(verifyWorkflowProblems(withFinalize.replace("      contents: write\n", "      contents: write\n      packages: write\n"), { jobs: ["verify", "finalize"] }).join("\n")).toMatch(/non-read permission/);
+test("finalize is the one allowed writer, and the job-name set is exactly verify and finalize", () => {
+  expect(verifyWorkflowProblems(text)).toEqual([]);
+  expect(verifyWorkflowProblems(text, { jobs: ["verify"] }).join("\n")).toMatch(/job names are/);
+  expect(verifyWorkflowProblems(text.replace("      contents: write\n", "      contents: write\n      packages: write\n")).join("\n")).toMatch(/non-read permission/);
 });
 
 /** Run the first step under bash with an environment. */
