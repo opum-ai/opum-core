@@ -197,7 +197,9 @@ test("step 0's keys and the publish permissions are pinned exactly", () => {
   const cases: Array<[string, (j: string) => string, RegExp]> = [
     ["an id on the refusal", (j) => j.replace("      - name: Refuse every release until G3 and the finalize peel are on the route\n        shell: bash\n", "      - name: Refuse every release until G3 and the finalize peel are on the route\n        id: x\n        shell: bash\n"), /first step/],
     ["a working-directory on the refusal", (j) => j.replace("      - name: Refuse every release until G3 and the finalize peel are on the route\n        shell: bash\n", "      - name: Refuse every release until G3 and the finalize peel are on the route\n        shell: bash\n        working-directory: /tmp\n"), /first step/],
-    ["a second permission on the publish job", (j) => j.replace("      id-token: write\n", "      id-token: write\n      actions: read\n"), /permissions are not exactly|permission actions/],
+    ["a second permission on the publish job", (j) => j.replace("      actions: read\n", "      actions: read\n      packages: read\n"), /permissions are not exactly/],
+    ["actions widened to write", (j) => j.replace("      actions: read\n", "      actions: write\n"), /permissions are not exactly|permission actions/],
+    ["actions dropped", (j) => j.replace("      # The preflight reads the npm-release environment's policy.\n      actions: read\n", ""), /permissions are not exactly/],
     ["publish contents widened to write", (j) => j.replace("      contents: read\n      id-token: write", "      contents: write\n      id-token: write"), /permissions are not exactly|permission contents/],
   ];
   for (const [label, change, re] of cases) {

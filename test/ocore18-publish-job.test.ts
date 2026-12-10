@@ -18,7 +18,7 @@ import {
   planRelease,
 } from "../scripts/release-plan.mjs";
 import { verifyWorkflowProblems } from "./release-verify-scan";
-import { workflowProblems } from "./release-workflow-scan";
+import { workflowProblems, workflowProblemsWithRoute } from "./release-workflow-scan";
 
 /**
  * OCORE-18: the credential job. It lands FAIL-CLOSED (its first step refuses
@@ -189,17 +189,19 @@ test("the publish job is clean armed and, with the refusal removed, clean unarme
   const removed = text.replace(REFUSAL, "");
   expect(removed).not.toBe(text);
   const verifyText = readFileSync(join(root, ".github/workflows/release-verify.yml"), "utf8");
-  const route = verifyWorkflowProblems(verifyText);
-  expect(route).toEqual([]);
-  // Removing the refusal alone is not enough: the release-verify.yml route must be scanned and clean.
-  expect(workflowProblems(removed, { armed: false }).join("\n")).toMatch(/route .* was not scanned/);
+  expect(verifyWorkflowProblems(verifyText)).toEqual([]);
+  // The real scan reads release-verify.yml from disk itself and is armed: removing step 0 is refused.
   expect(workflowProblems(removed).join("\n")).toMatch(/first step/);
-  expect(workflowProblems(removed, { armed: false, route })).toEqual([]);
-  // A softened G3 step or a finalize without its peel turns the unarmed scan red.
-  const softG3 = verifyWorkflowProblems(verifyText.replace('--proven-sha "$PROVEN"', '--proven-sha "$PROVEN" --skip'));
-  expect(workflowProblems(removed, { armed: false, route: softG3 }).join("\n")).toMatch(/release-verify\.yml: the G3 step is not byte for byte/);
-  const noPeel = verifyWorkflowProblems(verifyText.replace('test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || ', ""));
-  expect(workflowProblems(removed, { armed: false, route: noPeel }).join("\n")).toMatch(/release-verify\.yml: the finalize tag step is not byte for byte/);
+  // A supplied "route" or "armed" option is not an option: it changes nothing.
+  expect((workflowProblems as (...args: unknown[]) => string[])(removed, { route: [], armed: false }).join("\n")).toMatch(/first step/);
+  // Unarmed (what OCORE-20b2b flips) with a clean route text is accepted; a bad route TEXT turns it red.
+  expect(workflowProblemsWithRoute(removed, verifyText, { armed: false })).toEqual([]);
+  const softG3 = workflowProblemsWithRoute(removed, verifyText.replace('--proven-sha "$PROVEN"', '--proven-sha "$PROVEN" --skip'), { armed: false });
+  expect(softG3.join("\n")).toMatch(/release-verify\.yml: the G3 step is not byte for byte/);
+  const noPeel = workflowProblemsWithRoute(removed, verifyText.replace('test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || ', ""), { armed: false });
+  expect(noPeel.join("\n")).toMatch(/release-verify\.yml: the finalize tag step is not byte for byte/);
+  const noFinalize = workflowProblemsWithRoute(removed, verifyText.slice(0, verifyText.indexOf("\n  finalize:\n")) + "\n", { armed: false });
+  expect(noFinalize.join("\n")).toMatch(/release-verify\.yml: .*(no finalize|job names are)/);
 });
 
 test("each publish-job rule goes red when its line is mutated", () => {
@@ -262,7 +264,7 @@ test("each publish-job rule goes red when its line is mutated", () => {
     ["workflow-level defaults", text.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash\n\njobs:\n"), /workflow-level defaults/],
     ["an extra publish job env key", inPublish((j) => j.replace("      TAG: ${{ inputs.tag }}", "      TAG: ${{ inputs.tag }}\n      npm_config_userconfig: ./x")), /env keys are not exactly/],
     ["a missing publish job env key", inPublish((j) => j.replace("      TAG: ${{ inputs.tag }}\n", "")), /env keys are not exactly/],
-    ["an extra env key on the token step", inPublish((j) => j.replace("          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}\n        run: |\n          token=", "          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}\n          HTTPS_PROXY: http://x\n        run: |\n          token=")), /outside the exact allowlist/],
+    ["an extra env key on the token step", inPublish((j) => j.replace("          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}\n        run: |\n          for name", "          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}\n          HTTPS_PROXY: http://x\n        run: |\n          for name")), /outside the exact allowlist/],
     ["an env on an ordinary publish step", inPublish((j) => j.replace("        run: npm install -g npm@12.2.3 --ignore-scripts", "        env:\n          NPM_CONFIG_USERCONFIG: ./x\n        run: npm install -g npm@12.2.3 --ignore-scripts")), /outside the exact allowlist/],
     ["a working-directory in publish", inPublish((j) => j.replace("        run: node scripts/assert-npm-stage.mjs", "        working-directory: dl\n        run: node scripts/assert-npm-stage.mjs")), /working-directory/],
     ["another pinned action in publish", inPublish((j) => j.replace("      - name: Install the exact npm pin", "      - uses: actions/cache@" + "b".repeat(40) + "\n      - name: Install the exact npm pin")), /uses allowlist/],
@@ -296,6 +298,27 @@ const stepNamed = (prefix: string) => {
   expect(step, prefix).toBeDefined();
   return step;
 };
+/**
+ * What the guard needs from a runner: npm and node resolving into $RUNNER_TOOL_CACHE/node/*, setup-node's
+ * exact .npmrc and the config reads. `listBody` is the fake npm's `stage list` behaviour.
+ */
+const SETUP_NODE_NPMRC = "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\nregistry=https://registry.npmjs.org/\nalways-auth=false";
+function runnerBin(dir: string, listBody: string, nodeBody?: string) {
+  const bin = join(dir, "toolcache", "node", "22.0.0", "x64", "bin");
+  mkdirSync(bin, { recursive: true });
+  const temp = join(dir, "runner-temp");
+  mkdirSync(temp, { recursive: true });
+  writeFileSync(join(temp, ".npmrc"), SETUP_NODE_NPMRC);
+  const realNode = spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
+  writeFileSync(join(bin, "npm"), `#!/bin/sh\ncase "$1 $2 $3" in\n  "config get userconfig") echo "$RUNNER_TEMP/.npmrc"; exit 0;;\n  "config get globalconfig") echo "$RUNNER_TEMP/g/etc/npmrc"; exit 0;;\nesac\nif [ "$1 $2" = "prefix -g" ]; then echo "$RUNNER_TEMP/g"; exit 0; fi\n${listBody}\nexit 1\n`);
+  chmodSync(join(bin, "npm"), 0o755);
+  if (nodeBody === undefined) symlinkSync(realNode, join(bin, "node"));
+  else {
+    writeFileSync(join(bin, "node"), nodeBody);
+    chmodSync(join(bin, "node"), 0o755);
+  }
+  return { bin, env: { PATH: `${bin}:${process.env.PATH ?? ""}`, RUNNER_TEMP: temp, RUNNER_TOOL_CACHE: join(dir, "toolcache"), NPM_CONFIG_USERCONFIG: join(temp, ".npmrc") } };
+}
 const sha512Of = (bytes: Buffer | string) =>
   `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
 
@@ -344,45 +367,39 @@ test("the verify step accepts the package job's tarball and refuses changed byte
 test("the token and skip-check step refuses an empty, blank or placeholder token and proceeds with a real-shaped one", () => {
   const step = stepNamed("Require the stage-only token");
   const dir = workdir();
-  const bin = join(dir, "bin");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "npm"), '#!/bin/sh\nif [ "$1 $2" = "stage list" ]; then echo "[]"; exit 0; fi\nexit 1\n');
-  chmodSync(join(bin, "npm"), 0o755);
+  let runner = runnerBin(dir, 'if [ "$1 $2" = "stage list" ]; then echo "[]"; exit 0; fi');
   const run = (token: string | undefined) =>
     spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], {
       encoding: "utf8",
       cwd: dir,
-      env: { PATH: `${bin}:${process.env.PATH ?? ""}`, VERSION: "1.0.0-rc.1", ...(token === undefined ? {} : { NODE_AUTH_TOKEN: token }) },
+      env: { ...runner.env, VERSION: "1.0.0-rc.1", ...(token === undefined ? {} : { NODE_AUTH_TOKEN: token }) },
     });
   const ok = run("npm_dummyTokenValue0123456789");
-  expect(ok.status).toBe(0);
+  expect(ok.status, ok.stdout + ok.stderr).toBe(0);
   expect(ok.stdout).not.toContain("dummyTokenValue");
   expect(ok.stderr).not.toContain("dummyTokenValue");
   for (const bad of [undefined, "", "   ", "\n", "undefined", "null", "XXXXX-XXXXX-XXXXX-XXXXX"])
     expect(run(bad).status, JSON.stringify(bad)).toBe(1);
   // A staged copy of this version refuses even with a good token.
-  writeFileSync(join(bin, "npm"), '#!/bin/sh\nif [ "$1 $2" = "stage list" ]; then echo \'[{"version":"1.0.0-rc.1","id":"x"}]\'; exit 0; fi\nexit 1\n');
+  rmSync(join(dir, "toolcache"), { recursive: true });
+  runner = runnerBin(dir, 'if [ "$1 $2" = "stage list" ]; then echo \'[{"version":"1.0.0-rc.1","id":"x"}]\'; exit 0; fi');
   expect(run("npm_dummyTokenValue0123456789").status).toBe(1);
   // An unreadable list refuses too.
-  writeFileSync(join(bin, "npm"), '#!/bin/sh\necho "not json"\n');
+  rmSync(join(dir, "toolcache"), { recursive: true });
+  runner = runnerBin(dir, 'echo "not json"; exit 0');
   expect(run("npm_dummyTokenValue0123456789").status).toBe(1);
 });
 
 test("the skip-check runs without the token in its environment, and the token step still passes the token to npm", () => {
   const step = stepNamed("Require the stage-only token");
   const dir = workdir();
-  const bin = join(dir, "bin");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "npm"), `#!/bin/sh\nif [ "$1 $2" = "stage list" ]; then echo "npm sees: \${NODE_AUTH_TOKEN:-unset}" > npm-saw; echo "[]"; exit 0; fi\nexit 1\n`);
-  writeFileSync(join(bin, "node"), '#!/bin/sh\necho "node sees: ${NODE_AUTH_TOKEN:-unset}" > node-saw\nexit 0\n');
-  chmodSync(join(bin, "npm"), 0o755);
-  chmodSync(join(bin, "node"), 0o755);
+  const runner = runnerBin(dir, 'if [ "$1 $2" = "stage list" ]; then echo "npm sees: ${NODE_AUTH_TOKEN:-unset}" > npm-saw; echo "[]"; exit 0; fi', '#!/bin/sh\necho "node sees: ${NODE_AUTH_TOKEN:-unset}" > node-saw\nexit 0\n');
   const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], {
     encoding: "utf8",
     cwd: dir,
-    env: { PATH: `${bin}:${process.env.PATH ?? ""}`, VERSION: "1.0.0-rc.1", NODE_AUTH_TOKEN: "npm_dummyTokenValue0123456789" },
+    env: { ...runner.env, VERSION: "1.0.0-rc.1", NODE_AUTH_TOKEN: "npm_dummyTokenValue0123456789" },
   });
-  expect(result.status).toBe(0);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(readFileSync(join(dir, "npm-saw"), "utf8")).toContain("npm_dummyTokenValue0123456789");
   expect(readFileSync(join(dir, "node-saw"), "utf8")).toBe("node sees: unset\n");
 });

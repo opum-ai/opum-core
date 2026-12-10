@@ -1,10 +1,9 @@
 // The structural scanner over .github/workflows/release-verify.yml (OCORE-19). Like
 // release-workflow-scan.ts it scans the PARSED document. Every rule is mutated red in
 // test/ocore19-verify-workflow.test.ts.
-import { PUBLISH_USES, yamlKeyProblems } from "./release-workflow-scan";
+import { VERIFY_USES, yamlKeyProblems } from "./workflow-scan-common";
+export { VERIFY_USES } from "./workflow-scan-common";
 
-/** The only actions this workflow may run, at their pinned SHAs (checkout and setup-node). */
-export const VERIFY_USES = PUBLISH_USES.filter((uses) => !uses.startsWith("actions/download-artifact"));
 /** The first step and the proof step's run text, byte for byte, like G3's: verify's green is the only gate in front of finalize's tag. */
 export const REFUSE_RUN = "# %q makes a value one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\nif [[ \"$REF\" != \"refs/heads/main\" ]]; then\n  echo \"::error::release-verify.yml must be dispatched from main, not $(safe \"$REF\")\"\n  exit 1\nfi\nif ! [[ $RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then\n  echo \"::error::run_id $(safe \"$RUN_ID\") is not a plain positive integer\"\n  exit 1\nfi\nif ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n  echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n  exit 1\nfi\n";
 export const PROVE_RUN = "gh api \"repos/$REPO/actions/runs/$RUN_ID\" > run.json\nenv -u GH_TOKEN node scripts/prove-staging-run.mjs --run-json run.json --run-id \"$RUN_ID\" --repo \"$REPO\" | tee proof.txt\ngrep -E '^proven_sha=' proof.txt >> \"$GITHUB_OUTPUT\"\n";
