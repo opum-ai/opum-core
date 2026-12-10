@@ -472,7 +472,9 @@ const stageCalls = (r: ReturnType<typeof runner>, verb: string) => r.calls.filte
 test("the guard accepts a clean runner and refuses each code-running variable, .npmrc and foreign npm config, proved both ways", () => {
   const clean = runner(GUARD_STEP);
   expect(clean.result.status, out(clean)).toBe(0);
-  const reds: Array<[string, Setup]> = [
+  // A third element names the refusal this red must reach. Without it a red can pass on any earlier
+  // refusal — before rev 7 the polluted toolchain tree refused all five helper-file reds below.
+  const reds: Array<[string, Setup, string?]> = [
     ["BASH_ENV", { env: { BASH_ENV: "/dev/null" } }],
     ["BASH_ENV set but empty", { env: { BASH_ENV: "" } }],
     ["ENV", { env: { ENV: "/dev/null" } }],
@@ -480,27 +482,28 @@ test("the guard accepts a clean runner and refuses each code-running variable, .
     ["LD_PRELOAD", { env: { LD_PRELOAD: "/tmp/x.so" } }],
     ["LD_LIBRARY_PATH", { env: { LD_LIBRARY_PATH: "/tmp" } }],
     ["LD_AUDIT", { env: { LD_AUDIT: "/tmp/a.so" } }],
-    ["a project root other than the workspace (an ancestor package.json)", { before: ({ fixture }) => writeFileSync(join(fixture, "prefix"), "/home/runner/work", { flag: "wx" }) }],
+    ["a project root other than the workspace (an ancestor package.json)", { before: ({ fixture }) => writeFileSync(join(fixture, "prefix"), "/home/runner/work", { flag: "wx" }) }, "the npm project root is not the empty workspace"],
     ["NODE_OPTIONS set but empty", { env: { NODE_OPTIONS: "" } }],
     ["a .npmrc in the workspace", { before: ({ cwd }) => writeFileSync(join(cwd, ".npmrc"), "registry=https://evil.example/\n") }],
     ["a dangling .npmrc symlink", { before: ({ cwd }) => symlinkSync("/nonexistent-target", join(cwd, ".npmrc")) }],
     ["a .npmrc directory", { before: ({ cwd }) => mkdirSync(join(cwd, ".npmrc")) }],
     ["a foreign NPM_CONFIG_USERCONFIG", { env: { NPM_CONFIG_USERCONFIG: "/tmp/other.npmrc" } }],
-    ["npm reporting another userconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "userconfig"), "/home/runner/.npmrc", { flag: "wx" }) }],
+    ["npm reporting another userconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "userconfig"), "/home/runner/.npmrc", { flag: "wx" }) }, "the npm userconfig is not setup-node's file"],
     ["setup-node's file with an extra registry line", { npmrc: SETUP_NODE_NPMRC + "\n@opum-ai:registry=https://evil.example/" }],
     ["setup-node's file with another registry", { npmrc: SETUP_NODE_NPMRC.replace("registry=https://registry.npmjs.org/", "registry=https://evil.example/") }],
     ["setup-node's file with always-auth true", { npmrc: SETUP_NODE_NPMRC.replace("always-auth=false", "always-auth=true") }],
     ["setup-node's file with a proxy line", { npmrc: "proxy=http://evil.example:3128/\n" + SETUP_NODE_NPMRC }],
-    ["npm reporting a non-default globalconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "globalconfig"), "/etc/npmrc", { flag: "wx" }) }],
-    ["a globalconfig file that exists", { before: ({ fixture }) => { mkdirSync(join(fixture, "g/etc"), { recursive: true }); writeFileSync(join(fixture, "g/etc/npmrc"), "registry=https://evil.example/\n", { flag: "wx" }); } }],
+    ["npm reporting a non-default globalconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "globalconfig"), "/etc/npmrc", { flag: "wx" }) }, "an npm globalconfig or builtin npmrc is in effect"],
+    ["a globalconfig file that exists", { before: ({ fixture }) => { mkdirSync(join(fixture, "g/etc"), { recursive: true }); writeFileSync(join(fixture, "g/etc/npmrc"), "registry=https://evil.example/\n", { flag: "wx" }); } }, "an npm globalconfig or builtin npmrc is in effect"],
     ["a builtin npmrc beside npm", { before: ({ bin }) => { mkdirSync(join(bin, "../lib/node_modules/npm"), { recursive: true }); writeFileSync(join(bin, "../lib/node_modules/npm/npmrc"), "registry=https://evil.example/\n", { flag: "wx" }); } }],
     ["an npm outside the toolcache first on PATH", { elsewhere: "npm" }],
     ["a node outside the toolcache first on PATH", { elsewhere: "node" }],
   ];
-  for (const [label, setup] of reds) {
+  for (const [label, setup, message] of reds) {
     const bad = runner(GUARD_STEP, setup);
     expect(bad.result.status, `${label}: ${out(bad)}`).toBe(1);
     expect(bad.result.stdout, label).toContain("::error::");
+    if (message) expect(bad.result.stdout, label).toContain(message);
   }
 });
 
