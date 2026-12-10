@@ -1,12 +1,11 @@
 name: Release
 
 # OCORE-17 and OCORE-18 (slices of OCORE-7; DEC-331, ODOC-664, tag at finalize
-# per opum-ai/opum-doc#2330). The GATE and PACKAGE jobs hold no credential. The
-# PUBLISH job (OCORE-18) is the only job with id-token, the npm-release
-# environment and the stage-only token, and it lands FAIL-CLOSED: its first
-# step refuses every run, so nothing can be staged until OCORE-19 (G3) and
-# OCORE-20 (the finalize peel) put their checks on the route and OCORE-20
-# removes that step in the same change. Manual dispatch only, from main, so
+# per opum-ai/opum-doc#2330; OCORE-24, DEC-331 (a7): option B). The GATE, PACKAGE and
+# PLAN jobs hold no credential. The PUBLISH job is the only job with id-token, the
+# npm-release environment and the stage-only token; it has NO checkout and runs NO
+# repository code, and it stays FAIL-CLOSED (its first step refuses every run) until
+# the route-complete change removes that step. Manual dispatch only, from main, so
 # committing or tagging can never start a release.
 #
 # gate:    proves WHICH CI run built the dispatched commit (the which-run proof,
@@ -14,7 +13,10 @@ name: Release
 # package: builds at the PROVEN SHA, runs the source gates, removes
 #          `"private": true` and sets the release version in ITS OWN CHECKOUT
 #          (dev is never edited), checks that copy in release mode, packs it and
-#          uploads the tarball with its sha512.
+#          uploads the tarball with its sha512 and exports the artifact id.
+# plan:    checks out the proven SHA, re-proves it is the dispatched SHA, re-verifies
+#          the tarball by the producer's artifact id, runs the registry plan and the
+#          environment preflight, and outputs the validated values (no secret).
 
 on:
   workflow_dispatch:
@@ -31,7 +33,7 @@ on:
           - latest
         default: release-candidate
 
-# Read-only by default. The gate adds `actions: read` for its run lookup. Only
+# Read-only by default. The gate and plan jobs add `actions: read`. Only
 # the publish job has `id-token: write`, an `environment:` and a secret, and the
 # secret is read in exactly two of its steps (`npm stage list`, `npm stage publish`).
 permissions:
@@ -95,6 +97,7 @@ jobs:
       contents: read
     outputs:
       tarball_sha512: ${{ steps.pack.outputs.tarball_sha512 }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -152,111 +155,87 @@ jobs:
           echo "tarball_sha512=sha512-$sha512" >> "$GITHUB_OUTPUT"
           echo "$tarball sha512-$sha512" | tee release-out/SHA512.txt
           echo "tarball $tarball sha512-$sha512 at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: opum-core-release-tarball
           path: release-out/
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: publish (npm stage, DEC-331)
+  # The secret-free job that does every repository-code decision the credential job used to do. It
+  # checks out the proven SHA, re-proves PROVEN == GITHUB_SHA, re-verifies the tarball bytes it
+  # downloads BY THE PRODUCER'S ARTIFACT ID, runs the registry plan and the environment preflight, and
+  # outputs the validated values the credential job re-checks. No environment, id-token or secret.
+  plan:
+    name: plan (inputs, registry plan, environment preflight; no secret)
     needs: [gate, package]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    # The ONLY job with a credential: the npm-release environment, id-token
-    # (provenance) and the environment's stage-only token. The environment's
-    # main-only branch restriction is the operator's repository setting.
-    environment: npm-release
-    concurrency:
-      group: release-publish
-      cancel-in-progress: false
+    timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
       # The preflight reads the npm-release environment's policy.
       actions: read
-    env:
-      VERSION: ${{ inputs.version }}
-      TAG: ${{ inputs.tag }}
-      PROVEN: ${{ needs.gate.outputs.proven_sha }}
-      SHA512: ${{ needs.package.outputs.tarball_sha512 }}
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      tag: ${{ steps.verify.outputs.tag }}
+      sha512: ${{ steps.verify.outputs.sha512 }}
     steps:
-      - name: Refuse every release until G3 and the finalize peel are on the route
-        shell: bash
-        run: |
-          echo "::error::the credential job is closed: OCORE-19 (G3, the attestation bind) and OCORE-20 (the finalize peel) are not on the release route yet, and OCORE-20 removes this step in the same change that adds the peel. Nothing was staged."
-          exit 1
-      - name: Re-check the gate and package outputs and the inputs (presence and grammar)
-        shell: bash
-        run: |
-          safe() { local q; q="$(printf '%q' "$1")"; printf '%s' "${q//%/%25}"; }
-          [[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the gate's proven_sha $(safe "$PROVEN") is empty or not 40 hex characters"; exit 1; }
-          [[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo "::error::the package job's tarball_sha512 $(safe "$SHA512") is empty or malformed"; exit 1; }
-          [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"; exit 1; }
-          [[ $TAG == release-candidate || $TAG == latest ]] || { echo "::error::tag $(safe "$TAG") is not release-candidate or latest"; exit 1; }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.gate.outputs.proven_sha }}
           persist-credentials: false
-      - name: Check out the proven SHA, not a moved ref
+      - name: Check out the proven SHA, and prove the proven SHA is the dispatched SHA that provenance will sign
         shell: bash
-        run: test "$(git rev-parse HEAD)" = "$PROVEN"
+        env:
+          PROVEN: ${{ needs.gate.outputs.proven_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PROVEN"
+          test "$PROVEN" = "$GITHUB_SHA"
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-          registry-url: https://registry.npmjs.org
-      - name: Install the exact npm pin that carries `npm stage` (DEC-331, G2)
-        shell: bash
-        run: npm install -g npm@12.2.3 --ignore-scripts
-      - name: Assert `npm stage` is present, by presence and not by version (G2)
-        shell: bash
-        run: node scripts/assert-npm-stage.mjs
+          package-manager-cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: opum-core-release-tarball
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
           path: dl
-      - name: Verify the downloaded tarball is the package job's bytes (sha512 and manifest)
+          merge-multiple: true
+      - name: Verify the downloaded tarball is the package job's bytes (sha512 and manifest), and output the validated values
+        id: verify
         shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+          PROVEN: ${{ needs.gate.outputs.proven_sha }}
+          SHA512: ${{ needs.package.outputs.tarball_sha512 }}
         run: |
           node scripts/release-plan.mjs inputs --version "$VERSION" --tag "$TAG" --proven-sha "$PROVEN" --sha512 "$SHA512"
           tarball="dl/opum-ai-core-${VERSION}.tgz"
-          [[ "$(find dl -name '*.tgz' | wc -l | tr -d ' ')" == 1 && -f "$tarball" ]] || { echo "::error::dl must hold exactly opum-ai-core-${VERSION}.tgz"; exit 1; }
+          [ "$(find dl -mindepth 1)" = "$tarball" ] || { echo "::error::dl must hold exactly opum-ai-core-${VERSION}.tgz"; exit 1; }
           got="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
           [[ "$got" == "$SHA512" ]] || { echo "::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)"; exit 1; }
+          names="$(tar -tzf "$tarball")"
+          types="$(tar -tvzf "$tarball" | cut -c1)"
+          if grep -qvE '^[-d]$' <<< "$types"; then echo "::error::the tarball holds a member that is not a plain file or directory; refusing. Nothing was staged."; exit 1; fi
+          if grep -qvE '^package/((([A-Za-z0-9@_+~-]|\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)/)*(([A-Za-z0-9@_+~-]|\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)?$' <<< "$names"; then echo "::error::the tarball holds a member outside package/ or with a dot or empty path part; refusing. Nothing was staged."; exit 1; fi
+          [ "$(grep -cx 'package/package.json' <<< "$names")" = 1 ] || { echo "::error::the tarball must hold exactly one package/package.json; refusing. Nothing was staged."; exit 1; }
           tar -xzOf "$tarball" package/package.json > manifest.json
           node scripts/release-plan.mjs tarball --manifest manifest.json --version "$VERSION"
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "sha512=$got"
+          } >> "$GITHUB_OUTPUT"
       - name: Plan against the registry (refuse an absent prior latest, a wrong tag, a live version)
         shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
         run: |
           status="$(curl -sS --proto =https -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')"
           node scripts/release-plan.mjs plan --version "$VERSION" --tag "$TAG" --status "$status" --dist-tags dist-tags.json
-      - name: Guard before the preflight -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)
-        shell: bash
-        run: |
-          for name in BASH_ENV ENV NODE_OPTIONS; do
-            if [ -n "${!name+x}" ]; then
-              echo "::error::$name is set in the credential job; refusing. Nothing was staged."
-              exit 1
-            fi
-          done
-          if [ -e .npmrc ] || [ -L .npmrc ]; then
-            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
-            exit 1
-          fi
-          test ! -e .npmrc
-          for tool in npm node; do
-            case "$(command -v "$tool")" in
-              "$RUNNER_TOOL_CACHE"/node/*) ;;
-              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
-            esac
-          done
-          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
-          expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
-          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
-          globalconfig="$(npm config get globalconfig)"
-          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
-      - name: Preflight -- npm-release has a custom deployment policy admitting main only (before any token read)
+      - name: Preflight -- npm-release has a custom deployment policy admitting main only (before the credential job)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -266,95 +245,210 @@ jobs:
           environment_status="$(curl -sS --proto =https -o environment.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$api" <<< "Authorization: Bearer $GH_TOKEN")"
           branches_status="$(curl -sS --proto =https -o branch-policies.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$api/deployment-branch-policies" <<< "Authorization: Bearer $GH_TOKEN")"
           env -u GH_TOKEN node scripts/release-plan.mjs environment --status "$environment_status" --policy environment.json --branches-status "$branches_status" --branches branch-policies.json
-      - name: Guard before the token -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)
+
+  # DEC-331 (a7), option B (OCORE-24): the ONLY job with a credential, and it has NO checkout and
+  # runs NO repository code: SHA-pinned actions, the version-pinned npm and inline pinned bash only.
+  # Every value it uses reaches it through needs.<job>.outputs and is re-checked inline; the tarball
+  # arrives by the producer's artifact id and is checked against the producer's digest, which the
+  # plan job's own re-verification must equal. Every npm call runs under `env -i` with an exact
+  # NAME=value list, so nothing else the runner sets can reach npm. The environment's main-only
+  # branch restriction is the operator's repository setting (checked by the plan job's preflight).
+  publish:
+    name: publish (npm stage, DEC-331 a7 - no checkout, no repository code)
+    needs: [package, plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm-release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      SHA512: ${{ needs.package.outputs.tarball_sha512 }}
+      PLAN_SHA512: ${{ needs.plan.outputs.sha512 }}
+      ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
+    steps:
+      - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)
         shell: bash
         run: |
-          for name in BASH_ENV ENV NODE_OPTIONS; do
+          echo "::error::the credential job is closed: OCORE-20b2b has not removed this step yet, so nothing can be staged. Nothing was staged."
+          exit 1
+      - name: Re-check the values this job received (presence and grammar)
+        shell: bash
+        run: |
+          safe() { local q; q="$(printf '%q' "$1")"; printf '%s' "${q//%/%25}"; }
+          [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"; exit 1; }
+          [[ $TAG == release-candidate || $TAG == latest ]] || { echo "::error::tag $(safe "$TAG") is not release-candidate or latest"; exit 1; }
+          [[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo "::error::the package job's tarball_sha512 $(safe "$SHA512") is empty or malformed"; exit 1; }
+          [[ $PLAN_SHA512 == "$SHA512" ]] || { echo "::error::the plan job's re-verified sha512 is not the package job's digest"; exit 1; }
+          [[ $ARTIFACT_ID =~ ^[0-9]{1,18}$ ]] || { echo "::error::the package job's artifact_id $(safe "$ARTIFACT_ID") is empty or not a number"; exit 1; }
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Install the exact npm pin that carries `npm stage`, and assert it by presence (DEC-331, G2)
+        shell: bash
+        run: |
+          for name in BASH_ENV ENV NODE_OPTIONS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT; do
             if [ -n "${!name+x}" ]; then
               echo "::error::$name is set in the credential job; refusing. Nothing was staged."
               exit 1
             fi
           done
           if [ -e .npmrc ] || [ -L .npmrc ]; then
-            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            echo "::error::a .npmrc exists in the working directory; refusing. Nothing was staged."
             exit 1
           fi
           test ! -e .npmrc
-          for tool in npm node; do
-            case "$(command -v "$tool")" in
+          npm="$(command -v npm)"
+          node="$(command -v node)"
+          for tool in "$npm" "$node"; do
+            case "$tool" in
               "$RUNNER_TOOL_CACHE"/node/*) ;;
-              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+              *) echo "::error::npm or node does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
             esac
           done
-          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          bin="${npm%/*}"
+          [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
+          [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
-          globalconfig="$(npm config get globalconfig)"
-          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
+          globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
+          "${clean[@]}" "$npm" install -g npm@12.2.3 --ignore-scripts
+          "${clean[@]}" "$npm" stage publish --help > /dev/null || { echo "::error::the stage command is missing from this toolchain. Nothing was staged."; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          path: dl
+          merge-multiple: true
+      - name: Verify the downloaded tarball is the package job's bytes (sha512 against the producer's digest)
+        shell: bash
+        run: |
+          tarball="dl/opum-ai-core-${VERSION}.tgz"
+          [ "$(/usr/bin/find dl -mindepth 1)" = "$tarball" ] || { echo "::error::dl must hold exactly opum-ai-core-${VERSION}.tgz"; exit 1; }
+          got="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$tarball" | /usr/bin/openssl base64 -A)"
+          [[ "$got" == "$SHA512" ]] || { echo "::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)"; exit 1; }
+          names="$(/usr/bin/tar -tzf "$tarball")"
+          types="$(/usr/bin/tar -tvzf "$tarball" | /usr/bin/cut -c1)"
+          if /usr/bin/grep -qvE '^[-d]$' <<< "$types"; then echo "::error::the tarball holds a member that is not a plain file or directory; refusing. Nothing was staged."; exit 1; fi
+          if /usr/bin/grep -qvE '^package/((([A-Za-z0-9@_+~-]|\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)/)*(([A-Za-z0-9@_+~-]|\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)?$' <<< "$names"; then echo "::error::the tarball holds a member outside package/ or with a dot or empty path part; refusing. Nothing was staged."; exit 1; fi
+          [ "$(/usr/bin/grep -cx 'package/package.json' <<< "$names")" = 1 ] || { echo "::error::the tarball must hold exactly one package/package.json; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/tar -xzOf "$tarball" package/package.json | /usr/bin/jq -e --arg v "$VERSION" '.name == "@opum-ai/core" and .version == $v and .publishConfig == {"access": "public"}' > /dev/null || { echo "::error::the packed manifest is not the release copy of @opum-ai/core (name, version, publishConfig exactly {access: public}); refusing. Nothing was staged."; exit 1; }
+      - name: Guard before the token -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)
+        shell: bash
+        run: |
+          for name in BASH_ENV ENV NODE_OPTIONS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT; do
+            if [ -n "${!name+x}" ]; then
+              echo "::error::$name is set in the credential job; refusing. Nothing was staged."
+              exit 1
+            fi
+          done
+          if [ -e .npmrc ] || [ -L .npmrc ]; then
+            echo "::error::a .npmrc exists in the working directory; refusing. Nothing was staged."
+            exit 1
+          fi
+          test ! -e .npmrc
+          npm="$(command -v npm)"
+          node="$(command -v node)"
+          for tool in "$npm" "$node"; do
+            case "$tool" in
+              "$RUNNER_TOOL_CACHE"/node/*) ;;
+              *) echo "::error::npm or node does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+            esac
+          done
+          bin="${npm%/*}"
+          [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
+          [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
+          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
+          globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
       - name: Require the stage-only token, then skip-check -- refuse to restage an unapproved version
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
         run: |
-          for name in BASH_ENV ENV NODE_OPTIONS; do
+          for name in BASH_ENV ENV NODE_OPTIONS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT; do
             if [ -n "${!name+x}" ]; then
               echo "::error::$name is set in the credential job; refusing. Nothing was staged."
               exit 1
             fi
           done
           if [ -e .npmrc ] || [ -L .npmrc ]; then
-            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            echo "::error::a .npmrc exists in the working directory; refusing. Nothing was staged."
             exit 1
           fi
           test ! -e .npmrc
-          for tool in npm node; do
-            case "$(command -v "$tool")" in
+          npm="$(command -v npm)"
+          node="$(command -v node)"
+          for tool in "$npm" "$node"; do
+            case "$tool" in
               "$RUNNER_TOOL_CACHE"/node/*) ;;
-              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+              *) echo "::error::npm or node does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
             esac
           done
-          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          bin="${npm%/*}"
+          [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
+          [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
-          globalconfig="$(npm config get globalconfig)"
-          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
-          token="$(printf '%s' "${NODE_AUTH_TOKEN:-}" | tr -d '[:space:]')"
+          globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
+          token="$(printf '%s' "${NODE_AUTH_TOKEN:-}" | /usr/bin/tr -d '[:space:]')"
           case "$token" in
             ""|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)
               echo "::error::the npm-release environment's NPM_STAGE_TOKEN secret is empty or a placeholder. Nothing was staged."
               exit 1 ;;
           esac
           echo "the stage-only token is present (${#token} characters; the value is never printed)"
-          npm stage list @opum-ai/core --json --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/ > staged.json
-          env -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version "$VERSION"
+          /usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc" "NODE_AUTH_TOKEN=$NODE_AUTH_TOKEN" "$npm" stage list @opum-ai/core --json --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/ > staged.json
+          /usr/bin/env -u NODE_AUTH_TOKEN /usr/bin/jq -e --arg v "$VERSION" 'type == "array" and all(.[]; type == "object" and (.version | type) == "string") and (any(.[]; .version == $v) | not)' staged.json > /dev/null || { echo "::error::the staged list is unreadable or already holds this version; refusing to restage. Nothing was staged."; exit 1; }
       - name: Stage the tarball with provenance (DEC-331)
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
         run: |
-          for name in BASH_ENV ENV NODE_OPTIONS; do
+          for name in BASH_ENV ENV NODE_OPTIONS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT; do
             if [ -n "${!name+x}" ]; then
               echo "::error::$name is set in the credential job; refusing. Nothing was staged."
               exit 1
             fi
           done
           if [ -e .npmrc ] || [ -L .npmrc ]; then
-            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            echo "::error::a .npmrc exists in the working directory; refusing. Nothing was staged."
             exit 1
           fi
           test ! -e .npmrc
-          for tool in npm node; do
-            case "$(command -v "$tool")" in
+          npm="$(command -v npm)"
+          node="$(command -v node)"
+          for tool in "$npm" "$node"; do
+            case "$tool" in
               "$RUNNER_TOOL_CACHE"/node/*) ;;
-              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+              *) echo "::error::npm or node does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
             esac
           done
-          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          bin="${npm%/*}"
+          [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
+          [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
-          globalconfig="$(npm config get globalconfig)"
-          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
-          npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG" --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/
+          globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc" "NODE_AUTH_TOKEN=$NODE_AUTH_TOKEN" "ACTIONS_ID_TOKEN_REQUEST_URL=$ACTIONS_ID_TOKEN_REQUEST_URL" "ACTIONS_ID_TOKEN_REQUEST_TOKEN=$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "GITHUB_ACTIONS=$GITHUB_ACTIONS" "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME" "GITHUB_REF=$GITHUB_REF" "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" "GITHUB_REPOSITORY_OWNER_ID=$GITHUB_REPOSITORY_OWNER_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_SERVER_URL=$GITHUB_SERVER_URL" "GITHUB_SHA=$GITHUB_SHA" "GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF" "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "$npm" stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG" --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/
 
   # Prints the exact post-approval dispatch. A non-credential job after publish: it holds no
   # environment, secret or id-token, and it is not part of the credential job's step order.
