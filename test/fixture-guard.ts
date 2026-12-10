@@ -101,6 +101,21 @@ fs.promises.link = async function (existing: unknown, linkPath: unknown) {
   assertLinkTarget("hard link", existing, process.cwd());
   return original.pLink(existing, linkPath);
 };
+// "node:fs/promises" may be a distinct module object from fs.promises; patch it too, before any test
+// file imports it by name (see the snapshot note in the header).
+const fsp = require("node:fs/promises") as Record<string, any>;
+if (fsp !== fs.promises) {
+  const origSymlinkP = fsp.symlink as AnyFn;
+  const origLinkP = fsp.link as AnyFn;
+  fsp.symlink = async function (target: unknown, linkPath: unknown, type?: unknown) {
+    assertLinkTarget("symlink", target, path.dirname(String(linkPath)));
+    return origSymlinkP(target, linkPath, type);
+  };
+  fsp.link = async function (existing: unknown, linkPath: unknown) {
+    assertLinkTarget("hard link", existing, process.cwd());
+    return origLinkP(existing, linkPath);
+  };
+}
 
 // --- the host-runtime guard ----------------------------------------------------------------------
 const nodePath = cp.spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();

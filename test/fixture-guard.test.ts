@@ -1,6 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, promises as fsPromises, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import * as fsNamespace from "node:fs";
+import { link as promisesLink, symlink as promisesSymlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -40,6 +42,27 @@ test("in-temp links, repository links and dangling in-temp links are allowed", (
   symlinkSync(join(dir, "absent"), join(dir, "dangling")); // dangling but inside the tmpdir (.npmrc refusal fixtures)
   linkSync(target, join(dir, "hard")); // hard link inside the tmpdir
   symlinkSync(join(__dirname, "fixture-guard.ts"), join(dir, "from-repo")); // a target inside the repository root
+});
+
+test("the guard is reached through every import style the suites use: named, namespace, fs.promises and node:fs/promises", async () => {
+  const dir = tmp();
+  expect(realNode, "node is on PATH").not.toBe("");
+  // namespace import
+  expect(() => fsNamespace.symlinkSync(realNode, join(dir, "ns-node"))).toThrow(/fixture guard/);
+  expect(() => fsNamespace.linkSync(realNode, join(dir, "ns-hard"))).toThrow(/fixture guard/);
+  // fs.promises
+  await expect(fsPromises.symlink(realNode, join(dir, "p-node"))).rejects.toThrow(/fixture guard/);
+  await expect(fsPromises.link(realNode, join(dir, "p-hard"))).rejects.toThrow(/fixture guard/);
+  // node:fs/promises
+  await expect(promisesSymlink(realNode, join(dir, "fp-node"))).rejects.toThrow(/fixture guard/);
+  await expect(promisesLink(realNode, join(dir, "fp-hard"))).rejects.toThrow(/fixture guard/);
+  // greens in the same styles
+  const target = join(dir, "target");
+  writeFileSync(target, "x");
+  fsNamespace.symlinkSync(target, join(dir, "ns-ok"));
+  await fsPromises.symlink(target, join(dir, "p-ok"));
+  await promisesSymlink(target, join(dir, "fp-ok"));
+  await promisesLink(target, join(dir, "fp-hard-ok"));
 });
 
 test("the host-runtime tripwire names a stub-sized binary and an absent one", () => {
