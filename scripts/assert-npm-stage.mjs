@@ -5,11 +5,13 @@
 // touches the registry.
 import { spawnSync } from "node:child_process";
 import { isMain } from "./is-main.mjs";
+import { isolateNpmEnv } from "./npm-env.mjs";
 
 export function npmStagePresent(npmBin = "npm") {
   const result = spawnSync(npmBin, ["stage", "publish", "--help"], {
     encoding: "utf8",
     shell: process.platform === "win32",
+    env: isolateNpmEnv(),
   });
   return result.status === 0;
 }

@@ -8,6 +8,7 @@ import { gzipSync } from "node:zlib";
 
 import { GRAMMAR } from "../scripts/release-plan.mjs";
 import { EXPECTED_FILES } from "../scripts/check-package.mjs";
+import { isolateNpmEnv } from "../scripts/npm-env.mjs";
 import { RELEASE_VERSION, prepareReleaseManifest } from "../scripts/prepare-release-manifest.mjs";
 import {
   ARMED,
@@ -778,7 +779,7 @@ test("BN1: TOOLCHAIN_PROOF is green on a real npm install and refuses an altered
   const install = spawnSync(node, [realpathSync(realNpm), "install", "-g", "--prefix", prefix, join(temp, "npm-12.2.3.tgz"), "--ignore-scripts"], {
     encoding: "utf8",
     cwd: temp,
-    env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: temp, NPM_CONFIG_USERCONFIG: join(temp, ".npmrc") },
+    env: isolateNpmEnv({ PATH: `${binDir}:/usr/bin:/bin`, HOME: temp, NPM_CONFIG_USERCONFIG: join(temp, ".npmrc") }),
   });
   expect(install.status, install.stdout + install.stderr).toBe(0);
   const npmroot = join(prefix, "lib", "node_modules", "npm");
