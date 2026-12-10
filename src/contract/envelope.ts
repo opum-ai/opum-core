@@ -18,7 +18,10 @@
  * - Diagnostics (DEC-333 points 3 and 4, §5): a typed failure is the
  *   {@link OpumError} value projected by {@link toErrorEnvelope}; a non-OpumError
  *   throw is the separate {@link UncaughtEnvelope} projected by
- *   {@link toUncaughtEnvelope}.
+ *   {@link toUncaughtEnvelope}. {@link envelopeFor} is the one dispatch seam a
+ *   command's catch block uses — it returns the envelope and its exit code and
+ *   never throws — and {@link exitCodeFor} maps any thrown value to its code:
+ *   an {@link OpumError} by its `type`, anything else to exit 1 (§3).
  */
 import { exitCodes, type ExitCode } from "./exit-codes.js";
 
@@ -83,6 +86,14 @@ const CONTRACT_KEYS: readonly string[] = [
   "principal",
 ];
 
+/**
+ * Extension keys refused by name before they reach the wire (§2; DEC-333 point
+ * 1). `__proto__` is not an ordinary key: assigning it sets the target object's
+ * prototype instead of adding an enumerable own property, so the extension
+ * would vanish silently and could reshape the envelope's prototype chain.
+ */
+const RESERVED_EXTENSION_KEYS: readonly string[] = ["__proto__"];
+
 /** §2's runtime rule: `kind` is a non-empty string and `data` an object or array. */
 function assertContractFields(kind: string, data: unknown): void {
   if (typeof kind !== "string" || kind.length === 0)
@@ -96,8 +107,9 @@ function assertContractFields(kind: string, data: unknown): void {
 /**
  * Wrap a command result in the success envelope (§2), `principal` last and
  * `schemaVersion` defaulting to 1. `options.extensions` add extra top-level
- * keys (DEC-333 point 1) but may not shadow a contract key, so `principal`
- * stays the last key and the four spec fields stay fixed.
+ * keys (DEC-333 point 1) but may not shadow a contract key or use the reserved
+ * `__proto__`, so `principal` stays the last key and the four spec fields stay
+ * fixed.
  */
 export function success<TData extends object | readonly unknown[]>(
   kind: string,
@@ -110,6 +122,10 @@ export function success<TData extends object | readonly unknown[]>(
     if (CONTRACT_KEYS.includes(key))
       throw new Error(
         `envelope extension may not shadow the contract key '${key}' (§2; DEC-333 point 1)`,
+      );
+    if (RESERVED_EXTENSION_KEYS.includes(key))
+      throw new Error(
+        `envelope extension may not use the reserved key '${key}' (§2; DEC-333 point 1)`,
       );
     extra[key] = value;
   }
@@ -181,23 +197,35 @@ export function toErrorEnvelope(error: OpumError): DiagnosticEnvelope {
   };
 }
 
-/** The message a non-{@link OpumError} throw contributes to the uncaught envelope (§5). */
+/** The fixed text used when a thrown value's message cannot be derived (§5). */
+const UNCAUGHT_FALLBACK_MESSAGE = "uncaught error (message unavailable)";
+
+/**
+ * Derive the message a non-{@link OpumError} throw contributes to the uncaught
+ * envelope (§5, confirmed producer choice 1): an Error's own `message`, else
+ * `String(thrown)`, coerced to a string. This must never throw, because the
+ * reporter of a crash cannot itself be allowed to crash. Every step can raise on
+ * a hostile value — `String()` throws for a null-prototype object or a revoked
+ * Proxy, an Error subclass may expose a non-string `message`, and a throwing
+ * `toString` or `message` getter raises — so the whole derivation is guarded and
+ * any failure falls back to {@link UNCAUGHT_FALLBACK_MESSAGE}.
+ */
 function uncaughtMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    const raw = error instanceof Error ? error.message : String(error);
+    return typeof raw === "string" ? raw : String(raw);
+  } catch {
+    return UNCAUGHT_FALLBACK_MESSAGE;
+  }
 }
 
 /**
  * Project any non-{@link OpumError} throw onto the uncaught envelope (§5):
  * `{ error_type: "uncaught", message, principal }`, no `hint`/`input`, mapped to
- * exit 1.
- *
- * NOTE ON SCOPE: §5 pins the envelope's shape and that it carries no
- * hint/input, but it does NOT pin how `message` is derived from an arbitrary
- * thrown value, nor whether it is single-lined. Two producer choices, both
- * flagged to the lead for opum-doc to confirm before the 15 Dec freeze rather
- * than invented silently: (1) the value is `Error.message`, else `String(throw)`;
- * (2) it is single-lined exactly as {@link toErrorEnvelope} single-lines
- * message/hint, so a multi-line crash cannot break plain-mode one-line output.
+ * exit 1. Its `message` is the guarded {@link uncaughtMessage} result,
+ * single-lined exactly as {@link toErrorEnvelope} single-lines `message`/`hint`
+ * (confirmed producer choice 2) so a multi-line crash cannot break plain-mode
+ * one-line output. It never throws, whatever value it is handed.
  */
 export function toUncaughtEnvelope(error: unknown): UncaughtEnvelope {
   return {
@@ -219,7 +247,86 @@ const EXIT_CODE_FOR: Readonly<Record<DiagnosticErrorType, ExitCode>> =
     indeterminate: exitCodes.indeterminate,
   });
 
-/** Map a classifiable diagnostic type to its exit code (§3). */
-export function exitCodeFor(errorType: DiagnosticErrorType): ExitCode {
-  return EXIT_CODE_FOR[errorType];
+/**
+ * True if `value` is an {@link OpumError}, itself never throwing. A revoked
+ * Proxy raises on the `getPrototypeOf` trap that `instanceof` reads, so this
+ * guard treats any such value as a non-{@link OpumError} throw.
+ *
+ * It is an `instanceof` check ONLY — no brand symbol and no duck-typed `type`
+ * read. The consequence, stated for the reviewer: two copies of `@opum-ai/core`
+ * loaded in one process have distinct `OpumError` classes, so each would fail
+ * the other's `instanceof` and map the other's `OpumError` to exit 1. That is
+ * the intended trade for a check that cannot itself throw on a hostile value;
+ * a single compiled-in copy (how modules consume Core) has no such split.
+ */
+function isOpumError(value: unknown): value is OpumError {
+  try {
+    return value instanceof OpumError;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Map a classifiable diagnostic type to its exit code (§3): the
+ * `DiagnosticErrorType -> ExitCode` map as a named helper, for a caller that
+ * already holds a type string. A runtime value outside the union falls back to
+ * exit 1, matching {@link exitCodeFor}'s "anything else" arm.
+ */
+export function exitCodeForType(errorType: DiagnosticErrorType): ExitCode {
+  return EXIT_CODE_FOR[errorType] ?? exitCodes.uncaught;
+}
+
+/**
+ * Map any thrown value to its exit code (§3): an {@link OpumError} maps by its
+ * `type` (2-7), and anything else — a bare string, a plain `Error`, `null`, an
+ * object, a revoked Proxy — maps to 1, the uncaught code.
+ *
+ * It never throws, whatever value it is handed. The {@link isOpumError} check is
+ * itself guarded (a revoked Proxy raises on the `getPrototypeOf` trap), and the
+ * `type` read is guarded too (an {@link OpumError} whose `type` getter was
+ * redefined to raise still maps to 1). `isOpumError` is an `instanceof` check
+ * only, with no `type`/duck-typing read, so a non-`OpumError` that advertises a
+ * throwing `type` getter is never asked for it.
+ */
+export function exitCodeFor(thrown: unknown): ExitCode {
+  if (isOpumError(thrown)) {
+    try {
+      return EXIT_CODE_FOR[thrown.type] ?? exitCodes.uncaught;
+    } catch {
+      return exitCodes.uncaught;
+    }
+  }
+  return exitCodes.uncaught;
+}
+
+/**
+ * The one dispatch seam a command's catch block uses (§5's `reportError()`
+ * shape, opum-doc review of this surface): project any thrown value to its
+ * envelope and exit code together, so no command re-implements the
+ * typed-vs-uncaught split. An {@link OpumError} yields its diagnostic envelope
+ * and its type's code; anything else yields the uncaught envelope and exit 1.
+ *
+ * It never throws, whatever value it is handed: a hostile {@link OpumError}
+ * whose projection raises (a throwing `message`/`hint` getter) degrades to the
+ * uncaught envelope with exit 1 rather than escaping the reporter.
+ */
+export function envelopeFor(thrown: unknown): {
+  envelope: DiagnosticEnvelope | UncaughtEnvelope;
+  exitCode: ExitCode;
+} {
+  if (isOpumError(thrown)) {
+    try {
+      return {
+        envelope: toErrorEnvelope(thrown),
+        exitCode: exitCodeFor(thrown),
+      };
+    } catch {
+      // Fall through: project the hostile throw as uncaught rather than throw.
+    }
+  }
+  return {
+    envelope: toUncaughtEnvelope(thrown),
+    exitCode: exitCodes.uncaught,
+  };
 }

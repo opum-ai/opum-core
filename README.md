@@ -29,11 +29,18 @@ The seven OCORE-4 open points are resolved by DEC-333, so this is the frozen
 - **Output modes** (§1) — `OutputMode`, `ModeInputs`, `resolveMode`.
 - **The result envelope** (§2) — `ResultEnvelope`, `success`, with a per-kind
   `schemaVersion` override map and an extension mechanism that keeps `principal`
-  as the last key.
-- **Exit codes** (§3) — `exitCodes`, `ExitCode`, the full table 0–7.
+  as the last key and refuses an extension that would shadow a contract key or
+  use the reserved `__proto__`.
+- **Exit codes** (§3) — `exitCodes`, `ExitCode`, the full table 0–7; the
+  type-to-code map is `exitCodeForType`.
 - **Diagnostics** (§3, §5) — `DiagnosticErrorType`, `DiagnosticEnvelope`,
   `OpumError`, `toErrorEnvelope`, `UncaughtEnvelope`, `toUncaughtEnvelope`,
-  `exitCodeFor`.
+  `exitCodeFor`, `envelopeFor`. `exitCodeFor(thrown: unknown): ExitCode` maps any
+  thrown value to its code — an `OpumError` by its `type`, anything else to 1 —
+  and `envelopeFor(thrown)` is the one dispatch seam a catch block uses: it
+  returns `{ envelope, exitCode }` and never throws, so no module re-implements
+  the typed-vs-uncaught split. Both envelope projectors never throw, whatever
+  value they are handed.
 - **Presence detection** (DEC-333 point 7) — `findExecutable`,
   `detectModulePresence`, `PresenceEnv`, `DetectedCommand`: a `PATH` lookup only,
   new command first then the legacy alias, never a version comparison.

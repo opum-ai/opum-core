@@ -5,6 +5,9 @@ import { join } from "node:path";
 
 import {
   detectModulePresence,
+  envelopeFor,
+  exitCodeFor,
+  exitCodeForType,
   exitCodes,
   findExecutable,
   OpumError,
@@ -53,6 +56,9 @@ test("the frozen contract exports are reachable from the barrel", () => {
   expect(typeof success).toBe("function");
   expect(typeof toErrorEnvelope).toBe("function");
   expect(typeof toUncaughtEnvelope).toBe("function");
+  expect(typeof exitCodeFor).toBe("function");
+  expect(typeof exitCodeForType).toBe("function");
+  expect(typeof envelopeFor).toBe("function");
   expect(typeof resolveMode).toBe("function");
   expect(typeof OpumError).toBe("function");
   expect(exitCodes.indeterminate).toBe(7);

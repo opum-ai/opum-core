@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 
+import { exitCodes } from "../src/contract/exit-codes.js";
 import {
+  envelopeFor,
   OpumError,
   success,
   toErrorEnvelope,
@@ -79,6 +81,30 @@ test("success throws when an extension shadows any contract key", () => {
     ).toThrow();
 });
 
+test("success refuses a '__proto__' extension key by name and does not pollute the prototype", () => {
+  // A computed key and JSON.parse both create a real OWN enumerable "__proto__",
+  // unlike an object-literal `__proto__`, which would set the prototype instead.
+  const computed = { ["__proto__"]: { polluted: true } } as Record<
+    string,
+    unknown
+  >;
+  expect(Object.keys(computed)).toContain("__proto__");
+  expect(() => success("task.view", {}, { extensions: computed })).toThrow(
+    /__proto__/,
+  );
+
+  const parsed = JSON.parse('{"__proto__": {"polluted": true}}') as Record<
+    string,
+    unknown
+  >;
+  expect(() => success("task.view", {}, { extensions: parsed })).toThrow(
+    /__proto__/,
+  );
+
+  // The refusal happens before any assignment, so Object.prototype is intact.
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+});
+
 // --- P5: per-kind schemaVersion override map -------------------------------
 
 test("success defaults schemaVersion to 1", () => {
@@ -131,6 +157,130 @@ test("toUncaughtEnvelope single-lines a multi-line message (matches toErrorEnvel
   expect(toUncaughtEnvelope(new Error("line one\nline two")).message).toBe(
     "line one line two",
   );
+});
+
+// --- REQUIRED 2: toUncaughtEnvelope never throws on a hostile throw --------
+
+const FALLBACK = "uncaught error (message unavailable)";
+
+test("toUncaughtEnvelope coerces a non-string Error.message to a string", () => {
+  const error = new Error("boom");
+  error.message = 42 as unknown as string;
+  expect(toUncaughtEnvelope(error).message).toBe("42");
+});
+
+test("toUncaughtEnvelope never throws on a null-prototype object", () => {
+  const value = Object.create(null) as Record<string, unknown>;
+  expect(() => toUncaughtEnvelope(value)).not.toThrow();
+  expect(toUncaughtEnvelope(value).message).toBe(FALLBACK);
+});
+
+test("toUncaughtEnvelope never throws when toString throws", () => {
+  const value = {
+    toString() {
+      throw new Error("no string for you");
+    },
+  };
+  expect(() => toUncaughtEnvelope(value)).not.toThrow();
+  expect(toUncaughtEnvelope(value).message).toBe(FALLBACK);
+});
+
+test("toUncaughtEnvelope never throws on a revoked Proxy", () => {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  expect(() => toUncaughtEnvelope(proxy)).not.toThrow();
+  const envelope = toUncaughtEnvelope(proxy);
+  expect(envelope.message).toBe(FALLBACK);
+  expect(Object.keys(envelope)).toEqual(["error_type", "message", "principal"]);
+});
+
+// --- envelopeFor: the one dispatch seam, never throws ----------------------
+
+test("envelopeFor projects an OpumError to its diagnostic envelope and code", () => {
+  const report = envelopeFor(new OpumError("conflict", "busy", { hint: "retry" }));
+  expect(report.exitCode).toBe(exitCodes.conflict);
+  expect(report.envelope).toEqual({
+    error_type: "conflict",
+    message: "busy",
+    hint: "retry",
+    principal: null,
+  });
+});
+
+test("envelopeFor maps every OpumError type to its code 2/3/4/5/6/6/7", () => {
+  const types = [
+    "usage",
+    "not_found",
+    "denied",
+    "conflict",
+    "validation",
+    "drift",
+    "indeterminate",
+  ] as const;
+  expect(types.map((t) => envelopeFor(new OpumError(t, "x")).exitCode)).toEqual([
+    2, 3, 4, 5, 6, 6, 7,
+  ]);
+});
+
+test("envelopeFor projects a plain Error to the uncaught envelope and exit 1", () => {
+  const report = envelopeFor(new Error("boom"));
+  expect(report.exitCode).toBe(exitCodes.uncaught);
+  expect(report.envelope.error_type).toBe("uncaught");
+  expect(report.envelope.message).toBe("boom");
+});
+
+test("envelopeFor translates a bare string to the uncaught envelope and exit 1", () => {
+  const report = envelopeFor("plain failure");
+  expect(report.exitCode).toBe(1);
+  expect(report.envelope).toEqual({
+    error_type: "uncaught",
+    message: "plain failure",
+    principal: null,
+  });
+});
+
+test("envelopeFor degrades a hostile OpumError instead of throwing", () => {
+  // A throwing `hint` getter makes toErrorEnvelope raise; envelopeFor must catch
+  // and project the same value as uncaught (exit 1), never escape the reporter.
+  const hostile = new OpumError("usage", "typed but hostile");
+  Object.defineProperty(hostile, "hint", {
+    get() {
+      throw new Error("hint getter raised");
+    },
+  });
+  expect(() => envelopeFor(hostile)).not.toThrow();
+  const report = envelopeFor(hostile);
+  expect(report.exitCode).toBe(exitCodes.uncaught);
+  expect(report.envelope.error_type).toBe("uncaught");
+  expect(report.envelope.message).toBe("typed but hostile");
+});
+
+test("envelopeFor never throws on hostile throws: null-proto, throwing toString, revoked Proxy, non-string message", () => {
+  const nullProto = Object.create(null) as Record<string, unknown>;
+  const throwingToString = {
+    toString() {
+      throw new Error("nope");
+    },
+  };
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  const nonStringMessage = new Error("x");
+  nonStringMessage.message = 42 as unknown as string;
+
+  for (const thrown of [nullProto, throwingToString, proxy]) {
+    expect(() => envelopeFor(thrown)).not.toThrow();
+    const report = envelopeFor(thrown);
+    expect(report.exitCode).toBe(exitCodes.uncaught);
+    expect(report.envelope).toEqual({
+      error_type: "uncaught",
+      message: FALLBACK,
+      principal: null,
+    });
+  }
+
+  const coerced = envelopeFor(nonStringMessage);
+  expect(coerced.exitCode).toBe(exitCodes.uncaught);
+  expect(coerced.envelope.message).toBe("42");
 });
 
 // --- P4: the input projector rule and hint handling ------------------------
