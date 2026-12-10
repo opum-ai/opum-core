@@ -1,17 +1,21 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 
 import { GRAMMAR } from "../scripts/release-plan.mjs";
+import { EXPECTED_FILES } from "../scripts/check-package.mjs";
 import { RELEASE_VERSION, prepareReleaseManifest } from "../scripts/prepare-release-manifest.mjs";
 import {
   ARMED,
   GUARD_RUN,
   INPUTS_RUN,
   INSTALL_RUN,
+  NODETAR_NODE_CALL,
+  NODETAR_RUN,
   OIDC_NAMES,
   PLAN_HEAD_RUN,
   PLAN_VERIFY_RUN,
@@ -85,7 +89,12 @@ test("positive control: the real files scan clean, step 0 is armed, and the cred
   expect(publishSteps.some((s) => /checkout/.test(s.uses ?? ""))).toBe(false);
   for (const step of publishSteps.slice(1)) expect(repoCodeProblems(String(step.run ?? "")), step.name).toEqual([]);
   expect(publishSteps[0].run).toBe(REFUSAL_RUN);
-  expect(publishSteps.length).toBe(9);
+  expect(publishSteps.length).toBe(10);
+  // the node-tar parity step is present, opens with the guard, and runs only the one pinned node call
+  const nodetarStep = publishSteps.find((s) => s.run === NODETAR_RUN);
+  expect(nodetarStep).toBeDefined();
+  expect(NODETAR_RUN.startsWith(GUARD_RUN)).toBe(true);
+  expect(NODETAR_RUN.includes(NODETAR_NODE_CALL)).toBe(true);
   // id-token: write sits on the credential job only
   expect(JSON.stringify({ ...doc, jobs: { ...doc.jobs, publish: undefined } })).not.toMatch(/id-token/);
   // the plan job is secret-free, holds the preflight and the PROVEN == GITHUB_SHA proof, and feeds the credential job
@@ -125,7 +134,10 @@ test("each credential-job rule goes red when its line is mutated", () => {
     // no checkout, no repository code
     ["a checkout in publish", inPublish((j) => must(j, "      - uses: actions/setup-node@", "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          persist-credentials: false\n      - uses: actions/setup-node@")), /checkout/],
     ["a repository script run in the guard step", inPublish((j) => must(j, GUARD_BLOCK + "\n      - name: Require", GUARD_BLOCK + "\n          node scripts/release-plan.mjs staged\n      - name: Require")), /run text is not byte for byte|node/],
-    ["npm install -g at another version", inPublish((j) => must(j, "npm@12.2.3", "npm@12.2.4")), /byte for byte|outside the four pinned/],
+    ["the toolchain node hash pin changed", inPublish((j) => must(j, "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=", `${"A".repeat(43)}=`)), /byte for byte|sha256 mismatch/],
+    ["the npm 12.2.3 integrity pin changed", inPublish((j) => must(j, "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==", `sha512-${"B".repeat(86)}==`)), /byte for byte|sha512 mismatch/],
+    ["the npm fetch pin loosened", inPublish((j) => must(j, "/usr/bin/curl -sS --proto =https", "/usr/bin/curl -sSL")), /byte for byte/],
+    ["the stage digest recheck removed", inPublish((j) => must(j, '          [[ "$got" == "$SHA512" ]] || { echo "::error::the tarball bytes changed since verification (sha512 mismatch immediately before publish); refusing. Nothing was staged."; exit 1; }\n', "")), /byte for byte/],
     ["--registry dropped from npm stage list", inPublish((j) => must(j, "--json --registry=https://registry.npmjs.org/ ", "--json ")), /byte for byte|outside the four pinned/],
     ["the scope registry dropped from npm stage publish", inPublish((j) => must(j, ' --tag "$TAG" --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/', ' --tag "$TAG" --registry=https://registry.npmjs.org/')), /byte for byte|outside the four pinned/],
     ["another registry on npm stage publish", inPublish((j) => must(j, '--tag "$TAG" --registry=https://registry.npmjs.org/', '--tag "$TAG" --registry=https://registry.evil.example/')), /byte for byte|outside the four pinned/],
@@ -155,7 +167,7 @@ test("each credential-job rule goes red when its line is mutated", () => {
     // the runtime guards, each removed
     ["the guard step removed", inPublish((j) => must(j, "      - name: Guard before the token -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)\n        shell: bash\n        run: |\n" + GUARD_BLOCK + "\n", "")), /live steps|secretless guard|step 6/],
     ["the guard missing from the token step", inPublish((j) => { const at = j.indexOf("        run: |\n" + GUARD_BLOCK + "\n          token="); return j.slice(0, at) + "        run: |\n          token=" + j.slice(at + ("        run: |\n" + GUARD_BLOCK + "\n          token=").length); }), /byte for byte/],
-    ["the guard missing from the install step", inPublish((j) => must(j, "run: |\n" + GUARD_BLOCK + '\n          "${clean[@]}" "$npm" install', 'run: |\n          "${clean[@]}" "$npm" install')), /byte for byte/],
+    ["the guard missing from the install step", inPublish((j) => must(j, "run: |\n" + GUARD_BLOCK + '\n          got="$(/usr/bin/openssl dgst -sha256 -binary "$node"', 'run: |\n          got="$(/usr/bin/openssl dgst -sha256 -binary "$node"')), /byte for byte/],
     ["`test ! -e .npmrc` removed", inPublish((j) => noGuard(j).length ? j.split("          test ! -e .npmrc\n").join("") : j), /byte for byte/],
     ["the toolcache pin removed", inPublish((j) => j.split('"$RUNNER_TOOL_CACHE"/node/*) ;;').join("*) ;;")), /byte for byte/],
     ["the userconfig contents check removed", inPublish((j) => j.split('          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node\'s content; refusing. Nothing was staged."; exit 1; }\n').join("")), /byte for byte/],
@@ -165,6 +177,12 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["the project-root pin removed", inPublish((j) => j.split('[ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }\n          ').join("")), /byte for byte/],
     ["the member-list check removed", inPublish((j) => must(j, "          [ \"$(/usr/bin/grep -cx 'package/package.json' <<< \"$names\")\" = 1 ]", "          true # [ \"$(/usr/bin/grep -cx 'package/package.json' <<< \"$names\")\" = 1 ]")), /byte for byte/],
     ["the publishConfig rule loosened", inPublish((j) => must(j, ".publishConfig == {\"access\": \"public\"}", "(.publishConfig | type) == \"object\"")), /byte for byte/],
+    // the node-tar parity and the manifest-key (tag) rule
+    ["the node-tar parity step removed", inPublish((j) => j.replace(/      - name: Refuse unless npm's node-tar[\s\S]*?\n      - name: Guard before the token/, "\n      - name: Guard before the token")), /live steps|node-tar parity/],
+    ["the node-tar strict listing softened", inPublish((j) => must(j, "strict:true", "strict:false")), /byte for byte/],
+    ["the node-tar member compare removed", inPublish((j) => must(j, '[ "$gnu" = "$(<"$members")" ]', 'true')), /byte for byte/],
+    ["the tag rule loosed", inPublish((j) => must(j, '(has("tag")|not)', 'true')), /byte for byte/],
+    ["the node-tar node call replaced", inPublish((j) => must(j, '"$node" -e ', '"$node" -p ')), /byte for byte|runs node/],
     ["the dl listing pin loosened", inPublish((j) => must(j, "/usr/bin/find dl -mindepth 1", "/usr/bin/find dl -name '*.tgz'")), /byte for byte/],
     ["package-manager-cache dropped from publish's setup-node", inPublish((j) => must(j, "          package-manager-cache: false\n", "")), /with: is not exactly/],
     ["package-manager-cache dropped from plan's setup-node", inPlan((j) => must(j, "          package-manager-cache: false\n", "")), /with: is not exactly/],
@@ -216,17 +234,42 @@ test("the tokenised repository-code rule refuses a runtime, a script and an unpi
     ["npm install of something else", '"$npm" install -g evil\n', /four pinned forms/],
     ["npm publish by the variable", '"$npm" publish ./x.tgz\n', /four pinned forms/],
     ["stage publish without the registry", '"${clean[@]}" "$npm" stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG"\n', /four pinned forms/],
+    // the ONE node call the job may make, and only byte for byte: any other node/bun/script refuses
+    ['the node call without its pinned script', '"$node" -e "x"\n', /runs node/],
+    ["a node that runs a repository script", '"$node" -e \'require("./scripts/x.mjs")\'\n', /runs node|script/],
+    ["the pinned call with one changed byte", NODETAR_NODE_CALL.replace("strict:true", "strict:false") + "\n", /runs node/],
   ];
   for (const [label, run, re] of reds) expect(repoCodeProblems(run).join("\n"), label).toMatch(re);
   for (const step of publishSteps.slice(1)) expect(repoCodeProblems(String(step.run ?? "")), String(step.name)).toEqual([]);
   expect(repoCodeProblems(INSTALL_RUN)).toEqual([]);
   expect(repoCodeProblems(TOKEN_RUN)).toEqual([]);
   expect(repoCodeProblems(STAGE_RUN)).toEqual([]);
+  expect(repoCodeProblems(NODETAR_RUN)).toEqual([]);
 });
 
 // --- the shell the credential job runs, run for real ----------------------------------------------
 const SETUP_NODE_NPMRC = "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\nregistry=https://registry.npmjs.org/\nalways-auth=false";
 const REAL_NODE = spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
+// The host runtimes this suite MUST NOT corrupt. In this fleet they were overwritten by the 27-byte
+// `exit 0` stub that a credential test writes into a fake toolcache through a symlink to the host
+// binary. So: refuse to start if either host runtime already looks stubbed (<4 KiB), assert after the
+// suite that neither changed, and give every fixture a COPY of the node (never a symlink to the host).
+const HOST_BUN = process.execPath;
+const sha256File = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+for (const p of [REAL_NODE, HOST_BUN]) {
+  if (statSync(p).size < 4096) throw new Error(`host runtime ${p} is under 4 KiB — refusing to run: it looks like the exit-0 stub, not a real binary`);
+}
+const HOST_HASHES = { node: sha256File(REAL_NODE), bun: sha256File(HOST_BUN) };
+const NODE_COPY_DIR = mkdtempSync(join(tmpdir(), "ocore24-nodecopy-"));
+const NODE_COPY = join(NODE_COPY_DIR, "node");
+copyFileSync(REAL_NODE, NODE_COPY);
+chmodSync(NODE_COPY, 0o755);
+// assert after EVERY test that neither host runtime changed (naming the path), and clean the copy once
+afterEach(() => {
+  if (sha256File(REAL_NODE) !== HOST_HASHES.node) throw new Error(`HOST NODE WAS MODIFIED during the run: ${REAL_NODE}`);
+  if (sha256File(HOST_BUN) !== HOST_HASHES.bun) throw new Error(`HOST BUN WAS MODIFIED during the run: ${HOST_BUN}`);
+});
+afterAll(() => rmSync(NODE_COPY_DIR, { recursive: true, force: true }));
 // A fake npm (a node script, so it adds no variables of its own) that logs the args and the exact environment it was given.
 const FAKE_NPM = `#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
@@ -259,7 +302,7 @@ function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_N
     if (name === "npm") {
       writeFileSync(join(where, "npm"), FAKE_NPM);
       chmodSync(join(where, "npm"), 0o755);
-    } else symlinkSync(REAL_NODE, join(where, "node"));
+    } else linkSync(NODE_COPY, join(where, "node"));
   }
   // the fake npm also lives in the toolcache bin when only node is displaced (the guard resolves npm first)
   before({ dir, bin, temp, cwd });
@@ -373,28 +416,64 @@ test("the token step: the allowlist reaches npm exactly, and an injected NODE_OP
   }
 });
 
-test("the stage step: npm gets the exact provenance allowlist and the pinned arguments, and nothing the runner or an attacker adds", () => {
+test("the stage step: npm gets the exact provenance allowlist and the pinned arguments, and a tampered tarball refuses before publish", () => {
   const hostile = { NODE_OPTIONS_X: "1", npm_config_registry: "https://evil.example/", HTTPS_PROXY: "http://evil.example:3128", GITHUB_TOKEN: "ghs_dummy", GH_TOKEN: "ghs_dummy", ACTIONS_RUNTIME_TOKEN: "rt", ACTIONS_CACHE_URL: "https://x" };
-  const green = runner(STAGE_RUN, { env: hostile });
+  const bytes = Buffer.from("dummy-release-tarball-bytes");
+  const sha = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  const withTar = (extra: Record<string, string> = {}, body: Buffer = bytes) => ({
+    env: { ...hostile, SHA512: sha, ...extra },
+    before: (ctx: { cwd: string }) => {
+      mkdirSync(join(ctx.cwd, "dl"), { recursive: true });
+      writeFileSync(join(ctx.cwd, "dl/opum-ai-core-1.0.0-rc.1.tgz"), body);
+    },
+  });
+  const green = runner(STAGE_RUN, withTar());
   expect(green.result.status, out(green)).toBe(0);
   const publishes = stageCalls(green, "publish");
   expect(publishes.length).toBe(1);
   expect(publishes[0]!.args).toEqual(["stage", "publish", "./dl/opum-ai-core-1.0.0-rc.1.tgz", "--provenance", "--access", "public", "--ignore-scripts", "--tag", "release-candidate", ...REG.split(" ")]);
   expect(names(publishes[0]!.env)).toEqual(["HOME", "NODE_AUTH_TOKEN", "NPM_CONFIG_USERCONFIG", "PATH", ...OIDC_NAMES].sort());
   for (const name of Object.keys(hostile)) expect(publishes[0]!.env[name], name).toBeUndefined();
+  // the digest is re-checked immediately before publish: tampered bytes refuse, and npm never runs
+  const tampered = runner(STAGE_RUN, withTar({}, Buffer.from("tampered bytes")));
+  expect(tampered.result.status).toBe(1);
+  expect(tampered.result.stdout).toContain("changed since verification");
+  expect(stageCalls(tampered, "publish").length).toBe(0);
   for (const [name, value] of [["NODE_OPTIONS", "--require /tmp/x.js"], ["BASH_ENV", "/dev/null"], ["ENV", "/dev/null"], ["LD_PRELOAD", "/tmp/x.so"], ["LD_LIBRARY_PATH", "/tmp"], ["LD_AUDIT", "/tmp/a.so"]] as const) {
-    const bad = runner(STAGE_RUN, { env: { [name]: value } });
+    const bad = runner(STAGE_RUN, withTar({ [name]: value }));
     expect(bad.result.status, name).toBe(1);
     expect(bad.calls.length, name).toBe(0);
   }
 });
 
-test("the install step pins npm 12.2.3 under the allowlist and refuses an npm without `npm stage`", () => {
-  const green = runner(INSTALL_RUN);
+test("the install step hash-verifies the pinned node and npm 12.2.3 before installing, and refuses a wrong node, wrong npm bytes or an npm without `npm stage`", () => {
+  // The step pins the linux-x64 Node 22.24.0 binary hash and the npm 12.2.3 dist.integrity, and fetches npm
+  // from the registry. To exercise the checks offline, this rewrites those three facts to the runner's own
+  // node and a local fake npm tarball; the pinned step's own bytes are held by the scanner.
+  const local = tmp();
+  const npmTgz = join(local, "npm-12.2.3.tgz");
+  writeFileSync(npmTgz, "fake-npm-12.2.3-tarball");
+  const npmSha = `sha512-${createHash("sha512").update(readFileSync(npmTgz)).digest("base64")}`;
+  const nodeB64 = createHash("sha256").update(readFileSync(REAL_NODE)).digest("base64");
+  const NODE_PIN = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=";
+  const NPM_PIN = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==";
+  const CURL = `/usr/bin/curl -sS --proto =https -o "$RUNNER_TEMP/npm-12.2.3.tgz" 'https://registry.npmjs.org/npm/-/npm-12.2.3.tgz'`;
+  const greenRun = INSTALL_RUN.replace(NODE_PIN, nodeB64).replace(NPM_PIN, npmSha).replace(CURL, `cp '${npmTgz}' "$RUNNER_TEMP/npm-12.2.3.tgz"`);
+  expect(greenRun).not.toBe(INSTALL_RUN);
+  const green = runner(greenRun);
   expect(green.result.status, out(green)).toBe(0);
-  expect(green.calls.some((c) => c.args.join(" ") === "install -g npm@12.2.3 --ignore-scripts")).toBe(true);
+  expect(green.calls.some((c) => c.args.join(" ") === `install -g ${green.temp}/npm-12.2.3.tgz --ignore-scripts`)).toBe(true);
   for (const call of green.calls) expect(names(call.env), JSON.stringify(call.args)).toEqual(["HOME", "NPM_CONFIG_USERCONFIG", "PATH"]);
-  const noStage = runner(INSTALL_RUN, { before: ({ bin }) => writeFileSync(join(bin, "nostage"), "1") });
+  // a wrong node hash refuses before installing
+  const badNode = runner(greenRun.replace(nodeB64, `${"A".repeat(43)}=`));
+  expect(badNode.result.status).toBe(1);
+  expect(badNode.result.stdout).toContain("sha256 mismatch");
+  // wrong npm bytes refuse before installing
+  const badNpm = runner(greenRun.replace(npmSha, `sha512-${"A".repeat(86)}==`));
+  expect(badNpm.result.status).toBe(1);
+  expect(badNpm.result.stdout).toContain("sha512 mismatch");
+  // an installed toolchain without `npm stage` refuses
+  const noStage = runner(greenRun, { before: ({ bin }) => writeFileSync(join(bin, "nostage"), "1") });
   expect(noStage.result.status).toBe(1);
   expect(noStage.result.stdout).toContain("stage command is missing");
 });
@@ -451,7 +530,7 @@ function makeDl(dir: string, { version = "1.0.0-rc.1", manifest, name }: { versi
   writeFileSync(join(dir, "pkg", "package", "package.json"), JSON.stringify(manifest ?? prepareReleaseManifest(dev, version)));
   mkdirSync(join(dir, "dl"), { recursive: true });
   const tgz = join(dir, "dl", name ?? `opum-ai-core-${version}.tgz`);
-  expect(spawnSync("tar", ["-czf", tgz, "-C", join(dir, "pkg"), "package"]).status).toBe(0);
+  expect(spawnSync("tar", ["-czf", tgz, "-C", join(dir, "pkg"), "package"], { env: { ...process.env, COPYFILE_DISABLE: "1" } }).status).toBe(0);
   return { tgz, sha512: sha512Of(readFileSync(tgz)) };
 }
 
@@ -495,7 +574,7 @@ test("the plan job proves PROVEN == the dispatched SHA that provenance signs, in
 test("the plan job's verify step re-verifies the bytes and the manifest, and outputs its own digest", () => {
   const work = () => {
     const dir = tmp();
-    symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+    cpSync(join(root, "scripts"), join(dir, "scripts"), { recursive: true });
     return dir;
   };
   const run = (dir: string, sha512: string, extra: Record<string, string> = {}) => {
@@ -546,8 +625,11 @@ test("the guard is green with the REAL npm and node under the toolcache, and ref
     const cwd = join(dir, "w");
     for (const path of [bin, other, temp, cwd]) mkdirSync(path, { recursive: true });
     writeFileSync(join(temp, ".npmrc"), SETUP_NODE_NPMRC);
-    symlinkSync(realNpm, join(elsewhere ? other : bin, "npm"));
-    symlinkSync(REAL_NODE, join(bin, "node"));
+    // a written wrapper that execs the REAL npm via the fixture's node copy — never a symlink to a host binary
+    const npmAt = join(elsewhere ? other : bin, "npm");
+    writeFileSync(npmAt, `#!/bin/sh\nexec "$(dirname "$0")/node" ${JSON.stringify(realpathSync(realNpm))} "$@"\n`);
+    chmodSync(npmAt, 0o755);
+    linkSync(NODE_COPY, join(bin, "node"));
     return spawnSync("bash", [...BASH, GUARD_RUN], {
       encoding: "utf8",
       cwd,
@@ -572,10 +654,10 @@ function rawTarball(dir: string, { manifest, extra = {}, entries = ["package"], 
     mkdirSync(join(raw, path, ".."), { recursive: true });
     writeFileSync(join(raw, path), body);
   }
-  if (link) symlinkSync("/etc/passwd", join(raw, "package/link"));
+  if (link) symlinkSync("dist/index.js", join(raw, "package/link"));
   mkdirSync(join(dir, "dl"), { recursive: true });
   const tgz = join(dir, "dl", "opum-ai-core-1.0.0-rc.1.tgz");
-  expect(spawnSync("tar", ["-czf", tgz, "-C", raw, ...entries]).status).toBe(0);
+  expect(spawnSync("tar", ["-czf", tgz, "-C", raw, ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } }).status).toBe(0);
   return sha512Of(readFileSync(tgz));
 }
 
@@ -619,7 +701,7 @@ test("the tarball's members and manifest are checked inline before npm sees it: 
   // the plan job applies the same member rule before it reads the manifest
   const plan = (setup: Tarball) => {
     const dir = tmp();
-    symlinkSync(join(root, "scripts"), join(dir, "scripts"));
+    cpSync(join(root, "scripts"), join(dir, "scripts"), { recursive: true });
     const sha = rawTarball(dir, setup);
     const output = join(dir, "out");
     writeFileSync(output, "");
@@ -632,3 +714,150 @@ test("the tarball's members and manifest are checked inline before npm sees it: 
     expect(plan(setup).status, `plan: ${label}`).toBe(1);
   }
 });
+
+// --- the node-tar parity step: what npm's publish actually reads, crafted byte by byte --------------
+// npm publish reads a tarball through pacote, which extracts with npm's bundled node-tar (strip:1, last
+// package.json wins). GNU tar and BSD tar (libarchive) diverge from node-tar on the four archives below,
+// so a check that trusts GNU tar alone cannot see the manifest npm will publish. The parity step compares
+// node-tar's STRICT member list to GNU/BSD tar's and refuses any difference, then validates the manifest
+// PACOTE reads (name, version, publishConfig exactly {access: public}, no top-level tag).
+//
+// These are crafted byte by byte (NOT with tar -czf), so each field that makes the parsers disagree is
+// explicit. They run under GNU tar on CI's ubuntu job and under bsdtar locally; both diverge from node-tar
+// the same way for these archives.
+
+type TarField = { name?: string; prefix?: string; type?: string; version?: string; uname?: string; size?: number; signedChecksum?: boolean };
+const octal = (n: number, width: number): string => n.toString(8).padStart(width, "0");
+const put = (buf: Buffer, off: number, width: number, str: string): void => {
+  Buffer.from(str, "binary").copy(buf, off, 0, Math.min(width, str.length));
+};
+/** One 512-byte ustar header. `signedChecksum` stores the SIGNED sum (GNU accepts it; node-tar does not). */
+function tarHeader(o: TarField = {}): Buffer {
+  const b = Buffer.alloc(512, 0);
+  put(b, 0, 100, o.name ?? "");
+  if (o.prefix !== undefined) put(b, 345, 155, o.prefix);
+  put(b, 100, 8, octal(0o644, 7) + "\0");
+  put(b, 108, 8, octal(0, 7) + "\0");
+  put(b, 116, 8, octal(0, 7) + "\0");
+  put(b, 124, 12, octal(o.size ?? 0, 11) + "\0");
+  put(b, 136, 12, octal(0, 11) + "\0");
+  b.write("        ", 148, "binary");
+  b[156] = (o.type ?? "0").charCodeAt(0);
+  put(b, 257, 6, "ustar\0");
+  put(b, 263, 2, o.version ?? "00");
+  put(b, 265, 32, o.uname ?? "");
+  if (o.signedChecksum) {
+    let s = 0;
+    for (let i = 0; i < 512; i++) {
+      let x = i >= 148 && i < 156 ? 0x20 : b[i]!;
+      if (x > 127) x -= 256;
+      s += x;
+    }
+    put(b, 148, 8, octal(s & 0x1ffff, 6) + "\0 ");
+  } else {
+    let s = 0;
+    for (let i = 0; i < 512; i++) s += b[i]!;
+    put(b, 148, 8, octal(s, 6) + "\0 ");
+  }
+  return b;
+}
+const tarPad = (content: Buffer): Buffer => (content.length % 512 === 0 ? content : Buffer.concat([content, Buffer.alloc(512 - (content.length % 512))]));
+const tarEntry = (o: TarField, content: Buffer = Buffer.alloc(0)): Buffer => Buffer.concat([tarHeader({ ...o, size: o.size ?? content.length }), tarPad(content)]);
+const zeroBlock = (): Buffer => Buffer.alloc(512, 0);
+/** A pax extended-header body: each record is `<len> key=value\n`, len counting the whole record. */
+function paxBody(fields: Array<[string, string]>): Buffer {
+  let out = "";
+  for (const [k, v] of fields) {
+    const s = ` ${k}=${v}\n`;
+    let lenStr = String(Buffer.byteLength(s) + 1);
+    while (Buffer.byteLength(lenStr + s) !== Number(lenStr)) lenStr = String(Number(lenStr) + 1);
+    out += lenStr + s;
+  }
+  return Buffer.from(out, "binary");
+}
+const BENIGN = (): Buffer => Buffer.from(JSON.stringify({ name: "@opum-ai/core", version: "1.0.0-rc.1", publishConfig: { access: "public" } }));
+const ATTACKER = (): Buffer => Buffer.from(JSON.stringify({ name: "@opum-ai/core", version: "1.0.0-rc.1", publishConfig: { access: "public", "https-proxy": "http://attacker.example:3128" } }));
+const endBlocks = (): Buffer => Buffer.concat([zeroBlock(), zeroBlock()]);
+/** The four parser divergences, each a gzipped tar. */
+function divergenceTarball(kind: "pax-newline" | "lone-zero" | "signed-checksum" | "ustar-version"): Buffer {
+  let raw: Buffer;
+  if (kind === "pax-newline") {
+    // a pax `path` value with an embedded newline: GNU/BSD tar honour it (length-prefixed); node-tar's
+    // line-split parser drops the record (pax.js), so the entry keeps its raw header name
+    raw = Buffer.concat([
+      tarEntry({ name: "package/", type: "5" }),
+      tarEntry({ name: "package/package.json" }, BENIGN()),
+      tarEntry({ name: "PaxHeader/x", type: "x" }, paxBody([["path", "package/package.json\npackage/package.json"]])),
+      tarEntry({ name: "package/evil.txt" }, ATTACKER()),
+      endBlocks(),
+    ]);
+  } else if (kind === "lone-zero") {
+    // one zero block mid-archive: GNU/BSD tar stop there (seeding EOF), node-tar needs two and continues,
+    // so node-tar reads the SECOND package.json (the attacker's) -- the clean bypass
+    raw = Buffer.concat([tarEntry({ name: "package/", type: "5" }), tarEntry({ name: "package/package.json" }, BENIGN()), zeroBlock(), tarEntry({ name: "package/package.json" }, ATTACKER()), endBlocks()]);
+  } else if (kind === "signed-checksum") {
+    // a signed checksum (with a byte >0x7f in uname so signed and unsigned sums differ): GNU/BSD tar accept
+    // it; node-tar compares the unsigned sum, warns, and in strict mode errors before reading a manifest
+    raw = Buffer.concat([tarEntry({ name: "package/", type: "5" }), tarEntry({ name: "package/package.json", uname: "\xc3\xa9", signedChecksum: true }, ATTACKER()), endBlocks()]);
+  } else {
+    // a ustar header with version "01" and a prefix: GNU/BSD tar honour the prefix; node-tar only reads a
+    // prefix when the magic is exactly "ustar\0" + "00" (header.js), so it sees the raw name "package.json"
+    raw = Buffer.concat([tarEntry({ name: "package/", type: "5" }), tarEntry({ name: "package/package.json" }, BENIGN()), tarEntry({ name: "package.json", prefix: "package", version: "01" }, ATTACKER()), endBlocks()]);
+  }
+  return gzipSync(raw);
+}
+/** Runs the node-tar parity step for real: the fixture node (a copy), the repo's real node_modules for npm's pacote/tar, and the tarball at dl/. */
+function nodetarRun(bytes: Buffer) {
+  // point the pinned step's npm root at the repo's REAL node_modules (the exact devDependency pacote/tar)
+  // rather than symlinking a module directory into the fixture
+  const run = NODETAR_RUN.replace('npmroot="$bin/../lib/node_modules/npm"', `npmroot=${JSON.stringify(root)}`);
+  expect(run).not.toBe(NODETAR_RUN);
+  return runner(run, {
+    before: ({ cwd }) => {
+      mkdirSync(join(cwd, "dl"), { recursive: true });
+      writeFileSync(join(cwd, "dl/opum-ai-core-1.0.0-rc.1.tgz"), bytes);
+    },
+  });
+}
+/** The real release tarball shape: exactly EXPECTED_FILES under package/, no directory entries (as `npm pack` emits). */
+function releaseTarballBytes(): Buffer {
+  const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const rel = prepareReleaseManifest(dev, "1.0.0-rc.1");
+  const blocks: Buffer[] = [];
+  for (const f of EXPECTED_FILES) blocks.push(tarEntry({ name: `package/${f}` }, Buffer.from(f === "package.json" ? JSON.stringify(rel) : "x")));
+  return gzipSync(Buffer.concat([...blocks, endBlocks()]));
+}
+const nodeManifest = (r: ReturnType<typeof runner>) => JSON.parse(readFileSync(join(r.temp, "ocore24-work", "manifest.json"), "utf8"));
+
+test("the node-tar parity step is green on the real release tarball and refuses every crafted divergence, pinning what pacote reads", () => {
+  // green: the real release tarball shape -- exactly EXPECTED_FILES under package/, the release manifest
+  const green = nodetarRun(releaseTarballBytes());
+  expect(green.result.status, out(green)).toBe(0);
+  const gm = nodeManifest(green);
+  expect(gm.name).toBe("@opum-ai/core");
+  expect(gm.version).toBe("1.0.0-rc.1");
+  expect(gm.publishConfig).toEqual({ access: "public" });
+
+  // the four divergences are each refused
+  for (const kind of ["pax-newline", "lone-zero", "signed-checksum", "ustar-version"] as const) {
+    const r = nodetarRun(divergenceTarball(kind));
+    expect(r.result.status, `${kind}: ${out(r)}`).toBe(1);
+    expect(r.result.stdout, kind).toContain("::error::");
+  }
+
+  // what pacote reads on lone-zero: GNU/BSD tar see only the benign manifest (they stop at the lone zero
+  // block), while npm's node-tar continues and pacote reads the ATTACKER manifest -- a real bypass of a
+  // GNU-tar-only check, refused by the node-tar parity
+  const loneZero = nodetarRun(divergenceTarball("lone-zero"));
+  expect(loneZero.result.stdout).toContain("member-set check");
+  expect(nodeManifest(loneZero).publishConfig).toEqual({ access: "public", "https-proxy": "http://attacker.example:3128" });
+  // and GNU/BSD tar read the benign manifest from that same archive, proving the divergence is real
+  const gnuRead = spawnSync("/usr/bin/tar", ["-xzOf", join(loneZero.cwd, "dl/opum-ai-core-1.0.0-rc.1.tgz"), "package/package.json"], { encoding: "utf8", maxBuffer: 1 << 20 });
+  expect(JSON.parse(gnuRead.stdout).publishConfig).toEqual({ access: "public" });
+
+  // the strict listing refuses the signed-checksum header before any manifest is read
+  const signed = nodetarRun(divergenceTarball("signed-checksum"));
+  expect(signed.result.stdout).toContain("member-set check");
+  expect(existsSync(join(signed.temp, "ocore24-work", "manifest.json"))).toBe(false);
+});
+
