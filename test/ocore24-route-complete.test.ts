@@ -7,10 +7,12 @@ import { ARMED, INPUTS_RUN, REFUSAL_RUN, workflowProblems, workflowProblemsWithR
 /**
  * OCORE-24 PR 2 / acceptance criterion 8: step 0 is removed only in the same change that adds this
  * route-complete test and flips ARMED. The test proves the five route legs the criterion names — G3,
- * finalize, preflight, plan and the guards — are each present AND each red when removed, through the
- * route entry point (which reads release-verify.yml from disk and composes every leg). A bare green
- * scan would not be enough: a deleted leg rule would leave it green and a release could ship missing
- * a post-approval step.
+ * finalize, preflight, plan and the guards — are each present AND each red when broken, through the
+ * route entry point (which reads release-verify.yml from disk and composes every leg). Two legs are
+ * proven by removing the step (G3, the preflight); the other three by softening the line that does
+ * the work (finalize's tag-at-PROVEN, the plan's PROVEN == GITHUB_SHA proof, a guard line). A bare
+ * green scan would not be enough: a softened leg would leave it green and a release could ship
+ * missing a post-approval step.
  */
 const root = join(__dirname, "..");
 const release = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
