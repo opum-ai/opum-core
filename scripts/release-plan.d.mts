@@ -16,3 +16,4 @@ export function planRelease(input: {
 }): void;
 export function checkNotStaged(staged: unknown, version: string): void;
 export function checkTarballManifest(manifest: unknown, version: string): void;
+export function checkEnvironmentPolicy(input: { status?: unknown; policy?: unknown; branchesStatus?: unknown; branches?: unknown }): void;

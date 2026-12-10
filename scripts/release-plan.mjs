@@ -13,6 +13,12 @@
 //            OCORE-2 reserves the name with a 0.0.0 stub first)
 //   staged   `npm stage list --json` shows this version is not already staged
 //   tarball  the packed manifest is the release copy of @opum-ai/core
+//   environment  the npm-release environment has a custom deployment branch/tag policy
+//            (GET /repos/{repo}/environments/npm-release) AND that policy admits exactly one
+//            ref, the branch `main` (GET .../deployment-branch-policies): a 404, a 403, any
+//            other status, an unreadable body, custom_branch_policies not true, or any list
+//            but exactly [{name: "main", type: "branch"}] refuses (OCORE-20b2a; pattern:
+//            opum-context's OCTX-853 preflight)
 import { readFileSync } from "node:fs";
 
 import { isMain } from "./is-main.mjs";
@@ -88,6 +94,34 @@ export function checkTarballManifest(manifest, version) {
   assertManifest(manifest, { release: version });
 }
 
+/**
+ * Throws unless the npm-release environment is readable AND carries a custom deployment branch/tag
+ * policy. An absent environment is an unguarded one (404); an unreadable one is not a configured one
+ * (403, any other status, a body that is not an object).
+ */
+export function checkEnvironmentPolicy({ status, policy, branchesStatus, branches }) {
+  if (status === 404)
+    throw new Error("there is no npm-release environment (HTTP 404). An absent environment is an unguarded one: create it with a custom deployment branch/tag policy that admits main only before releasing");
+  if (status === 403)
+    throw new Error("the job token cannot read the npm-release environment (HTTP 403). An unreadable policy is not a configured one, so this refuses");
+  if (status !== 200) throw new Error(`could not read the npm-release environment (HTTP ${status}); an unreadable policy is not a configured one`);
+  if (policy === null || typeof policy !== "object" || Array.isArray(policy))
+    throw new Error("the npm-release environment response is not an object; an unreadable policy is not a configured one");
+  const bp = policy.deployment_branch_policy;
+  const custom = bp !== null && typeof bp === "object" && !Array.isArray(bp) && bp.custom_branch_policies === true;
+  if (!custom)
+    throw new Error("the npm-release environment has no deployment branch/tag policy with custom_branch_policies: true; a wait timer or required reviewers alone leave every branch and tag deployable. Set the main-only policy before adding NPM_STAGE_TOKEN");
+  if (branchesStatus === 404) throw new Error("the npm-release environment's deployment branch policies were not found (HTTP 404); an absent list is not a main-only one");
+  if (branchesStatus === 403) throw new Error("the job token cannot read the npm-release deployment branch policies (HTTP 403); an unreadable list is not a main-only one");
+  if (branchesStatus !== 200) throw new Error(`could not read the npm-release deployment branch policies (HTTP ${branchesStatus}); an unreadable list is not a main-only one`);
+  const list = branches !== null && typeof branches === "object" && !Array.isArray(branches) ? branches.branch_policies : undefined;
+  const only =
+    branches !== null && typeof branches === "object" && branches.total_count === 1 && Array.isArray(list) && list.length === 1 &&
+    list[0] !== null && typeof list[0] === "object" && list[0].name === "main" && list[0].type === "branch";
+  if (!only)
+    throw new Error("the npm-release deployment policy does not admit exactly the branch main (total_count 1, name main, type branch); any other list lets another ref deploy to the credential job");
+}
+
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
 
 function main(argv) {
@@ -107,9 +141,16 @@ function main(argv) {
         distTags: flag("status") === "200" ? readJson(flag("dist-tags")) : null,
       });
     else if (command === "staged") checkNotStaged(readJson(flag("staged")), flag("version"));
+    else if (command === "environment")
+      checkEnvironmentPolicy({
+        status: Number(flag("status")),
+        policy: Number(flag("status")) === 200 ? readJson(flag("policy")) : null,
+        branchesStatus: Number(flag("branches-status")),
+        branches: Number(flag("branches-status")) === 200 ? readJson(flag("branches")) : null,
+      });
     else if (command === "tarball") checkTarballManifest(readJson(flag("manifest")), flag("version"));
     else {
-      console.error("usage: release-plan.mjs inputs|plan|staged|tarball ...");
+      console.error("usage: release-plan.mjs inputs|plan|staged|environment|tarball ...");
       return 2;
     }
   } catch (error) {

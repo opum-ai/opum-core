@@ -174,6 +174,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # The preflight reads the npm-release environment's policy.
+      actions: read
     env:
       VERSION: ${{ inputs.version }}
       TAG: ${{ inputs.tag }}
@@ -227,13 +229,95 @@ jobs:
       - name: Plan against the registry (refuse an absent prior latest, a wrong tag, a live version)
         shell: bash
         run: |
-          status="$(curl -sS -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')"
+          status="$(curl -sS --proto =https -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')"
           node scripts/release-plan.mjs plan --version "$VERSION" --tag "$TAG" --status "$status" --dist-tags dist-tags.json
+      - name: Guard before the preflight -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)
+        shell: bash
+        run: |
+          for name in BASH_ENV ENV NODE_OPTIONS; do
+            if [ -n "${!name+x}" ]; then
+              echo "::error::$name is set in the credential job; refusing. Nothing was staged."
+              exit 1
+            fi
+          done
+          if [ -e .npmrc ] || [ -L .npmrc ]; then
+            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            exit 1
+          fi
+          test ! -e .npmrc
+          for tool in npm node; do
+            case "$(command -v "$tool")" in
+              "$RUNNER_TOOL_CACHE"/node/*) ;;
+              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+            esac
+          done
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
+          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
+          globalconfig="$(npm config get globalconfig)"
+          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
+      - name: Preflight -- npm-release has a custom deployment policy admitting main only (before any token read)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          api="https://api.github.com/repos/$REPO/environments/npm-release"
+          environment_status="$(curl -sS --proto =https -o environment.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$api" <<< "Authorization: Bearer $GH_TOKEN")"
+          branches_status="$(curl -sS --proto =https -o branch-policies.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$api/deployment-branch-policies" <<< "Authorization: Bearer $GH_TOKEN")"
+          env -u GH_TOKEN node scripts/release-plan.mjs environment --status "$environment_status" --policy environment.json --branches-status "$branches_status" --branches branch-policies.json
+      - name: Guard before the token -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)
+        shell: bash
+        run: |
+          for name in BASH_ENV ENV NODE_OPTIONS; do
+            if [ -n "${!name+x}" ]; then
+              echo "::error::$name is set in the credential job; refusing. Nothing was staged."
+              exit 1
+            fi
+          done
+          if [ -e .npmrc ] || [ -L .npmrc ]; then
+            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            exit 1
+          fi
+          test ! -e .npmrc
+          for tool in npm node; do
+            case "$(command -v "$tool")" in
+              "$RUNNER_TOOL_CACHE"/node/*) ;;
+              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+            esac
+          done
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
+          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
+          globalconfig="$(npm config get globalconfig)"
+          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
       - name: Require the stage-only token, then skip-check -- refuse to restage an unapproved version
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
         run: |
+          for name in BASH_ENV ENV NODE_OPTIONS; do
+            if [ -n "${!name+x}" ]; then
+              echo "::error::$name is set in the credential job; refusing. Nothing was staged."
+              exit 1
+            fi
+          done
+          if [ -e .npmrc ] || [ -L .npmrc ]; then
+            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            exit 1
+          fi
+          test ! -e .npmrc
+          for tool in npm node; do
+            case "$(command -v "$tool")" in
+              "$RUNNER_TOOL_CACHE"/node/*) ;;
+              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+            esac
+          done
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
+          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
+          globalconfig="$(npm config get globalconfig)"
+          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
           token="$(printf '%s' "${NODE_AUTH_TOKEN:-}" | tr -d '[:space:]')"
           case "$token" in
             ""|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)
@@ -241,13 +325,36 @@ jobs:
               exit 1 ;;
           esac
           echo "the stage-only token is present (${#token} characters; the value is never printed)"
-          npm stage list @opum-ai/core --json > staged.json
+          npm stage list @opum-ai/core --json --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/ > staged.json
           env -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version "$VERSION"
       - name: Stage the tarball with provenance (DEC-331)
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
-        run: npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG"
+        run: |
+          for name in BASH_ENV ENV NODE_OPTIONS; do
+            if [ -n "${!name+x}" ]; then
+              echo "::error::$name is set in the credential job; refusing. Nothing was staged."
+              exit 1
+            fi
+          done
+          if [ -e .npmrc ] || [ -L .npmrc ]; then
+            echo "::error::a .npmrc exists in the checkout; refusing. Nothing was staged."
+            exit 1
+          fi
+          test ! -e .npmrc
+          for tool in npm node; do
+            case "$(command -v "$tool")" in
+              "$RUNNER_TOOL_CACHE"/node/*) ;;
+              *) echo "::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+            esac
+          done
+          [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$(npm config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
+          expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
+          [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
+          globalconfig="$(npm config get globalconfig)"
+          [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] && [ "$globalconfig" = "$(npm prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] || { echo "::error::an npm globalconfig is in effect; refusing. Nothing was staged."; exit 1; }
+          npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG" --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/
 
   # Prints the exact post-approval dispatch. A non-credential job after publish: it holds no
   # environment, secret or id-token, and it is not part of the credential job's step order.
