@@ -69,6 +69,23 @@ test("detectModulePresence uses the new command first, legacy second", () => {
   expect(fresh?.legacy).toBe(false);
 });
 
+test("detectModulePresence covers the opum-context -> lore fallback too (OCORE-4 AC4)", () => {
+  // The AC names both legacy pairs; this mirrors the tasks/quest test for the
+  // context/lore pair so neither half of the fallback is left untested.
+  const dir = fixtureDir();
+  const env = { path: dir, platform: "linux" as const };
+  stub(dir, "lore");
+  const legacy = detectModulePresence("context", env);
+  expect(legacy?.command).toBe("lore");
+  expect(legacy?.legacy).toBe(true);
+  expect(legacy?.path).toBe(join(dir, "lore"));
+
+  stub(dir, "opum-context");
+  const fresh = detectModulePresence("context", env);
+  expect(fresh?.command).toBe("opum-context");
+  expect(fresh?.legacy).toBe(false);
+});
+
 test("listOpumCommandsOnPath lists only opum-* executables, deduplicated and sorted", () => {
   const dir = fixtureDir();
   stub(dir, "opum-b");
