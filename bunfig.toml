@@ -1,0 +1,6 @@
+[test]
+# Fleet rule (ODOC-692, opum-doc ruling 2026-12-10): every test file runs with the fixture guard.
+# It refuses links to paths outside the real tmpdir and the repository root, and refuses to run
+# against a stubbed host runtime, re-hashing node and bun after every test.
+# test/preload-presence.test.ts proves this entry is live without importing the guard.
+preload = ["./test/fixture-guard.ts"]

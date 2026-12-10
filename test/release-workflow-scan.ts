@@ -13,71 +13,230 @@ export { PUBLISH_USES, yamlKeyProblems } from "./workflow-scan-common";
 export const PROVEN_EXPR = "${{ needs.gate.outputs.proven_sha }}";
 const STAGE_SECRET = "${{ secrets.NPM_STAGE_TOKEN }}";
 const PUBLISH = "publish";
-/**
- * N4a, N4b and N4d (OCORE-20b2, DEC-331 a6 option A), byte for byte. The guard refuses a code-running
- * variable (BASH_ENV, ENV, NODE_OPTIONS), a committed .npmrc and any npm userconfig or globalconfig but
- * setup-node's. It is its own step with NO secret directly before the token step (bash sources BASH_ENV
- * before line 1, so only a step that holds no token can refuse it safely) and again the first lines of
- * each token step.
- */
-export const GUARD_RUN = "for name in BASH_ENV ENV NODE_OPTIONS; do\n  if [ -n \"${!name+x}\" ]; then\n    echo \"::error::$name is set in the credential job; refusing. Nothing was staged.\"\n    exit 1\n  fi\ndone\nif [ -e .npmrc ] || [ -L .npmrc ]; then\n  echo \"::error::a .npmrc exists in the checkout; refusing. Nothing was staged.\"\n  exit 1\nfi\ntest ! -e .npmrc\nfor tool in npm node; do\n  case \"$(command -v \"$tool\")\" in\n    \"$RUNNER_TOOL_CACHE\"/node/*) ;;\n    *) echo \"::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged.\"; exit 1 ;;\n  esac\ndone\n[ \"${NPM_CONFIG_USERCONFIG:-}\" = \"$RUNNER_TEMP/.npmrc\" ] && [ \"$(npm config get userconfig)\" = \"$RUNNER_TEMP/.npmrc\" ] || { echo \"::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged.\"; exit 1; }\nexpected=\"$(printf '%s\\n%s\\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')\"\n[ \"$(<\"$RUNNER_TEMP/.npmrc\")\" = \"$expected\" ] || { echo \"::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged.\"; exit 1; }\nglobalconfig=\"$(npm config get globalconfig)\"\n[ -z \"${NPM_CONFIG_GLOBALCONFIG:-}\" ] && [ \"$globalconfig\" = \"$(npm prefix -g)/etc/npmrc\" ] && [ ! -e \"$globalconfig\" ] || { echo \"::error::an npm globalconfig is in effect; refusing. Nothing was staged.\"; exit 1; }\n";
-/** The environment-policy preflight, before the first token read. */
-export const PREFLIGHT_RUN = "api=\"https://api.github.com/repos/$REPO/environments/npm-release\"\nenvironment_status=\"$(curl -sS --proto =https -o environment.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \"$api\" <<< \"Authorization: Bearer $GH_TOKEN\")\"\nbranches_status=\"$(curl -sS --proto =https -o branch-policies.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \"$api/deployment-branch-policies\" <<< \"Authorization: Bearer $GH_TOKEN\")\"\nenv -u GH_TOKEN node scripts/release-plan.mjs environment --status \"$environment_status\" --policy environment.json --branches-status \"$branches_status\" --branches branch-policies.json\n";
 
-/** OCORE-18's step 0, pinned byte for byte so it can only be removed, never softened. */
-export const REFUSAL_RUN =
-  'echo "::error::the credential job is closed: OCORE-19 (G3, the attestation bind) and OCORE-20 (the finalize peel) are not on the release route yet, and OCORE-20 removes this step in the same change that adds the peel. Nothing was staged."\nexit 1\n';
 /**
- * Step 0 stays until OCORE-20b2b. `ARMED` is a constant of this module, never a caller option: the
- * real file is scanned armed, and only the removal change flips it.
+ * OCORE-24 (DEC-331 a7, option B): the credential job has NO checkout and runs NO repository code.
+ * Every run text below is pinned byte for byte, so each can only be removed, never softened.
+ *
+ * GUARD_RUN opens every run step that touches npm and stands alone as a secretless step directly
+ * before the token step (bash sources BASH_ENV before line 1, so only a step holding no token can
+ * refuse it safely). It refuses BASH_ENV, ENV and NODE_OPTIONS, a .npmrc, an npm or node outside the
+ * runner toolcache, proves `$npm` is the toolcache npm's own bin/npm-cli.js, re-proves the node pin and
+ * the installed npm tree (TOOLCHAIN_PROOF) BEFORE any `$npm` call, then defines `clean`: the `env -i`
+ * prefix that is the exact allowlist every npm call runs under, and re-checks the userconfig and
+ * globalconfig. INSTALL_RUN uses the same guard without the tree proof (the pin is not installed yet)
+ * and runs the proof itself right after the install.
+ */
+export const NODE_SHA256 = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=";
+/** npm 12.2.3's dist.integrity, the same bytes the registry serves. */
+export const NPM_INTEGRITY = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==";
+/** The nine bin links arborist reify creates for npm 12.2.3's bundled bins; measured with npm 10.9.8 and 10.9.9. */
+export const NPM_BIN_LINKS = "arborist cssesc installed-package-contents node-gyp node-which nopt pacote qrcode-terminal semver";
+/**
+ * OCORE-24 B2, BN1/BN2/NB1/NB3: before ANY `$npm` call in a guarded step, re-prove the node binary
+ * (sha256 == the pin) AND that the installed npm tree is exactly the verified 12.2.3 tarball's contents
+ * PLUS npm's own bin links and nothing else. `npm install -g` adds exactly `node_modules/.bin` (arborist
+ * reify links the bundled bins regardless of --ignore-scripts; measured with npm 10.9.8 and 10.9.9), so
+ * the diff must exit 1 with that one line, the names must be exactly the nine, every entry a symlink
+ * resolving inside the tree, and the tarball itself must hold no `.bin`. `--no-dereference` (NB3) keeps
+ * the comparison from following links. This block lives inside GUARD_RUN, so it precedes every `$npm`
+ * in the NODETAR, GUARD, TOKEN and STAGE steps; INSTALL_RUN carries its own copy after the install.
+ */
+export const TOOLCHAIN_PROOF =
+  "got=\"$(/usr/bin/openssl dgst -sha256 -binary \"$node\" | /usr/bin/openssl base64 -A)\"\n" +
+  "[ \"$got\" = \"" + NODE_SHA256 + "\" ] || { echo \"::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged.\"; exit 1; }\n" +
+  "proof=\"$(/usr/bin/mktemp -d)\"\n" +
+  "/bin/cp \"$RUNNER_TEMP/npm-12.2.3.tgz\" \"$proof/npm.tgz\" || { echo \"::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "npsha=\"sha512-$(/usr/bin/openssl dgst -sha512 -binary \"$proof/npm.tgz\" | /usr/bin/openssl base64 -A)\"\n" +
+  "[ \"$npsha\" = \"" + NPM_INTEGRITY + "\" ] || { echo \"::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged.\"; exit 1; }\n" +
+  "tarbins=\"$(/usr/bin/tar -tzf \"$proof/npm.tgz\")\" || { echo \"::error::could not list the verified npm tarball; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "tarbin=\"$(printf '%s\\n' \"$tarbins\" | /usr/bin/grep -E '(^|/)\\.bin(/|$)' || true)\"\n" +
+  "[ -z \"$tarbin\" ] || { echo \"::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "/usr/bin/tar -xzf \"$proof/npm.tgz\" -C \"$proof\" || { echo \"::error::could not extract the verified tarball; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "rc=0\n" +
+  "out=\"$(/usr/bin/diff -r --no-dereference \"$proof/package\" \"$npmroot\")\" || rc=$?\n" +
+  "[ \"$rc\" = 1 ] || { echo \"::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged.\"; exit 1; }\n" +
+  "[ \"$out\" = \"Only in $npmroot/node_modules: .bin\" ] || { echo \"::error::the installed toolchain tree differs from the verified 12.2.3 tarball's contents beyond npm's bin links; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "badbin=\"$(/usr/bin/find \"$npmroot/node_modules/.bin\" -mindepth 1 ! -type l)\" || { echo \"::error::could not inspect npm's bin directory; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "[ -z \"$badbin\" ] || { echo \"::error::npm's bin directory holds an entry that is not a symlink; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "binlinks=\"$(/usr/bin/find \"$npmroot/node_modules/.bin\" -mindepth 1 -maxdepth 1 -exec /usr/bin/basename {} \\; | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\" || { echo \"::error::could not list npm's bin links; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "[ \"$binlinks\" = \"" + NPM_BIN_LINKS + " \" ] || { echo \"::error::npm's bin links are not exactly the expected nine; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "for link in \"$npmroot\"/node_modules/.bin/*; do case \"$(/usr/bin/readlink -f \"$link\")\" in \"$npmroot\"/node_modules/*) ;; *) echo \"::error::an npm bin link escapes the installed npm tree; refusing. Nothing was staged.\"; exit 1 ;; esac; done\n" +
+  "rm -rf \"$proof\"\n";
+/**
+ * The guard every npm-touching step opens with. BN2: the toolchain proof runs here, right after the
+ * npm/node identity checks and BEFORE `clean=` and the four `$npm` calls that follow it, so no npm
+ * process runs against an unproven tree in the NODETAR, GUARD, TOKEN or STAGE steps. NB1: `$npm` must
+ * resolve to `$npmroot/bin/npm-cli.js`, so the toolchain proven is the one that runs. `$npmroot` is derived
+ * through `readlink -f`: the proof's last check compares `readlink -f` output against `$npmroot` textually, so a
+ * `$bin/../lib/...` spelling could never match. The pre-install form (GUARD_PRE_RUN, below) is the same guard
+ * without the proof, for INSTALL_RUN before the pinned npm is installed; INSTALL_RUN then runs the proof itself.
+ */
+export const GUARD_PRE_RUN = "for name in BASH_ENV ENV NODE_OPTIONS LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT; do\n  if [ -n \"${!name+x}\" ]; then\n    echo \"::error::$name is set in the credential job; refusing. Nothing was staged.\"\n    exit 1\n  fi\ndone\nif [ -e .npmrc ] || [ -L .npmrc ]; then\n  echo \"::error::a .npmrc exists in the working directory; refusing. Nothing was staged.\"\n  exit 1\nfi\ntest ! -e .npmrc\nnpm=\"$(command -v npm)\"\nnode=\"$(command -v node)\"\nfor tool in \"$npm\" \"$node\"; do\n  case \"$tool\" in\n    \"$RUNNER_TOOL_CACHE\"/node/*) ;;\n    *) echo \"::error::npm or node does not resolve into the runner toolcache's node; refusing. Nothing was staged.\"; exit 1 ;;\n  esac\ndone\nbin=\"${npm%/*}\"\n[ \"${node%/*}\" = \"$bin\" ] || { echo \"::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged.\"; exit 1; }\nnpmroot=\"$(/usr/bin/readlink -f \"$bin/../lib/node_modules/npm\")\"\n[ \"$(/usr/bin/readlink -f \"$npm\")\" = \"$(/usr/bin/readlink -f \"$npmroot/bin/npm-cli.js\")\" ] || { echo \"::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged.\"; exit 1; }\nclean=(/usr/bin/env -i \"PATH=$bin:/usr/bin:/bin\" \"HOME=$HOME\" \"NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc\")\n[ \"$(\"${clean[@]}\" \"$npm\" prefix)\" = \"$PWD\" ] || { echo \"::error::the npm project root is not the empty workspace; refusing. Nothing was staged.\"; exit 1; }\n[ \"${NPM_CONFIG_USERCONFIG:-}\" = \"$RUNNER_TEMP/.npmrc\" ] && [ \"$(\"${clean[@]}\" \"$npm\" config get userconfig)\" = \"$RUNNER_TEMP/.npmrc\" ] || { echo \"::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged.\"; exit 1; }\nexpected=\"$(printf '%s\\n%s\\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')\"\n[ \"$(<\"$RUNNER_TEMP/.npmrc\")\" = \"$expected\" ] || { echo \"::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged.\"; exit 1; }\nglobalconfig=\"$(\"${clean[@]}\" \"$npm\" config get globalconfig)\"\n[ \"$globalconfig\" = \"$(\"${clean[@]}\" \"$npm\" prefix -g)/etc/npmrc\" ] && [ ! -e \"$globalconfig\" ] && [ ! -e \"$npmroot/npmrc\" ] || { echo \"::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged.\"; exit 1; }\n";
+export const GUARD_RUN = GUARD_PRE_RUN.split("clean=(").join(TOOLCHAIN_PROOF + "clean=(");
+/** The toolchain proof is defined above and composed into GUARD_RUN (BN2); INSTALL_RUN carries its own copy after the pinned npm is installed. */
+/** ruling A: the node identity/drift check is the first node-touch of this job's own steps (before any npm prefix/config runs node). Byte-pinned; repoCodeProblems tolerates it whole. */
+export const VERIFY_NODE_RUN = "node=\"$(command -v node)\"\ncase \"$node\" in\n  \"$RUNNER_TOOL_CACHE\"/node/*) ;;\n  *) echo \"::error::node does not resolve into the runner toolcache's node; refusing. Nothing was staged.\"; exit 1 ;;\nesac\ngot=\"$(/usr/bin/openssl dgst -sha256 -binary \"$node\" | /usr/bin/openssl base64 -A)\"\n[ \"$got\" = \"cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=\" ] || { echo \"::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged.\"; exit 1; }\n";
+/** Step 1: the values this job received, re-checked inline (the grammar of release-plan's checkInputs). */
+export const INPUTS_RUN = "safe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\n[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]] || { echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"; exit 1; }\n[[ $TAG == release-candidate || $TAG == latest ]] || { echo \"::error::tag $(safe \"$TAG\") is not release-candidate or latest\"; exit 1; }\n[[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo \"::error::the package job's tarball_sha512 $(safe \"$SHA512\") is empty or malformed\"; exit 1; }\n[[ $PLAN_SHA512 == \"$SHA512\" ]] || { echo \"::error::the plan job's re-verified sha512 is not the package job's digest\"; exit 1; }\n[[ $ARTIFACT_ID =~ ^[0-9]{1,18}$ ]] || { echo \"::error::the package job's artifact_id $(safe \"$ARTIFACT_ID\") is empty or not a number\"; exit 1; }\n";
+/** The npm pin that carries `npm stage` and the G2 presence assertion, inline. */
+/**
+ * BN2/NB2: the install step. Its pre-install guard is GUARD_PRE_RUN (no tree proof yet: the pinned npm
+ * is not installed), and its own toolchain proof runs right after the install, before `npm stage
+ * publish --help`. The bundled npm that runs the pre-install `$npm prefix`/`config` calls is the toolcache
+ * node's own npm, so it sits under the ruling-A anchor: the node binary those calls execute is the one
+ * the identity step and the proof hash.
+ */
+export const INSTALL_RUN = GUARD_PRE_RUN + "/usr/bin/curl -sS --proto =https -o \"$RUNNER_TEMP/npm-12.2.3.tgz\" 'https://registry.npmjs.org/npm/-/npm-12.2.3.tgz' || { echo \"::error::could not fetch the pinned tarball; refusing. Nothing was staged.\"; exit 1; }\nnpmsha=\"sha512-$(/usr/bin/openssl dgst -sha512 -binary \"$RUNNER_TEMP/npm-12.2.3.tgz\" | /usr/bin/openssl base64 -A)\"\n[ \"$npmsha\" = \"" + NPM_INTEGRITY + "\" ] || { echo \"::error::the fetched tarball is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged.\"; exit 1; }\n\"${clean[@]}\" \"$npm\" install -g \"$RUNNER_TEMP/npm-12.2.3.tgz\" --ignore-scripts\n" + TOOLCHAIN_PROOF + "\"${clean[@]}\" \"$npm\" stage publish --help > /dev/null || { echo \"::error::the stage command is missing from this toolchain. Nothing was staged.\"; exit 1; }\n";
+/** The artifact's sha512 against the PRODUCER's digest, in inline bash with absolute tool paths. */
+export const VERIFY_RUN = "tarball=\"dl/opum-ai-core-${VERSION}.tgz\"\n[ \"$(/usr/bin/find dl -mindepth 1)\" = \"$tarball\" ] || { echo \"::error::dl must hold exactly opum-ai-core-${VERSION}.tgz\"; exit 1; }\ngot=\"sha512-$(/usr/bin/openssl dgst -sha512 -binary \"$tarball\" | /usr/bin/openssl base64 -A)\"\n[[ \"$got\" == \"$SHA512\" ]] || { echo \"::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)\"; exit 1; }\nnames=\"$(/usr/bin/tar -tzf \"$tarball\")\"\ntypes=\"$(/usr/bin/tar -tvzf \"$tarball\" | /usr/bin/cut -c1)\"\nif /usr/bin/grep -qvE '^[-d]$' <<< \"$types\"; then echo \"::error::the tarball holds a member that is not a plain file or directory; refusing. Nothing was staged.\"; exit 1; fi\nif /usr/bin/grep -qvE '^package/((([A-Za-z0-9@_+~-]|\\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)/)*(([A-Za-z0-9@_+~-]|\\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)?$' <<< \"$names\"; then echo \"::error::the tarball holds a member outside package/ or with a dot or empty path part; refusing. Nothing was staged.\"; exit 1; fi\n[ \"$(/usr/bin/grep -cx 'package/package.json' <<< \"$names\")\" = 1 ] || { echo \"::error::the tarball must hold exactly one package/package.json; refusing. Nothing was staged.\"; exit 1; }\n/usr/bin/tar -xzOf \"$tarball\" package/package.json | /usr/bin/jq -e --arg v \"$VERSION\" '.name == \"@opum-ai/core\" and .version == $v and .publishConfig == {\"access\": \"public\"}' > /dev/null || { echo \"::error::the packed manifest is not the release copy of @opum-ai/core (name, version, publishConfig exactly {access: public}); refusing. Nothing was staged.\"; exit 1; }\n";
+/** The skip-check release-plan `staged` did, as one pinned jq filter: a list of objects with a string version, none equal to $v. */
+export const STAGED_JQ = "type == \"array\" and all(.[]; type == \"object\" and (.version | type) == \"string\") and (any(.[]; .version == $v) | not)";
+export const TOKEN_RUN = GUARD_RUN + "token=\"$(printf '%s' \"${NODE_AUTH_TOKEN:-}\" | /usr/bin/tr -d '[:space:]')\"\ncase \"$token\" in\n  \"\"|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)\n    echo \"::error::the npm-release environment's NPM_STAGE_TOKEN secret is empty or a placeholder. Nothing was staged.\"\n    exit 1 ;;\nesac\necho \"the stage-only token is present (${#token} characters; the value is never printed)\"\n/usr/bin/env -i \"PATH=$bin:/usr/bin:/bin\" \"HOME=$HOME\" \"NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc\" \"NODE_AUTH_TOKEN=$NODE_AUTH_TOKEN\" \"$npm\" stage list @opum-ai/core --json --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/ > staged.json\n/usr/bin/env -u NODE_AUTH_TOKEN /usr/bin/jq -e --arg v \"$VERSION\" 'type == \"array\" and all(.[]; type == \"object\" and (.version | type) == \"string\") and (any(.[]; .version == $v) | not)' staged.json > /dev/null || { echo \"::error::the staged list is unreadable or already holds this version; refusing to restage. Nothing was staged.\"; exit 1; }\n";
+/** The npm names npm 12.2.3's provenance and OIDC code read (libnpmpublish provenance.js; lib/utils/oidc.js). */
+export const OIDC_NAMES = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "GITHUB_ACTIONS", "GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID", "GITHUB_REPOSITORY_OWNER_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_RUN_ID", "GITHUB_SERVER_URL", "GITHUB_SHA", "GITHUB_WORKFLOW_REF", "RUNNER_ENVIRONMENT"];
+export const STAGE_RUN = GUARD_RUN + "tarball=\"dl/opum-ai-core-${VERSION}.tgz\"\ngot=\"sha512-$(/usr/bin/openssl dgst -sha512 -binary \"$tarball\" | /usr/bin/openssl base64 -A)\"\n[[ \"$got\" == \"$SHA512\" ]] || { echo \"::error::the tarball bytes changed since verification (sha512 mismatch immediately before publish); refusing. Nothing was staged.\"; exit 1; }\n/usr/bin/env -i \"PATH=$bin:/usr/bin:/bin\" \"HOME=$HOME\" \"NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc\" \"NODE_AUTH_TOKEN=$NODE_AUTH_TOKEN\" \"ACTIONS_ID_TOKEN_REQUEST_URL=$ACTIONS_ID_TOKEN_REQUEST_URL\" \"ACTIONS_ID_TOKEN_REQUEST_TOKEN=$ACTIONS_ID_TOKEN_REQUEST_TOKEN\" \"GITHUB_ACTIONS=$GITHUB_ACTIONS\" \"GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME\" \"GITHUB_REF=$GITHUB_REF\" \"GITHUB_REPOSITORY=$GITHUB_REPOSITORY\" \"GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID\" \"GITHUB_REPOSITORY_OWNER_ID=$GITHUB_REPOSITORY_OWNER_ID\" \"GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT\" \"GITHUB_RUN_ID=$GITHUB_RUN_ID\" \"GITHUB_SERVER_URL=$GITHUB_SERVER_URL\" \"GITHUB_SHA=$GITHUB_SHA\" \"GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF\" \"RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT\" \"$npm\" stage publish \"./dl/opum-ai-core-${VERSION}.tgz\" --provenance --access public --ignore-scripts --tag \"$TAG\" --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/\n";
+/**
+ * OCORE-24 fence 3: npm's publish reads a tarball through pacote, which extracts with npm's bundled
+ * node-tar (strip:1, last package.json wins) -- NOT with GNU tar. The credential job therefore runs
+ * ONE inline `"$node" -e` (the toolcache node, this exact script, no token in its environment) that
+ * requires ONLY npm 12.2.3's bundled pacote and tar by absolute path under the toolcache npm, lists
+ * the members in node-tar STRICT mode (any warn refuses), prints the manifest pacote reads for the
+ * jq rule, and refuses unless node-tar's member list equals GNU tar's. The jq rule refuses a manifest
+ * that is not the release copy or that carries a top-level `tag` (libnpmpublish publish.js:115 uses
+ * manifest.tag over the --tag option). These bytes are pinned so they can only be removed, never
+ * softened; `NODETAR_NODE_CALL` is the only node invocation `repoCodeProblems` tolerates.
+ */
+export const NODETAR_BODY = "tarball=\"$PWD/dl/opum-ai-core-${VERSION}.tgz\"\nwork=\"$RUNNER_TEMP/ocore24-work\"\nrm -rf \"$work\"\nmkdir -p \"$work\"\nmembers=\"$work/members.txt\"\nmanifest=\"$work/manifest.json\"\n( cd \"$work\" && /usr/bin/env -i \"PATH=$bin:/usr/bin:/bin\" \"HOME=$HOME\" \"$node\" -e 'const fs=require(\"fs\"),path=require(\"path\");const a=process.argv.slice(1);if(!path.isAbsolute(a[0])||!path.isAbsolute(a[1])){console.error(\"the tarball and npm root must be absolute paths\");process.exit(1)}const tar=require(path.join(a[1],\"node_modules/tar\"));const pacote=require(path.join(a[1],\"node_modules/pacote\"));(async()=>{const m=[];await tar.t({file:a[0],strict:true,onentry:e=>m.push(e.path)});fs.writeFileSync(a[2],m.map(y=>y+\"\\n\").join(\"\"));const exp=[\"package/LICENSE\",\"package/README.md\",\"package/bin/opum.cjs\",\"package/dist/cli.d.ts\",\"package/dist/cli.js\",\"package/dist/contract/envelope.d.ts\",\"package/dist/contract/envelope.js\",\"package/dist/contract/exit-codes.d.ts\",\"package/dist/contract/exit-codes.js\",\"package/dist/contract/index.d.ts\",\"package/dist/contract/index.js\",\"package/dist/contract/output-mode.d.ts\",\"package/dist/contract/output-mode.js\",\"package/dist/index.d.ts\",\"package/dist/index.js\",\"package/dist/installer/install.d.ts\",\"package/dist/installer/install.js\",\"package/dist/installer/package-manager.d.ts\",\"package/dist/installer/package-manager.js\",\"package/dist/launcher/presence.d.ts\",\"package/dist/launcher/presence.js\",\"package/dist/modules/known-modules.d.ts\",\"package/dist/modules/known-modules.js\",\"package/package.json\"];const g=[...m].sort(),x=[...exp].sort();if(g.length!==x.length||g.some((v,i)=>v!==x[i])){console.error(\"member set is not the expected package files\");process.exit(1)}const p=await pacote.manifest(\"file:\"+path.resolve(a[0]),{fullMetadata:true,fullReadJson:true,cache:path.join(path.dirname(a[2]),\"npmcache\")});fs.writeFileSync(a[3],JSON.stringify(p));})().catch(e=>{console.error(e&&e.message||e);process.exit(1)});' -- \"$tarball\" \"$npmroot\" \"$members\" \"$manifest\" ) || { echo \"::error::node-tar, pacote or the member-set check refused the tarball; refusing. Nothing was staged.\"; exit 1; }\ngnu=\"$(/usr/bin/tar -tzf \"$tarball\")\" || { echo \"::error::GNU tar could not read the tarball; refusing. Nothing was staged.\"; exit 1; }\n[ \"$gnu\" = \"$(<\"$members\")\" ] || { echo \"::error::node-tar and GNU tar read different members from the tarball; refusing. Nothing was staged.\"; exit 1; }\n/usr/bin/jq -e --arg v \"$VERSION\" '(.name==\"@opum-ai/core\") and (.version==$v) and (.publishConfig=={\"access\":\"public\"}) and (has(\"tag\")|not)' \"$manifest\" > /dev/null || { echo \"::error::the manifest pacote reads is not the release copy (name, version, publishConfig exactly {access: public}, no top-level tag); refusing. Nothing was staged.\"; exit 1; }\n";
+const NODE_CALL_AT = NODETAR_BODY.indexOf('"$node" -e ');
+/** The one node invocation the credential job may run: the toolcache binary, this exact script, no repo file. */
+export const NODETAR_NODE_CALL = NODETAR_BODY.slice(NODE_CALL_AT, NODETAR_BODY.indexOf('"$manifest"', NODE_CALL_AT) + '"$manifest"'.length);
+/** The whole step: the guard, then the node-tar parity and manifest-key check (no secret in this step). */
+export const NODETAR_RUN = GUARD_RUN + NODETAR_BODY;
+/** The one place `$node` is HASHED (not run) in the install step; removed before tokenising so hashing the pinned binary is allowed and any other `$node` is still refused. */
+/** The install step's node-hash check is now part of TOOLCHAIN_PROOF (the node-tar and stage steps reuse it). */
+/** Step 0, pinned byte for byte so it can only be removed, never softened. */
+export const REFUSAL_RUN = "echo \"::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged.\"\nexit 1\n";/**
+ * Step 0 stays until the route-complete change (OCORE-24 PR 2). `ARMED` is a constant of this module,
+ * never a caller option: the real file is scanned armed, and only the removal change flips it.
  */
 export const ARMED = true;
+/** The plan job's run texts (secret-free; they run repository code, so they live outside the credential job). */
+export const PLAN_HEAD_RUN = "test \"$(git rev-parse HEAD)\" = \"$PROVEN\"\ntest \"$PROVEN\" = \"$GITHUB_SHA\"\n";
+export const PLAN_VERIFY_RUN = "node scripts/release-plan.mjs inputs --version \"$VERSION\" --tag \"$TAG\" --proven-sha \"$PROVEN\" --sha512 \"$SHA512\"\ntarball=\"dl/opum-ai-core-${VERSION}.tgz\"\n[ \"$(find dl -mindepth 1)\" = \"$tarball\" ] || { echo \"::error::dl must hold exactly opum-ai-core-${VERSION}.tgz\"; exit 1; }\ngot=\"sha512-$(openssl dgst -sha512 -binary \"$tarball\" | openssl base64 -A)\"\n[[ \"$got\" == \"$SHA512\" ]] || { echo \"::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)\"; exit 1; }\nnames=\"$(tar -tzf \"$tarball\")\"\ntypes=\"$(tar -tvzf \"$tarball\" | cut -c1)\"\nif grep -qvE '^[-d]$' <<< \"$types\"; then echo \"::error::the tarball holds a member that is not a plain file or directory; refusing. Nothing was staged.\"; exit 1; fi\nif grep -qvE '^package/((([A-Za-z0-9@_+~-]|\\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)/)*(([A-Za-z0-9@_+~-]|\\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)?$' <<< \"$names\"; then echo \"::error::the tarball holds a member outside package/ or with a dot or empty path part; refusing. Nothing was staged.\"; exit 1; fi\n[ \"$(grep -cx 'package/package.json' <<< \"$names\")\" = 1 ] || { echo \"::error::the tarball must hold exactly one package/package.json; refusing. Nothing was staged.\"; exit 1; }\ntar -xzOf \"$tarball\" package/package.json > manifest.json\nnode scripts/release-plan.mjs tarball --manifest manifest.json --version \"$VERSION\"\n{\n  echo \"version=$VERSION\"\n  echo \"tag=$TAG\"\n  echo \"sha512=$got\"\n} >> \"$GITHUB_OUTPUT\"\n";
+export const PLAN_REGISTRY_RUN = "status=\"$(curl -sS --proto =https -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')\"\nnode scripts/release-plan.mjs plan --version \"$VERSION\" --tag \"$TAG\" --status \"$status\" --dist-tags dist-tags.json\n";
+/** The environment-policy preflight, in the secret-free plan job before the credential job. */
+export const PREFLIGHT_RUN = "api=\"https://api.github.com/repos/$REPO/environments/npm-release\"\nenvironment_status=\"$(curl -sS --proto =https -o environment.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \"$api\" <<< \"Authorization: Bearer $GH_TOKEN\")\"\nbranches_status=\"$(curl -sS --proto =https -o branch-policies.json -w '%{http_code}' -H @- -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \"$api/deployment-branch-policies\" <<< \"Authorization: Bearer $GH_TOKEN\")\"\nenv -u GH_TOKEN node scripts/release-plan.mjs environment --status \"$environment_status\" --policy environment.json --branches-status \"$branches_status\" --branches branch-policies.json\n";
 
 type Step = Record<string, any>;
 const runOf = (step: Step | undefined) => String(step?.run ?? "");
 const isCheckout = (step: Step | undefined) => /actions\/checkout/.test(step?.uses ?? "");
-/** The publish job's own keys, exactly: nothing else (container, services, outputs) may carry a secret or start before step 0. */
+/** Exact job key sets: nothing else (container, services, outputs on the credential job) may carry a secret or start before step 0. */
 export const PUBLISH_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"];
-export const PUBLISH_ENV_KEYS = ["PROVEN", "SHA512", "TAG", "VERSION"];
-/** The two secret-bearing steps' run text, byte for byte, so each can only be removed, never softened. */
-export const TOKEN_RUN = "for name in BASH_ENV ENV NODE_OPTIONS; do\n  if [ -n \"${!name+x}\" ]; then\n    echo \"::error::$name is set in the credential job; refusing. Nothing was staged.\"\n    exit 1\n  fi\ndone\nif [ -e .npmrc ] || [ -L .npmrc ]; then\n  echo \"::error::a .npmrc exists in the checkout; refusing. Nothing was staged.\"\n  exit 1\nfi\ntest ! -e .npmrc\nfor tool in npm node; do\n  case \"$(command -v \"$tool\")\" in\n    \"$RUNNER_TOOL_CACHE\"/node/*) ;;\n    *) echo \"::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged.\"; exit 1 ;;\n  esac\ndone\n[ \"${NPM_CONFIG_USERCONFIG:-}\" = \"$RUNNER_TEMP/.npmrc\" ] && [ \"$(npm config get userconfig)\" = \"$RUNNER_TEMP/.npmrc\" ] || { echo \"::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged.\"; exit 1; }\nexpected=\"$(printf '%s\\n%s\\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')\"\n[ \"$(<\"$RUNNER_TEMP/.npmrc\")\" = \"$expected\" ] || { echo \"::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged.\"; exit 1; }\nglobalconfig=\"$(npm config get globalconfig)\"\n[ -z \"${NPM_CONFIG_GLOBALCONFIG:-}\" ] && [ \"$globalconfig\" = \"$(npm prefix -g)/etc/npmrc\" ] && [ ! -e \"$globalconfig\" ] || { echo \"::error::an npm globalconfig is in effect; refusing. Nothing was staged.\"; exit 1; }\ntoken=\"$(printf '%s' \"${NODE_AUTH_TOKEN:-}\" | tr -d '[:space:]')\"\ncase \"$token\" in\n  \"\"|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)\n    echo \"::error::the npm-release environment's NPM_STAGE_TOKEN secret is empty or a placeholder. Nothing was staged.\"\n    exit 1 ;;\nesac\necho \"the stage-only token is present (${#token} characters; the value is never printed)\"\nnpm stage list @opum-ai/core --json --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/ > staged.json\nenv -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version \"$VERSION\"\n";
-export const STAGE_RUN = "for name in BASH_ENV ENV NODE_OPTIONS; do\n  if [ -n \"${!name+x}\" ]; then\n    echo \"::error::$name is set in the credential job; refusing. Nothing was staged.\"\n    exit 1\n  fi\ndone\nif [ -e .npmrc ] || [ -L .npmrc ]; then\n  echo \"::error::a .npmrc exists in the checkout; refusing. Nothing was staged.\"\n  exit 1\nfi\ntest ! -e .npmrc\nfor tool in npm node; do\n  case \"$(command -v \"$tool\")\" in\n    \"$RUNNER_TOOL_CACHE\"/node/*) ;;\n    *) echo \"::error::$tool does not resolve into the runner toolcache's node; refusing. Nothing was staged.\"; exit 1 ;;\n  esac\ndone\n[ \"${NPM_CONFIG_USERCONFIG:-}\" = \"$RUNNER_TEMP/.npmrc\" ] && [ \"$(npm config get userconfig)\" = \"$RUNNER_TEMP/.npmrc\" ] || { echo \"::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged.\"; exit 1; }\nexpected=\"$(printf '%s\\n%s\\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')\"\n[ \"$(<\"$RUNNER_TEMP/.npmrc\")\" = \"$expected\" ] || { echo \"::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged.\"; exit 1; }\nglobalconfig=\"$(npm config get globalconfig)\"\n[ -z \"${NPM_CONFIG_GLOBALCONFIG:-}\" ] && [ \"$globalconfig\" = \"$(npm prefix -g)/etc/npmrc\" ] && [ ! -e \"$globalconfig\" ] || { echo \"::error::an npm globalconfig is in effect; refusing. Nothing was staged.\"; exit 1; }\nnpm stage publish \"./dl/opum-ai-core-${VERSION}.tgz\" --provenance --access public --ignore-scripts --tag \"$TAG\" --registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/\n";
-/**
- * N1 and N3 (OCORE-20a): the publish job's steps, in order, each pinned whole.
- * A uses step is pinned by exact equality of its `with:` (so a registry-url, scope, mirror,
- * repository, run-id or github-token key cannot be added) and a run step by its exact run text,
- * so a substring refusal cannot be dodged by building a name in pieces. Keys are an exact set too.
- */
-export const PUBLISH_BODY: Array<{ uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string> }> = [
-  { run: "safe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\n[[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo \"::error::the gate's proven_sha $(safe \"$PROVEN\") is empty or not 40 hex characters\"; exit 1; }\n[[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo \"::error::the package job's tarball_sha512 $(safe \"$SHA512\") is empty or malformed\"; exit 1; }\n[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]] || { echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"; exit 1; }\n[[ $TAG == release-candidate || $TAG == latest ]] || { echo \"::error::tag $(safe \"$TAG\") is not release-candidate or latest\"; exit 1; }\n" },
-  { uses: "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", with: {"ref": PROVEN_EXPR, "persist-credentials": false} },
-  { run: "test \"$(git rev-parse HEAD)\" = \"$PROVEN\"" },
-  { uses: "actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444", with: {"node-version": 22, "registry-url": "https://registry.npmjs.org"} },
-  { run: "npm install -g npm@12.2.3 --ignore-scripts" },
-  { run: "node scripts/assert-npm-stage.mjs" },
-  { uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", with: {"name": "opum-core-release-tarball", "path": "dl"} },
-  { run: "node scripts/release-plan.mjs inputs --version \"$VERSION\" --tag \"$TAG\" --proven-sha \"$PROVEN\" --sha512 \"$SHA512\"\ntarball=\"dl/opum-ai-core-${VERSION}.tgz\"\n[[ \"$(find dl -name '*.tgz' | wc -l | tr -d ' ')\" == 1 && -f \"$tarball\" ]] || { echo \"::error::dl must hold exactly opum-ai-core-${VERSION}.tgz\"; exit 1; }\ngot=\"sha512-$(openssl dgst -sha512 -binary \"$tarball\" | openssl base64 -A)\"\n[[ \"$got\" == \"$SHA512\" ]] || { echo \"::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)\"; exit 1; }\ntar -xzOf \"$tarball\" package/package.json > manifest.json\nnode scripts/release-plan.mjs tarball --manifest manifest.json --version \"$VERSION\"\n" },
-  { run: "status=\"$(curl -sS --proto =https -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')\"\nnode scripts/release-plan.mjs plan --version \"$VERSION\" --tag \"$TAG\" --status \"$status\" --dist-tags dist-tags.json\n" },
-  { run: GUARD_RUN },
+export const PLAN_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"];
+export const JOB_NAMES = ["gate", "package", "plan", "publish", "next-step"];
+const PKG_ARTIFACT = "${{ needs.package.outputs.artifact_id }}";
+const SETUP_NODE = PUBLISH_USES[1]!;
+const DOWNLOAD = PUBLISH_USES[2]!;
+const CHECKOUT = PUBLISH_USES[0]!;
+const DOWNLOAD_WITH = { "artifact-ids": PKG_ARTIFACT, path: "dl", "merge-multiple": true };
+
+type Want = { uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string>; id?: string };
+/** The plan job's steps, in order, each pinned whole (secret-free; it runs repository code at the proven SHA). */
+export const PLAN_BODY: Want[] = [
+  { uses: CHECKOUT, with: { ref: PROVEN_EXPR, "persist-credentials": false } },
+  { run: PLAN_HEAD_RUN, env: { PROVEN: PROVEN_EXPR } },
+  { uses: SETUP_NODE, with: { "node-version": 22, "package-manager-cache": false } },
+  { uses: DOWNLOAD, with: DOWNLOAD_WITH },
+  { id: "verify", run: PLAN_VERIFY_RUN, env: { VERSION: "${{ inputs.version }}", TAG: "${{ inputs.tag }}", PROVEN: PROVEN_EXPR, SHA512: "${{ needs.package.outputs.tarball_sha512 }}" } },
+  { run: PLAN_REGISTRY_RUN, env: { VERSION: "${{ inputs.version }}", TAG: "${{ inputs.tag }}" } },
   { run: PREFLIGHT_RUN, env: { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}" } },
+];
+export const PLAN_OUTPUTS = { version: "${{ steps.verify.outputs.version }}", tag: "${{ steps.verify.outputs.tag }}", sha512: "${{ steps.verify.outputs.sha512 }}" };
+/**
+ * Fleet finding 4: the dispatch inputs are pinned exactly. An unpinned, defaulted stage/real-run input
+ * (e.g. `stage: {type: boolean, default: true}`) must not be able to appear on a plain dispatch, and a
+ * changed default or a loosened `required` is a reviewable change, not a silent one.
+ */
+export const RELEASE_INPUTS = {
+  version: {
+    description: "The release version: 1.0.0-rc.N (staging) or 1.0.0 (promotion). N is a positive integer with no leading zero.",
+    type: "string",
+    required: true,
+  },
+  tag: {
+    description: "The dist-tag: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest.",
+    type: "choice",
+    options: ["release-candidate", "latest"],
+    default: "release-candidate",
+  },
+};
+/**
+ * The credential job's live steps (after step 0), in order, each pinned whole: a uses step by exact
+ * equality of its `with:`, a run step by its exact run text, env by exact keys and values. No checkout.
+ */
+export const PUBLISH_BODY: Want[] = [
+  { run: INPUTS_RUN },
+  { uses: SETUP_NODE, with: { "node-version": "22.24.0", "registry-url": "https://registry.npmjs.org", "package-manager-cache": false } },
+  { run: VERIFY_NODE_RUN },
+  { run: INSTALL_RUN },
+  { uses: DOWNLOAD, with: DOWNLOAD_WITH },
+  { run: VERIFY_RUN },
+  { run: NODETAR_RUN },
   { run: GUARD_RUN },
   { run: TOKEN_RUN, env: { NODE_AUTH_TOKEN: STAGE_SECRET } },
   { run: STAGE_RUN, env: { NODE_AUTH_TOKEN: STAGE_SECRET } },
 ];
-/** N2: the four publish env values, exactly. */
+/** The credential job's env: exactly these names and values, all from validated needs.<job>.outputs. */
 export const PUBLISH_ENV: Record<string, string> = {
-  PROVEN: PROVEN_EXPR,
+  VERSION: "${{ needs.plan.outputs.version }}",
+  TAG: "${{ needs.plan.outputs.tag }}",
   SHA512: "${{ needs.package.outputs.tarball_sha512 }}",
-  TAG: "${{ inputs.tag }}",
-  VERSION: "${{ inputs.version }}",
+  PLAN_SHA512: "${{ needs.plan.outputs.sha512 }}",
+  ARTIFACT_ID: PKG_ARTIFACT,
 };
+export const PUBLISH_ENV_KEYS = Object.keys(PUBLISH_ENV).sort();
 
 const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
 
 const VERIFY_PATH = join(__dirname, "..", ".github/workflows/release-verify.yml");
-/** The pinned run texts that legitimately name BASH_ENV, ENV and NODE_OPTIONS (to refuse them). */
-const GUARDED_RUNS = [GUARD_RUN, TOKEN_RUN, STAGE_RUN];
-const scrub = (value: unknown) => JSON.stringify(value, (_key, v) => (typeof v === "string" && GUARDED_RUNS.includes(v) ? "" : v));
+/** The pinned guard text legitimately names BASH_ENV, ENV and NODE_OPTIONS (to refuse them); everywhere else they are refused. */
+const scrub = (value: unknown) => JSON.stringify(value, (_key, v) => (typeof v === "string" ? v.split(GUARD_RUN).join("").split(GUARD_PRE_RUN).join("") : v));
+
+/**
+ * No repository code in a credential run (OCORE-24): after the pinned guard is taken out, no token may be
+ * a JavaScript runtime, a package runner, a script path or a script file, and every npm call is one of
+ * the four pinned invocations. Tokenised, never a substring test.
+ */
+const NPM_CALLS = [
+  /^install -g "\$RUNNER_TEMP\/npm-12\.2\.3\.tgz" --ignore-scripts$/,
+  /^stage publish --help$/,
+  /^stage list @opum-ai\/core --json --registry=https:\/\/registry\.npmjs\.org\/ --@opum-ai:registry=https:\/\/registry\.npmjs\.org\/$/,
+  /^stage publish "\.\/dl\/opum-ai-core-\$\{VERSION\}\.tgz" --provenance --access public --ignore-scripts --tag "\$TAG" --registry=https:\/\/registry\.npmjs\.org\/ --@opum-ai:registry=https:\/\/registry\.npmjs\.org\/$/,
+];
+export function repoCodeProblems(run: string): string[] {
+  const problems: string[] = [];
+  const rest = run.split(GUARD_RUN).join("").split(GUARD_PRE_RUN).join("").split(TOOLCHAIN_PROOF).join("").split(VERIFY_NODE_RUN).join("").split(NODETAR_NODE_CALL).join("");
+  for (const raw of rest.split(/[\s;|&(){}<>=]+/)) {
+    const token = raw.replace(/["']/g, ""); // N5: strip quotes everywhere so `no''de` is caught
+    const base = token.split("/").pop() ?? "";
+    // a runtime, whether named literally (node) or through a shell variable ("$node"): the ONE pinned
+    // node call has already been removed above, so any remaining node/bun/etc. token is a refusal
+    const runtime = /^\$?\{?(node|nodejs|bun|bunx|npx|tsc|yarn|pnpm|corepack|deno|python3?|ruby|perl)\}?$/;
+    const runtimeName = (s: string) => s.replace(/^\$?\{?|\}?$/g, "");
+    if (runtime.test(base)) problems.push(`runs ${runtimeName(base)}`);
+    else if (runtime.test(token)) problems.push(`runs ${runtimeName(token)}`);
+    else if (/(^|\/)scripts\//.test(token) || /\.(mjs|cjs|js|ts|sh|py)$/.test(token)) problems.push(`names the script or file ${token}`);
+    else if (token === "npm") problems.push("calls a bare npm");
+  }
+  for (const line of rest.split("\n")) {
+    const at = line.indexOf('"$npm" ');
+    if (at === -1) continue;
+    const call = line.slice(at + '"$npm" '.length).split(/ (?:>|\|\|) /)[0] ?? "";
+    if (!NPM_CALLS.some((re) => re.test(call))) problems.push(`an npm call outside the four pinned forms: ${call}`);
+  }
+  return problems;
+}
 
 /**
  * Every structural problem in a release workflow text AND in the release route it depends on:
@@ -86,6 +245,27 @@ const scrub = (value: unknown) => JSON.stringify(value, (_key, v) => (typeof v =
  */
 export function workflowProblems(source: string): string[] {
   return workflowProblemsWithRoute(source, readFileSync(VERIFY_PATH, "utf8"), { armed: ARMED });
+}
+
+/** Pins a job's steps against a Want list; returns the problems, labelled with the job and step number. */
+function pinSteps(label: string, body: Step[], want: Want[]): string[] {
+  const problems: string[] = [];
+  if (body.length !== want.length) problems.push(`the ${label} job has ${body.length} live steps, expected exactly ${want.length}`);
+  body.forEach((step, i) => {
+    const w = want[i];
+    if (w === undefined) return;
+    const wantKeys = w.uses ? ["uses", "with"] : ["name", "shell", "run", ...(w.env ? ["env"] : []), ...(w.id ? ["id"] : [])];
+    if (Object.keys(step).sort().join() !== wantKeys.sort().join()) problems.push(`${label} step ${i + 1} keys [${Object.keys(step)}] are not exactly [${wantKeys}]`);
+    if (w.uses !== undefined) {
+      if (String(step.uses).split(" ")[0] !== w.uses) problems.push(`${label} step ${i + 1} is not ${w.uses}`);
+      if (canon(step.with) !== canon(w.with)) problems.push(`${label} step ${i + 1} (${w.uses.split("@")[0]}) with: is not exactly its pinned keys and values`);
+    } else {
+      if (runOf(step) !== w.run) problems.push(`${label} step ${i + 1} run text is not byte for byte its pinned text`);
+      if (canon(step.env) !== canon(w.env)) problems.push(`${label} step ${i + 1} env is not exactly its pinned env`);
+      if (w.id !== undefined && step.id !== w.id) problems.push(`${label} step ${i + 1} id is not ${w.id}`);
+    }
+  });
+  return problems;
 }
 
 /** As workflowProblems, over a given release-verify.yml TEXT (never a result), so a red route can be proved. */
@@ -99,49 +279,59 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   };
   const whole = JSON.stringify(doc);
   if (/\bnpm publish\b/.test(whole)) problems.push("a bare npm publish appears");
-  // Everything but the publish job (workflow-level env and defaults, gate, package) holds
+  // Everything but the publish job (workflow-level env and defaults, gate, package, plan) holds
   // no secret, no id-token and no npm token variable.
   const { [PUBLISH]: _publish, ...otherJobs } = doc.jobs;
   const outside = JSON.stringify({ ...doc, jobs: otherJobs });
   if (/secrets/i.test(outside)) problems.push("a secret is read outside the publish job");
   if (/id-token/i.test(outside)) problems.push("id-token appears outside the publish job");
   if (/NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN/i.test(outside)) problems.push("an npm token variable appears outside the publish job");
-  // id-token: write is job-wide, so code that runs before or in step 0 can mint an OIDC token.
   // These variables each make a runner or a shell run code of the caller's choosing.
-  if (/BASH_ENV|NODE_OPTIONS|GITHUB_ENV|GITHUB_PATH/i.test(scrub(doc))) problems.push("BASH_ENV, NODE_OPTIONS, GITHUB_ENV or GITHUB_PATH appears in the workflow");
+  // Fleet finding 4: test the quote-stripped body too, so `BASH_"ENV"` (which bash resolves to
+  // BASH_ENV in an export) cannot evade the word check.
+  const scrubbed = scrub(doc);
+  const stripped = scrubbed.replace(/\\/g, "").replace(/["']/g, "");
+  if (/BASH_ENV|NODE_OPTIONS|GITHUB_ENV|GITHUB_PATH|\bENV\b/.test(scrubbed) || /BASH_ENV|NODE_OPTIONS|GITHUB_ENV|GITHUB_PATH|\bENV\b/.test(stripped))
+    problems.push("BASH_ENV, ENV, NODE_OPTIONS, GITHUB_ENV or GITHUB_PATH appears in the workflow (quote-split spellings included)");
   if ((doc as any).env !== undefined) problems.push("the workflow has a workflow-level env");
   if ((doc as any).defaults !== undefined) problems.push("the workflow has workflow-level defaults");
   if (/self-hosted/.test(whole)) problems.push("a self-hosted runner");
   if (Object.keys(doc.on).join() !== "workflow_dispatch") problems.push("trigger is not workflow_dispatch only");
+  // Fleet finding 4: pin the dispatch block whole, so no extra or defaulted input can appear.
+  const dispatch = (doc as any).on?.workflow_dispatch;
+  if (typeof dispatch !== "object" || dispatch === null || Array.isArray(dispatch)) problems.push("workflow_dispatch is not a mapping");
+  else if (canon(dispatch) !== canon({ inputs: RELEASE_INPUTS })) problems.push("the workflow_dispatch inputs are not exactly the pinned version and tag inputs");
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
+  if (Object.keys(doc.jobs).join() !== JOB_NAMES.join()) problems.push(`the job names are [${Object.keys(doc.jobs)}], not exactly [${JOB_NAMES}]`);
 
   for (const [name, job] of Object.entries(doc.jobs)) {
     const text = JSON.stringify(job);
     const credentialed = name === PUBLISH;
     if (job["runs-on"] !== "ubuntu-latest") problems.push(`job ${name} runs-on is ${JSON.stringify(job["runs-on"])}, not exactly "ubuntu-latest"`);
-    // Permissions: read everywhere; id-token: write ONLY on the publish job.
-    for (const [perm, level] of Object.entries(job.permissions ?? {}))
-      if (!(credentialed && perm === "id-token" && level === "write") && level !== "read")
-        problems.push(`job ${name}: permission ${perm} is ${level}`);
-    if (credentialed && job.permissions?.["id-token"] !== "write") problems.push("the publish job lacks id-token: write");
-    if (credentialed && canon(job.permissions) !== canon({ contents: "read", "id-token": "write", actions: "read" })) problems.push("the publish job permissions are not exactly contents: read, id-token: write and actions: read");
+    // Permissions: a mapping of scope -> level (never a scalar), read everywhere, id-token: write ONLY on the publish job.
+    const permissions = job.permissions;
+    if (permissions !== undefined && (typeof permissions !== "object" || permissions === null || Array.isArray(permissions))) {
+      problems.push(`job ${name}: permissions is ${JSON.stringify(permissions)}, not a mapping of scope to level`);
+    } else {
+      for (const [perm, level] of Object.entries(permissions ?? {}))
+        if (typeof level !== "string" || (!(credentialed && perm === "id-token" && level === "write") && level !== "read"))
+          problems.push(`job ${name}: permission ${perm} is ${JSON.stringify(level)}`);
+    }
     if (!credentialed && /id-token/i.test(text)) problems.push(`job ${name} mentions id-token`);
+    if (/working-directory/.test(text)) problems.push(`job ${name} sets a working-directory`);
     // The environment, the secret and the publish command belong to the publish job alone.
     if (credentialed) {
       if (job.environment !== "npm-release") problems.push("the publish job is not in the npm-release environment");
+      if (canon(job.permissions) !== canon({ contents: "read", "id-token": "write" })) problems.push("the publish job permissions are not exactly contents: read and id-token: write");
       const extraKeys = Object.keys(job).filter((key) => !PUBLISH_KEYS.includes(key));
-      if (extraKeys.length) problems.push(`the publish job carries keys outside the allowlist: ${extraKeys.join(", ")}`);
-      if (/GITHUB_ENV|GITHUB_PATH|NODE_OPTIONS/i.test(scrub(job))) problems.push("the publish job mentions GITHUB_ENV, GITHUB_PATH or NODE_OPTIONS");
+      if (extraKeys.length || PUBLISH_KEYS.some((key) => !(key in job))) problems.push(`the publish job keys are not exactly [${PUBLISH_KEYS}] (found [${Object.keys(job)}]): no container, services or outputs`);
       if (Object.keys(job.env ?? {}).sort().join() !== PUBLISH_ENV_KEYS.join()) problems.push(`the publish job env keys are not exactly ${PUBLISH_ENV_KEYS.join(", ")}`);
-      if (/working-directory/.test(text)) problems.push("the publish job sets a working-directory");
       for (const step of job.steps ?? []) {
-        if (step.uses !== undefined && !PUBLISH_USES.includes(String(step.uses).split(" ")[0] ?? "")) problems.push(`the publish job runs ${step.uses}, outside its exact uses allowlist`);
-        // Only the pinned steps may carry env, with exactly the pinned keys (the preflight's GH_TOKEN, the two token steps' NODE_AUTH_TOKEN).
-        const at = (job.steps as Step[]).indexOf(step) - (armed ? 1 : 0);
-        if (canon(step.env) !== canon(PUBLISH_BODY[at]?.env)) problems.push(`step "${step.name}" has env keys [${Object.keys(step.env ?? {})}], outside the exact allowlist`);
+        if (isCheckout(step)) problems.push("the publish job has a checkout: it must run no repository code");
+        if (step.uses !== undefined && ![SETUP_NODE, DOWNLOAD].includes(String(step.uses).split(" ")[0] ?? "")) problems.push(`the publish job runs ${step.uses}, outside its exact uses allowlist`);
+        if (step.uses !== undefined && step.env !== undefined) problems.push(`the publish uses step ${step.uses} carries an env`);
+        if (step.uses === undefined && step !== job.steps[0]) for (const p of repoCodeProblems(runOf(step))) problems.push(`step "${step.name}" ${p}`);
       }
-      if (runOf(job.steps?.at(-2)) !== TOKEN_RUN) problems.push("the token and skip-check step is not byte for byte its pinned text");
-      if (runOf(job.steps?.at(-1)) !== STAGE_RUN) problems.push("the stage step is not byte for byte its pinned text");
       if (/secrets|NODE_AUTH_TOKEN|NPM_TOKEN/i.test(JSON.stringify(job.env ?? {}))) problems.push("the publish job env carries a secret or token variable");
       let secretSteps = 0;
       for (const step of job.steps ?? []) {
@@ -150,7 +340,7 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
         const { NODE_AUTH_TOKEN: _token, ...otherEnv } = step.env ?? {};
         const allowed =
           step.uses === undefined &&
-          /\bnpm stage (list|publish)\b/.test(runOf(step)) &&
+          /"\$npm" stage (list|publish)\b/.test(runOf(step)) &&
           step.env?.NODE_AUTH_TOKEN === STAGE_SECRET &&
           !/secrets/i.test(JSON.stringify({ ...step, env: otherEnv }));
         if (!allowed) problems.push(`step "${step.name}" reads a secret outside NODE_AUTH_TOKEN of an npm stage step`);
@@ -200,60 +390,45 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   if (!(idx("assert-npm-stage.mjs") > -1 && idx("assert-npm-stage.mjs") < idx("bun run build")))
     problems.push("npm stage is not asserted before the build");
   if (!doc.jobs.package?.outputs?.tarball_sha512) problems.push("the package job exports no tarball_sha512");
+  if (doc.jobs.package?.outputs?.artifact_id !== "${{ steps.upload.outputs.artifact-id }}") problems.push("the package job does not export artifact_id from the upload step");
+  if (!pack.some((step) => step.id === "upload" && /actions\/upload-artifact@/.test(step.uses ?? ""))) problems.push("the package job's upload-artifact step has no id: upload");
 
-  // publish (OCORE-18).
+  // plan (OCORE-24): secret-free; the repository-code decisions and the preflight, before the credential job.
+  const plan = doc.jobs.plan;
+  if (plan === undefined) problems.push("there is no plan job");
+  else {
+    if (Object.keys(plan).sort().join() !== PLAN_KEYS.slice().sort().join()) problems.push(`the plan job keys [${Object.keys(plan)}] are not exactly [${PLAN_KEYS}]`);
+    if ([plan.needs].flat().slice().sort().join() !== "gate,package") problems.push("the plan job does not need exactly gate and package");
+    if (canon(plan.permissions) !== canon({ contents: "read", actions: "read" })) problems.push("the plan job permissions are not exactly contents: read and actions: read");
+    if (canon(plan.outputs) !== canon(PLAN_OUTPUTS)) problems.push("the plan job outputs are not exactly version, tag and sha512 from the verify step");
+    problems.push(...pinSteps("plan", plan.steps ?? [], PLAN_BODY));
+  }
+
+  // publish (OCORE-18, OCORE-24 option B).
   const job = doc.jobs[PUBLISH];
   if (job === undefined) return [...problems, "there is no publish job"];
   const steps: Step[] = job.steps ?? [];
-  const needs = [job.needs].flat();
-  if (needs.slice().sort().join() !== "gate,package") problems.push("the publish job does not need exactly gate and package");
+  if ([job.needs].flat().slice().sort().join() !== "package,plan") problems.push("the publish job does not need exactly package and plan");
   if (canon(job.env) !== canon(PUBLISH_ENV)) problems.push("the publish job env values are not exactly the pinned expressions");
-  const first = armed ? 0 : -1;
   if (armed && (steps[0]?.uses !== undefined || runOf(steps[0]) !== REFUSAL_RUN || Object.keys(steps[0] ?? {}).sort().join() !== "name,run,shell"))
     problems.push("the fail-closed refusal is not the publish job's first step");
-  const body = steps.slice(first + 1);
-  if (body.length !== PUBLISH_BODY.length) problems.push(`the publish job has ${body.length} live steps after step 0, expected exactly ${PUBLISH_BODY.length}`);
-  body.forEach((step, i) => {
-    const want = PUBLISH_BODY[i];
-    if (want === undefined) return;
-    const wantKeys = want.uses ? ["uses", "with"] : ["name", "shell", "run", ...(want.env ? ["env"] : [])];
-    if (Object.keys(step).sort().join() !== wantKeys.sort().join()) problems.push(`publish step ${i + 1} keys [${Object.keys(step)}] are not exactly [${wantKeys}]`);
-    if (want.uses !== undefined) {
-      if (String(step.uses).split(" ")[0] !== want.uses) problems.push(`publish step ${i + 1} is not ${want.uses}`);
-      if (canon(step.with) !== canon(want.with)) problems.push(`publish step ${i + 1} (${want.uses.split("@")[0]}) with: is not exactly its pinned keys and values`);
-    } else {
-      if (runOf(step) !== want.run) problems.push(`publish step ${i + 1} run text is not byte for byte its pinned text`);
-      if (want.env && canon(step.env) !== canon(want.env)) problems.push(`publish step ${i + 1} env is not exactly its pinned env`);
-    }
-  });
+  const body = steps.slice(armed ? 1 : 0);
+  problems.push(...pinSteps("publish", body, PUBLISH_BODY));
   const at = (pred: (s: Step) => boolean) => body.findIndex(pred);
-  const runAt = (needle: string) => at((s) => runOf(s).includes(needle));
-  if (!/PROVEN/.test(runOf(body[0])) || !/SHA512/.test(runOf(body[0])))
-    problems.push("the first live publish step does not re-check the gate and package outputs");
-  const co = at(isCheckout);
-  if (co !== 1) problems.push("the publish checkout does not follow the output re-check directly");
-  if (body[co]?.with?.ref !== PROVEN_EXPR) problems.push("the publish checkout is not at the gate's proven_sha");
-  if (!/git rev-parse HEAD.*= "\$PROVEN"/.test(runOf(body[co + 1]))) problems.push("HEAD == $PROVEN does not directly follow the publish checkout");
-  const install = runAt("npm install -g npm@12.2.3 --ignore-scripts");
-  const assertStage = runAt("assert-npm-stage.mjs");
   const download = at((s) => /download-artifact/.test(s.uses ?? ""));
-  const verify = runAt("openssl dgst -sha512");
-  const plan = runAt("release-plan.mjs plan");
-  const staged = runAt("release-plan.mjs staged");
-  const publishAt = runAt("npm stage publish");
-  if (!(co < install && install < assertStage && assertStage < download)) problems.push("the npm pin and G2 do not come before the artifact download");
-  if (!(download < verify && verify < publishAt)) problems.push("the artifact sha512 is not verified between download and stage");
-  if (!(plan > -1 && plan < publishAt)) problems.push("the registry plan does not run before staging");
-  if (!(staged > -1 && staged < publishAt)) problems.push("the staged skip-check does not run before staging");
-  if (publishAt !== body.length - 1) problems.push("npm stage publish is not the last step");
-  const tokenStep = body[body.length - 2];
-  if (!(/\bnpm stage list\b/.test(runOf(tokenStep)) && tokenStep?.env?.NODE_AUTH_TOKEN === STAGE_SECRET))
-    problems.push("the token and skip-check step is not directly before npm stage publish");
+  const verify = at((s) => runOf(s) === VERIFY_RUN);
+  const nodetar = at((s) => runOf(s) === NODETAR_RUN);
+  const tokenAt = at((s) => /"\$npm" stage list/.test(runOf(s)));
+  const publishAt = at((s) => /"\$npm" stage publish "\.\/dl/.test(runOf(s)));
+  if (!(download > -1 && download < verify && verify < tokenAt)) problems.push("the artifact sha512 is not verified between download and the token step");
+  if (!(nodetar > verify && nodetar < tokenAt)) problems.push("the node-tar parity check is not between the digest check and the token step");
+  if (!runOf(body[nodetar]).startsWith(GUARD_RUN)) problems.push("the node-tar parity step does not open with the guard");
+  if (publishAt !== body.length - 1 || tokenAt !== body.length - 2) problems.push("the token step and npm stage publish are not the last two steps");
+  if (body[tokenAt - 1] === undefined || runOf(body[tokenAt - 1]) !== GUARD_RUN || body[tokenAt - 1]?.env !== undefined) problems.push("the secretless guard step is not directly before the token step");
+  if (!runOf(body[tokenAt]).startsWith(GUARD_RUN) || !runOf(body[publishAt]).startsWith(GUARD_RUN)) problems.push("a token step does not open with the guard");
   if (!/--provenance --access public --ignore-scripts --tag "\$TAG"/.test(runOf(body[publishAt]))) problems.push("npm stage publish lacks its flags");
-  if (!/dl\/opum-ai-core-\$\{VERSION\}\.tgz/.test(runOf(body[publishAt]))) problems.push("npm stage publish does not stage the downloaded tarball");
-  const stageCount = steps.map(runOf).join("\n").match(/\bnpm stage publish\b/g)?.length ?? 0;
+  const stageCount = steps.map(runOf).join("\n").match(/\bstage publish "\.\/dl/g)?.length ?? 0;
   if (stageCount !== 1) problems.push(`npm stage publish appears ${stageCount} times in the publish job's run text, expected exactly 1`);
-  for (const step of steps) if (/\bbun\b|\btsc\b|npm pack|npm run|prepare-release-manifest/.test(runOf(step))) problems.push("the publish job rebuilds instead of staging the artifact");
   for (const step of steps) if (step.if !== undefined) problems.push("a publish step has an if:");
   return problems;
 }
