@@ -75,7 +75,7 @@ export function assertManifest(manifest) {
     );
   const checks = [
     ["name", manifest.name, "@opum-ai/core"],
-    ["bin.opum", manifest.bin?.opum, "./bin/opum.cjs"],
+    ["bin", manifest.bin, { opum: "./bin/opum.cjs" }],
     ["engines.node", manifest.engines?.node, ">=22"],
     ["publishConfig.access", manifest.publishConfig?.access, "public"],
     ["license", manifest.license, "MIT"],
