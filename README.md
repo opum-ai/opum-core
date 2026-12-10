@@ -16,9 +16,10 @@ opum add tasks
 
 - `opum add <module>` installs `@opum-ai/<module>` with the package manager that
   installed Core.
-- `opum update` moves every installed module to one version together, so the
-  pair lock never refuses a half-upgraded install. (`opum remove` follows after
-  launch.)
+- `opum update` is pair-aware: it moves each installed pair to the registry's
+  `latest` for that pair, and refuses, naming both versions, when the pair's two
+  members differ (DEC-330 D2, DEC-330 (a2) Q4). Modules outside a pair keep
+  their own version lines. (`opum remove` follows after launch.)
 - `opum list` names the modules Core knows and lists any other `opum-*` command
   on `PATH` under a separate heading.
 - `opum <name>` runs the installed `opum-<name>` command, passing its arguments,

@@ -62,8 +62,11 @@ runner or the user's machine.
 
 - `opum add <module>` installs `@opum-ai/<module>` with the package manager that
   installed Core.
-- `opum update` moves every installed module to one version together, so the
-  pair lock never refuses a half-upgraded install.
+- `opum update` is pair-aware: it moves each installed pair in Core's
+  known-module table to the registry's `latest` for that pair, and refuses —
+  naming both versions — when the pair's two members differ (DEC-330 D2,
+  DEC-330 (a2) Q4). Core and every module outside a pair keep their own version
+  lines (rebrand ADR section 6).
 - `opum remove` ships after launch.
 - `add`, `update`, `remove` and `list` are Core's own subcommands; no module may
   take one of those names.
