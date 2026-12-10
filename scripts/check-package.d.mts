@@ -4,4 +4,7 @@
 export const EXPECTED_FILES: readonly string[];
 
 export function assertFileList(files: readonly string[]): void;
-export function assertManifest(manifest: Record<string, unknown>): void;
+export function assertManifest(
+  manifest: Record<string, unknown>,
+  options?: { release?: string },
+): void;
