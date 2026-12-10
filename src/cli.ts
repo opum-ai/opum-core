@@ -59,7 +59,7 @@ const USAGE = `Usage: opum <command> [options]
 Commands:
   list             List installed modules
   add <module>     Install a module
-  update           Move installed modules to one version together
+  update           Move each installed pair to its latest version
 
 Options:
   --version        Print the version

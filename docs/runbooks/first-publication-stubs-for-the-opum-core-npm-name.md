@@ -1,3 +1,11 @@
+---
+# yaml-language-server: $schema=../../.lore/schemas/runbook.schema.json
+type: Runbook
+title: First-publication stub for the @opum-ai/core npm name
+summary: How the operator publishes the 0.0.0 reservation stub so the first 1.0.0 promotion has a plain prior latest (DEC-325 option A).
+status: stable
+---
+
 # First-publication stub for the @opum-ai/core npm name
 
 ## Purpose
