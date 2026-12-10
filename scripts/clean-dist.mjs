@@ -1,0 +1,20 @@
+// OCORE-12: every build starts from the current source only. `dist/` is
+// gitignored and `tsc` does not clean its outDir, so JavaScript and declarations
+// compiled on another branch survive a checkout; `npm pack` then publishes that
+// stale output and the package-content check fails even though the source tree
+// is clean. This removes the build directory before each build. On a fresh
+// checkout (CI) there is nothing to remove, so the build output is unchanged.
+import { rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { isMain } from "./is-main.mjs";
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+
+/** Remove a project's build output directory, if present. */
+export function cleanBuildOutput(projectRoot = root) {
+  rmSync(join(projectRoot, "dist"), { recursive: true, force: true });
+}
+
+if (isMain(import.meta.url)) cleanBuildOutput();

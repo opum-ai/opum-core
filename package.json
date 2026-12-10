@@ -35,7 +35,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test",
     "check": "bun run typecheck && bun test && bun run build && node scripts/check-package.mjs && node scripts/smoke-packed.mjs"
