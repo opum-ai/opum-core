@@ -83,11 +83,13 @@ test("the scan fails closed on what it cannot classify", () => {
     'const r = require;\nr("left-pad");\n',
   ])
     expect(() => scanPackedTree(fixture({ dist }))).toThrow("cannot classify");
-  // Positive controls: a literal call and require.resolve are not refused.
+  // Positive control: a literal call is not refused.
   expect(() => scanPackedTree(fixture())).not.toThrow();
+  // OCORE-22's AST walk allows a `require` reference only as a literal call's
+  // callee, so `require.resolve` now fails closed too.
   expect(() =>
     scanPackedTree(fixture({ dist: CLEAN + 'require.resolve("./other.js");\n' })),
-  ).not.toThrow();
+  ).toThrow("cannot classify");
 });
 
 test("a relative specifier that leaves the package is refused", () => {

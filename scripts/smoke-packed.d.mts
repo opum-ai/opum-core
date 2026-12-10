@@ -1,13 +1,14 @@
-// Types for the packed-bytes smoke (OCORE-16), exercised by its test.
+// Types for the packed-bytes smoke (OCORE-16, AST walk per OCORE-22).
 import type { SpawnSyncReturns } from "node:child_process";
 
 export function assertNodeRuntime(): void;
-export function specifiersOf(source: string): string[];
+export function specifiersOf(source: string, label?: string): string[];
 export function isAllowedSpecifier(
   specifier: string,
   fromFile: string,
   packageDir: string,
 ): boolean;
+export function scanFile(file: string, packageDir: string): number;
 export function scanPackedTree(packageDir: string): number;
 export function assertNodeOnlyTree(packageDir: string): number;
 export function runPackedBin(

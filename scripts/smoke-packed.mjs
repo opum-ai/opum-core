@@ -4,12 +4,24 @@
 // be found). It also proves the packed tree has no runtime dependency outside
 // Node built-ins: the manifest declares none, and the shipped JavaScript loads
 // only relative files inside the package and Node built-ins.
-// OCORE-22: the scan FAILS CLOSED on the static ESM forms too. A `require(` or
-// `import(` it cannot classify as a literal string, a static `from "x"` it
-// cannot classify, any `import` or `from` token outside a classified form
-// (except `import.meta`), and any `createRequire`, `module.require` or
-// `dlopen`, is refused. Comments and string/template contents are masked
-// first, so prose cannot trip the token check.
+//
+// OCORE-22: the scan is a TypeScript AST walk, not a token scanner. Each file is
+// parsed with ts.createSourceFile; a parse error is refused. Allowed are
+// ImportDeclaration and ExportDeclaration with a StringLiteral module specifier,
+// a call `import("x")` or `require("x")` with exactly one StringLiteral
+// argument, and `import.meta`. Every other Identifier whose decoded text is
+// require, eval, arguments, createRequire, getBuiltinModule, dlopen or _load is
+// refused, as is any `module` reference other than `module.exports` (a locally
+// bound `module` is a plain variable, and an element access on `module` is
+// refused even then). A hashbang other than exactly `#!/usr/bin/env node` is
+// refused. Every specifier is checked with isAllowedSpecifier. Comments and
+// string contents are never identifiers, so prose cannot trip the walk.
+//
+// The parser is the `typescript` devDependency. Both jobs that run this script
+// (ci.yml package-content and release.yml's package job) run `bun install`
+// first, so it is present; if it cannot be loaded this module throws rather
+// than skipping the scan.
+//
 // It publishes nothing and runs no lifecycle script (`--ignore-scripts`).
 import { execFile as execFileCallback, spawnSync } from "node:child_process";
 import { isBuiltin } from "node:module";
@@ -24,12 +36,21 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { isMain } from "./is-main.mjs";
 import { isolateNpmEnv } from "./npm-env.mjs";
-import { promisify } from "node:util";
 
 import { assertFileList } from "./check-package.mjs";
+
+let ts;
+try {
+  ts = (await import("typescript")).default;
+} catch (error) {
+  throw new Error(
+    `the packed smoke needs the typescript devDependency, and it could not be loaded: ${error instanceof Error ? error.message : String(error)}. Run the repository install before this check; it must not be skipped.`,
+  );
+}
 
 const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -42,114 +63,193 @@ const DEPENDENCY_FIELDS = Object.freeze([
   "bundleDependencies",
 ]);
 
+/** Names that are refused wherever they appear as an Identifier. */
+const DENIED_IDENTIFIERS = Object.freeze([
+  "require",
+  "eval",
+  "arguments",
+  "createRequire",
+  "getBuiltinModule",
+  "dlopen",
+  "_load",
+]);
+
+/** The one hashbang the packed bin may carry. */
+const ALLOWED_HASHBANG = "#!/usr/bin/env node";
+
 /** The gate measures Node; under Bun it would measure the wrong runtime. */
 export function assertNodeRuntime() {
   if (process.versions.bun !== undefined)
     throw new Error("the packed smoke must run under Node, not Bun");
 }
 
-/**
- * A same-length mask of `source`: 1 where a character is inside a comment or a
- * string/template literal, 0 where it is code. Template literals are masked
- * whole (including `${...}` bodies): no shipped module load may hide in one,
- * and the specifier regexes below still read the raw source. The mask lets the
- * token check see code only, so English prose cannot trip it.
- */
-function codeMask(source) {
-  const mask = new Uint8Array(source.length);
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "/" && next === "/") {
-      const end = source.indexOf("\n", i);
-      const stop = end === -1 ? source.length : end;
-      mask.fill(1, i, stop);
-      i = stop;
-    } else if (ch === "/" && next === "*") {
-      const end = source.indexOf("*/", i + 2);
-      const stop = end === -1 ? source.length : end + 2;
-      mask.fill(1, i, stop);
-      i = stop;
-    } else if (ch === '"' || ch === "'" || ch === "`") {
-      let j = i + 1;
-      while (j < source.length && source[j] !== ch) {
-        j += source[j] === "\\" ? 2 : 1;
-      }
-      const stop = Math.min(j + 1, source.length);
-      mask.fill(1, i, stop);
-      i = stop;
-    } else {
-      i += 1;
-    }
-  }
-  return mask;
+function isFunctionLike(node) {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+/** Names bound by a declaration (Identifier or a nested binding pattern). */
+function bindingNames(name, into) {
+  if (ts.isIdentifier(name)) into.add(name.text);
+  else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name))
+    for (const element of name.elements)
+      if (ts.isBindingElement(element)) bindingNames(element.name, into);
+}
+
+/** Names bound by an import clause. */
+function importNames(node, into) {
+  const clause = node.importClause;
+  if (clause === undefined) return;
+  if (clause.name !== undefined) into.add(clause.name.text);
+  const bindings = clause.namedBindings;
+  if (bindings === undefined) return;
+  if (ts.isNamespaceImport(bindings)) into.add(bindings.name.text);
+  else for (const element of bindings.elements) into.add(element.name.text);
 }
 
 /**
- * Every module specifier a JS source loads, or a throw when it cannot tell.
- * Literal `require("x")`, `import("x")`, `from "x"` and a line-start bare
- * `import "x"` are returned; any other `require(` / `import(` call, any
- * `import` or `from` token outside a classified form (except `import.meta`),
- * and the escape hatches `createRequire`, `module.require`, `dlopen` and any
- * other `require` reference (an alias) are refused. The minified forms
- * `from"x"`, `import"x"`, a mid-line `import "x"` and a comment spliced between
- * `import` and `(` are therefore refused rather than passed silently.
+ * Every module specifier a JS source loads, with its offset, or a throw when
+ * the scan cannot classify the file. `label` names the file in errors.
  */
-export function specifiersOf(source) {
-  const found = [];
-  const mask = codeMask(source);
-  const classify = (start, end) => mask.fill(1, start, end);
-  const isCode = (index) => mask[index] === 0;
-
-  for (const match of source.matchAll(/\b(require|import)\s*\(/g)) {
-    if (!isCode(match.index)) continue;
-    const rest = source.slice(match.index + match[0].length);
-    const literal = /^\s*(["'])([^"'`\\\n]+)\1\s*\)/.exec(rest);
-    if (!literal)
-      throw new Error(
-        `a non-literal ${match[1]}( call, which the scan cannot classify`,
-      );
-    found.push(literal[2]);
-    classify(match.index, match.index + match[0].length + literal[0].length);
-  }
-  // `import <clause> from "x"` marks its `import` token; the `from` matcher
-  // below records the specifier exactly once.
-  for (const match of source.matchAll(/\bimport\b[^;\n]*?\bfrom\s+(["'])/g))
-    if (isCode(match.index)) classify(match.index, match.index + "import".length);
-  for (const match of source.matchAll(/\bfrom\s+(["'])([^"'`\\\n]+)\1/g)) {
-    if (!isCode(match.index)) continue;
-    found.push(match[2]);
-    classify(match.index, match.index + match[0].length);
-  }
-  for (const match of source.matchAll(/^\s*import\s+(["'])([^"'`\\\n]+)\1/gm)) {
-    if (!isCode(match.index)) continue;
-    found.push(match[2]);
-    classify(match.index, match.index + match[0].length);
-  }
-  // `import.meta` is a meta property, not a module load.
-  for (const match of source.matchAll(/\bimport\s*\.\s*meta\b/g))
-    classify(match.index, match.index + match[0].length);
-  for (const match of source.matchAll(/\bimport\b/g))
-    if (isCode(match.index))
-      throw new Error("an import reference the scan cannot classify");
-  for (const match of source.matchAll(/\bfrom\b/g))
-    if (isCode(match.index))
-      throw new Error("a from reference the scan cannot classify");
-  // An aliased require (`const r = require; r("x")`) never matches the call
-  // pattern above, so any `require` token that is not a classified literal call
-  // or `require.resolve` is refused.
-  const withoutLiteralCalls = source.replace(
-    /\brequire\s*\(\s*(["'])[^"'`\\\n]+\1\s*\)/g,
-    "",
-  );
-  if (/\brequire\b(?!\s*\.\s*resolve\b)/.test(withoutLiteralCalls))
-    throw new Error("a require reference the scan cannot classify");
-  if (/\bcreateRequire\b|\bmodule\s*\.\s*require\b|\bdlopen\b/.test(source))
+function scanSource(source, label) {
+  const firstLineEnd = source.indexOf("\n");
+  const firstLine = (
+    firstLineEnd === -1 ? source : source.slice(0, firstLineEnd)
+  ).replace(/\r$/, "");
+  if (firstLine.startsWith("#!") && firstLine !== ALLOWED_HASHBANG)
     throw new Error(
-      "createRequire, module.require or dlopen, which the scan cannot classify",
+      `${label}:1: a hashbang other than ${ALLOWED_HASHBANG} the scan cannot classify`,
     );
+
+  const file = ts.createSourceFile(
+    label,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  );
+  const diagnostics = file.parseDiagnostics ?? [];
+  if (diagnostics.length > 0) {
+    const position = Math.max(0, diagnostics[0].start ?? 0);
+    throw new Error(
+      `${label}:${position}: a parse error, so the scan cannot classify the file`,
+    );
+  }
+
+  const found = [];
+  const scopes = [new Set()];
+  const allowed = new Set();
+  const current = () => scopes[scopes.length - 1];
+  const isDeclared = (name) => scopes.some((scope) => scope.has(name));
+  const at = (node) => Math.max(0, node.getStart(file));
+  const refuse = (node, reason) => {
+    throw new Error(`${label}:${at(node)}: ${reason}`);
+  };
+
+  const visit = (node) => {
+    let pushed = false;
+    if (isFunctionLike(node)) {
+      const scope = new Set();
+      for (const parameter of node.parameters)
+        bindingNames(parameter.name, scope);
+      if (ts.isFunctionExpression(node) && node.name !== undefined)
+        scope.add(node.name.text);
+      scopes.push(scope);
+      pushed = true;
+    }
+    if (ts.isFunctionDeclaration(node) && node.name !== undefined)
+      current().add(node.name.text);
+    if (ts.isClassDeclaration(node) && node.name !== undefined)
+      current().add(node.name.text);
+    if (ts.isVariableDeclaration(node)) bindingNames(node.name, current());
+    if (ts.isCatchClause(node) && node.variableDeclaration !== undefined)
+      bindingNames(node.variableDeclaration.name, current());
+    if (ts.isImportDeclaration(node)) importNames(node, current());
+
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      const specifier = node.moduleSpecifier;
+      if (specifier !== undefined) {
+        if (!ts.isStringLiteral(specifier))
+          refuse(
+            node,
+            "a module specifier that is not a string literal the scan cannot classify",
+          );
+        found.push({ text: specifier.text, pos: at(specifier) });
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const dynamicImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+      const literalRequire = ts.isIdentifier(callee) && callee.text === "require";
+      if (dynamicImport || literalRequire) {
+        const [argument, ...extra] = node.arguments;
+        if (
+          extra.length > 0 ||
+          argument === undefined ||
+          !ts.isStringLiteral(argument)
+        )
+          refuse(
+            node,
+            `a non-literal ${dynamicImport ? "import" : "require"}( call, which the scan cannot classify`,
+          );
+        found.push({ text: argument.text, pos: at(argument) });
+        allowed.add(callee);
+      }
+    } else if (ts.isIdentifier(node)) {
+      if (!allowed.has(node)) {
+        if (node.text === "module") {
+          const parent = node.parent;
+          const isExports =
+            ts.isPropertyAccessExpression(parent) &&
+            parent.expression === node &&
+            parent.name.text === "exports";
+          const isElementAccess =
+            ts.isElementAccessExpression(parent) && parent.expression === node;
+          if (!isExports) {
+            if (isElementAccess)
+              refuse(node, "an element access on module the scan cannot classify");
+            if (!isDeclared("module"))
+              refuse(
+                node,
+                "a module reference other than module.exports the scan cannot classify",
+              );
+          }
+        } else if (DENIED_IDENTIFIERS.includes(node.text)) {
+          refuse(node, `a ${node.text} reference the scan cannot classify`);
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+    if (pushed) scopes.pop();
+  };
+  visit(file);
   return found;
+}
+
+/**
+ * Every module specifier a JS source loads, or a throw when the scan cannot
+ * classify it. `label` names the source in an error.
+ */
+export function specifiersOf(source, label = "<source>") {
+  return scanSource(source, label).map((specifier) => specifier.text);
+}
+
+/** The packed tree's JS file list, exactly as `npm pack` lays it out. */
+function filesUnder(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir)) {
+    const path = join(dir, entry);
+    if (statSync(path).isDirectory()) out.push(...filesUnder(path));
+    else out.push(path);
+  }
+  return out;
 }
 
 /**
@@ -166,14 +266,17 @@ export function isAllowedSpecifier(specifier, fromFile, packageDir) {
     : false;
 }
 
-function filesUnder(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir)) {
-    const path = join(dir, entry);
-    if (statSync(path).isDirectory()) out.push(...filesUnder(path));
-    else out.push(path);
-  }
-  return out;
+/** Scan one JS file, refusing an unclassified or disallowed specifier. */
+export function scanFile(file, packageDir) {
+  const dir = resolve(packageDir);
+  const label = relative(dir, file).split(sep).join("/");
+  const specifiers = scanSource(readFileSync(file, "utf8"), label);
+  for (const { text, pos } of specifiers)
+    if (!isAllowedSpecifier(text, file, dir))
+      throw new Error(
+        `${label}:${pos}: loads "${text}", which is neither a Node built-in nor a file inside the package`,
+      );
+  return specifiers.length;
 }
 
 /**
@@ -191,12 +294,7 @@ export function scanPackedTree(packageDir) {
   }
   const files = filesUnder(dir).filter((file) => /\.(c|m)?js$/.test(file));
   if (files.length === 0) throw new Error("the packed tree has no JS files");
-  for (const file of files)
-    for (const specifier of specifiersOf(readFileSync(file, "utf8")))
-      if (!isAllowedSpecifier(specifier, file, dir))
-        throw new Error(
-          `${relative(dir, file)} loads "${specifier}", which is neither a Node built-in nor a file inside the package`,
-        );
+  for (const file of files) scanFile(file, dir);
   return files.length;
 }
 
