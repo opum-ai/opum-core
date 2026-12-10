@@ -8,7 +8,7 @@ import { join } from "node:path";
  * absent — the guard's own unit tests import it directly and would still pass.
  */
 test("the fixture guard is installed by bunfig's preload, not by an import in this file", () => {
-  expect((globalThis as Record<symbol, unknown>)[Symbol.for("opum.fixture-guard")]).toBe("loaded");
+  expect((globalThis as Record<symbol, unknown>)[Symbol.for("opum-core.fixtureGuard")]).toBe(true);
   const bunfig = readFileSync(join(__dirname, "..", "bunfig.toml"), "utf8");
   expect(bunfig).toContain('preload = ["./test/fixture-guard.ts"]');
 });

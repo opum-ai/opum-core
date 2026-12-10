@@ -30,7 +30,7 @@ const REAL_REPO = fs.realpathSync(path.join(__dirname, ".."));
 
 // Fleet finding 8 (loud preload): a marker any test can see WITHOUT importing this module, so a test
 // that never imports the guard proves bunfig's preload actually ran.
-(globalThis as Record<symbol, unknown>)[Symbol.for("opum.fixture-guard")] = "loaded";
+(globalThis as Record<symbol, unknown>)[Symbol.for("opum-core.fixtureGuard")] = true;
 
 /** True when `p` is the real tmpdir or the repository root, or lies inside either. */
 export function insideFixtureRoots(p: string): boolean {
