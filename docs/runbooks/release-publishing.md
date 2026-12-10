@@ -1,3 +1,11 @@
+---
+# yaml-language-server: $schema=../../.lore/schemas/runbook.schema.json
+type: Runbook
+title: Release @opum-ai/core to npm
+summary: The staging and promotion route from a green main to a tagged npm release, its gates, and the steps only the operator may take.
+status: stable
+---
+
 # Release @opum-ai/core to npm
 
 ## Purpose

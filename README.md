@@ -10,13 +10,22 @@ The design of record is DEC-305 item 2 and the rebrand ADR section 2.
 ## Install
 
 ```sh
-npm install -g @opum-ai/core
+npm i -g @opum-ai/core
 opum add tasks
 ```
 
-`opum <name>` runs the installed `opum-<name>` command, passing its arguments,
-streams and exit code through unchanged. Bare `opum` lists the modules Core
-knows and any other `opum-*` command on `PATH`.
+- `opum add <module>` installs `@opum-ai/<module>` with the package manager that
+  installed Core.
+- `opum update` moves every installed module to one version together, so the
+  pair lock never refuses a half-upgraded install. (`opum remove` follows after
+  launch.)
+- `opum list` names the modules Core knows and lists any other `opum-*` command
+  on `PATH` under a separate heading.
+- `opum <name>` runs the installed `opum-<name>` command, passing its arguments,
+  streams and exit code through unchanged.
+
+The launcher and installer are plain Node CommonJS and need no Bun; the modules
+they install and dispatch are Bun programs.
 
 ## Library
 
@@ -69,8 +78,8 @@ non-empty-`kind` runtime rule. §1a.7 streaming is per streaming module, not Cor
 ## Development
 
 Requires **Bun 1.3.14** (`.bun-version`) and **Node 22 or newer**. The published
-launcher is plain Node CommonJS and needs no Bun; Bun is the development and
-test runtime.
+launcher and installer are plain Node CommonJS and need no Bun; the modules they
+dispatch are Bun programs, and Bun is Core's development and test runtime.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
