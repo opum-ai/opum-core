@@ -27,8 +27,14 @@ const PROVEN = "a".repeat(40);
 const SPEC = "@opum-ai/core@1.0.0-rc.1";
 const TARBALL = createHash("sha512").update("the tarball").digest();
 const INTEGRITY = `sha512-${TARBALL.toString("base64")}`;
+// PROVENANCE of the two lore fixtures and LORE_INTEGRITY, recorded 2026-12-10 from the public registry:
+//   test/fixtures/lore-0.6.0-version.json       <- https://registry.npmjs.org/@opum-ai%2flore/0.6.0
+//   test/fixtures/lore-0.6.0-attestations.json  <- https://registry.npmjs.org/-/npm/v1/attestations/@opum-ai%2flore@0.6.0
+// LORE_INTEGRITY is that version document's dist.integrity. The control's source is opum-ai/lore-cli at
+// 59ba30e497f8e98aa6c6be022d9363fd718fb4ee (its statement's resolvedDependencies gitCommit).
 const LORE_INTEGRITY = "sha512-oVDyDMBdTd9OfED3LHmwdH9/Z9d/QbGX/5E4HsvgIf/U0IkWGGlxpmDwsjzyfKdrpQI7svj57SrUCO4UHpO+eQ==";
 const lore = JSON.parse(readFileSync(join(root, "test/fixtures/lore-0.6.0-attestations.json"), "utf8"));
+const loreVersion = JSON.parse(readFileSync(join(root, "test/fixtures/lore-0.6.0-version.json"), "utf8"));
 
 type Statement = Record<string, any>;
 function statement(over: Partial<{ type: string; predicateType: string; repository: unknown; commits: string[]; subjects: unknown[] }> = {}): Statement {
@@ -162,7 +168,9 @@ test("the whole run: green with the release and the control, and every red names
   expect((await run({ releaseDoc: doc(publishEntry) })).lines.join("\n")).toMatch(/\[predicate-type\]/);
   expect((await run({ releaseIntegrity: `sha512-${Buffer.alloc(64, 2).toString("base64")}` })).lines.join("\n")).toMatch(/\[subject\]/);
   // An unreadable registry is a refusal, never a pass; so is an unreadable control.
-  expect((await run({ fail: "attestations" })).code).toBe(1);
+  const unreadable = await run({ fail: "attestations" });
+  expect(unreadable.code).toBe(1);
+  expect(unreadable.lines.join("\n")).toMatch(/could not read https:\/\/registry\.npmjs\.org\/-\/npm\/v1\/attestations\/.*503 Service Unavailable/);
   const noControl = await run({ fail: "lore" });
   expect(noControl.code).toBe(1);
   expect(noControl.lines.join("\n")).toMatch(/positive control .* could not be read/);
@@ -266,4 +274,22 @@ test("the CLI takes exactly --spec and --proven-sha: any other flag, a missing v
   expect(cli("--spec", "@opum-ai/lore@0.6.0", "--proven-sha", PROVEN).status).toBe(2);
   const bad = cli("--spec", SPEC, "--proven-sha", "abc");
   expect(bad.stderr).toContain("::error::");
+});
+
+test("the REAL lore version document, as the registry served it, reads through readSpec and binds to the control's pin", async () => {
+  const urls = registryUrls(CONTROL.spec)!;
+  // The recorded document's own served URL is exactly the one the spec maps to (lowercase %2f).
+  expect(loreVersion.dist.attestations.url).toBe(urls.attestation);
+  expect(loreVersion.dist.integrity).toBe(LORE_INTEGRITY);
+  const calls: string[] = [];
+  const fetchJson = async (url: string) => {
+    calls.push(url);
+    if (url === urls.version) return loreVersion;
+    if (url === urls.attestation) return lore;
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const read: any = await readSpec(CONTROL.spec, fetchJson);
+  expect(read.ok).toBe(true);
+  expect(calls).toEqual([urls.version, urls.attestation]);
+  expect(checkBinding({ document: read.document, expectedRepository: CONTROL.repository, expectedCommit: CONTROL.commit, spec: CONTROL.spec, expectedIntegrity: read.integrity })).toEqual({ ok: true });
 });
