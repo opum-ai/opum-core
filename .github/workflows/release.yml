@@ -291,6 +291,20 @@ jobs:
           node-version: "22.24.0"
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      # Trust anchor (opum-doc, condition 1 ruling): GitHub's hosted runner image plus SHA-pinned
+      # actions/setup-node provide the node binary. The sha256 check below is an identity and drift
+      # check, NOT a defence against a hostile runner. It is the first thing in this job that touches
+      # node, before any npm `prefix`/`config` call executes it.
+      - name: Verify the pinned node binary before anything runs node (identity/drift check, not a defence)
+        shell: bash
+        run: |
+          node="$(command -v node)"
+          case "$node" in
+            "$RUNNER_TOOL_CACHE"/node/*) ;;
+            *) echo "::error::node does not resolve into the runner toolcache's node; refusing. Nothing was staged."; exit 1 ;;
+          esac
+          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
+          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
       - name: Install the exact npm pin that carries `npm stage`, and assert it by presence (DEC-331, G2)
         shell: bash
         run: |

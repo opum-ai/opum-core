@@ -25,6 +25,7 @@ import {
   STAGE_RUN,
   TOKEN_RUN,
   VERIFY_RUN,
+  VERIFY_NODE_RUN,
   repoCodeProblems,
   workflowProblems,
   workflowProblemsWithRoute,
@@ -89,7 +90,7 @@ test("positive control: the real files scan clean, step 0 is armed, and the cred
   expect(publishSteps.some((s) => /checkout/.test(s.uses ?? ""))).toBe(false);
   for (const step of publishSteps.slice(1)) expect(repoCodeProblems(String(step.run ?? "")), step.name).toEqual([]);
   expect(publishSteps[0].run).toBe(REFUSAL_RUN);
-  expect(publishSteps.length).toBe(10);
+  expect(publishSteps.length).toBe(11);
   // the node-tar parity step is present, opens with the guard, and runs only the one pinned node call
   const nodetarStep = publishSteps.find((s) => s.run === NODETAR_RUN);
   expect(nodetarStep).toBeDefined();
@@ -166,6 +167,7 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["GITHUB_ENV written by a credential step", inPublish((j) => must(j, "          echo \"the stage-only token is present", "          echo X=y >> \"$GITHUB_ENV\"\n          echo \"the stage-only token is present")), /GITHUB_ENV/],
     // the runtime guards, each removed
     ["the guard step removed", inPublish((j) => must(j, "      - name: Guard before the token -- refuse a code-running variable, a committed .npmrc or a foreign npm config (no secret in this step)\n        shell: bash\n        run: |\n" + GUARD_BLOCK + "\n", "")), /live steps|secretless guard|step 6/],
+    ["the node identity step removed", inPublish((j) => j.replace(/      - name: Verify the pinned node binary[\s\S]*?\n      - name: Install the exact npm pin/, "\n      - name: Install the exact npm pin")), /live steps|identity/],
     ["the guard missing from the token step", inPublish((j) => { const at = j.indexOf("        run: |\n" + GUARD_BLOCK + "\n          token="); return j.slice(0, at) + "        run: |\n          token=" + j.slice(at + ("        run: |\n" + GUARD_BLOCK + "\n          token=").length); }), /byte for byte/],
     ["the guard missing from the install step", inPublish((j) => must(j, "run: |\n" + GUARD_BLOCK + '\n          got="$(/usr/bin/openssl dgst -sha256 -binary "$node"', 'run: |\n          got="$(/usr/bin/openssl dgst -sha256 -binary "$node"')), /byte for byte/],
     ["`test ! -e .npmrc` removed", inPublish((j) => noGuard(j).length ? j.split("          test ! -e .npmrc\n").join("") : j), /byte for byte/],
@@ -558,6 +560,14 @@ test("the install step hash-verifies the pinned node and npm 12.2.3 tree before 
   });
   expect(noStage.result.status).toBe(1);
   expect(noStage.result.stdout).toContain("stage command is missing");
+});
+
+test("the node identity step is the first node-touch and refuses a binary that is not the pinned build", () => {
+  const good = runner(withNodePin(VERIFY_NODE_RUN));
+  expect(good.result.status, out(good)).toBe(0);
+  const bad = runner(VERIFY_NODE_RUN); // the linux pin vs this host's node
+  expect(bad.result.status).toBe(1);
+  expect(bad.result.stdout).toContain("sha256 mismatch");
 });
 
 test("the skip-check: a clean list proceeds; a staged version, an unreadable list, a non-array and a malformed entry refuse (inline jq, no repository code)", () => {

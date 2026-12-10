@@ -33,6 +33,8 @@ export const GUARD_RUN = "for name in BASH_ENV ENV NODE_OPTIONS LD_PRELOAD LD_LI
  * and stage steps and right after the install. Removed from a run before tokenising (it names `$node`).
  */
 export const TOOLCHAIN_PROOF = "got=\"$(/usr/bin/openssl dgst -sha256 -binary \"$node\" | /usr/bin/openssl base64 -A)\"\n[ \"$got\" = \"cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=\" ] || { echo \"::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged.\"; exit 1; }\nproof=\"$(/usr/bin/mktemp -d)\"\n/usr/bin/tar -xzf \"$RUNNER_TEMP/npm-12.2.3.tgz\" -C \"$proof\" || { echo \"::error::could not extract the verified tarball; refusing. Nothing was staged.\"; exit 1; }\n/usr/bin/diff -r \"$proof/package\" \"$bin/../lib/node_modules/npm\" > /dev/null || { echo \"::error::the installed toolchain tree is not the verified 12.2.3 tarball's contents; refusing. Nothing was staged.\"; exit 1; }\nrm -rf \"$proof\"\n";
+/** ruling A: the node identity/drift check is the FIRST node-touch step in the credential job (before any npm prefix/config runs node). Byte-pinned; repoCodeProblems tolerates it whole. */
+export const VERIFY_NODE_RUN = "node=\"$(command -v node)\"\ncase \"$node\" in\n  \"$RUNNER_TOOL_CACHE\"/node/*) ;;\n  *) echo \"::error::node does not resolve into the runner toolcache's node; refusing. Nothing was staged.\"; exit 1 ;;\nesac\ngot=\"$(/usr/bin/openssl dgst -sha256 -binary \"$node\" | /usr/bin/openssl base64 -A)\"\n[ \"$got\" = \"cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=\" ] || { echo \"::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged.\"; exit 1; }\n";
 /** Step 1: the values this job received, re-checked inline (the grammar of release-plan's checkInputs). */
 export const INPUTS_RUN = "safe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\n[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]] || { echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"; exit 1; }\n[[ $TAG == release-candidate || $TAG == latest ]] || { echo \"::error::tag $(safe \"$TAG\") is not release-candidate or latest\"; exit 1; }\n[[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo \"::error::the package job's tarball_sha512 $(safe \"$SHA512\") is empty or malformed\"; exit 1; }\n[[ $PLAN_SHA512 == \"$SHA512\" ]] || { echo \"::error::the plan job's re-verified sha512 is not the package job's digest\"; exit 1; }\n[[ $ARTIFACT_ID =~ ^[0-9]{1,18}$ ]] || { echo \"::error::the package job's artifact_id $(safe \"$ARTIFACT_ID\") is empty or not a number\"; exit 1; }\n";
 /** The npm pin that carries `npm stage` and the G2 presence assertion, inline. */
@@ -109,6 +111,7 @@ export const PLAN_OUTPUTS = { version: "${{ steps.verify.outputs.version }}", ta
 export const PUBLISH_BODY: Want[] = [
   { run: INPUTS_RUN },
   { uses: SETUP_NODE, with: { "node-version": "22.24.0", "registry-url": "https://registry.npmjs.org", "package-manager-cache": false } },
+  { run: VERIFY_NODE_RUN },
   { run: INSTALL_RUN },
   { uses: DOWNLOAD, with: DOWNLOAD_WITH },
   { run: VERIFY_RUN },
@@ -146,7 +149,7 @@ const NPM_CALLS = [
 ];
 export function repoCodeProblems(run: string): string[] {
   const problems: string[] = [];
-  const rest = run.split(GUARD_RUN).join("").split(TOOLCHAIN_PROOF).join("").split(NODETAR_NODE_CALL).join("");
+  const rest = run.split(GUARD_RUN).join("").split(TOOLCHAIN_PROOF).join("").split(VERIFY_NODE_RUN).join("").split(NODETAR_NODE_CALL).join("");
   for (const raw of rest.split(/[\s;|&(){}<>=]+/)) {
     const token = raw.replace(/["']/g, ""); // N5: strip quotes everywhere so `no''de` is caught
     const base = token.split("/").pop() ?? "";
