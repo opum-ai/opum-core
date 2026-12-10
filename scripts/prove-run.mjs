@@ -11,8 +11,9 @@
 // every credential job checks out and that G3 (OCORE-19) binds the attestation
 // to. Modelled on opum-ai/opum-tasks scripts/qualification/prove-run.mjs.
 // Exit codes: 0 proven, 1 refuse, 2 usage.
-import { readFileSync, realpathSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+
+import { isMain } from "./is-main.mjs";
 
 const str = (value) => (typeof value === "string" ? value : "");
 
@@ -89,7 +90,5 @@ function main(argv) {
   return 0;
 }
 
-// realpath on both sides: through a symlinked path the plain comparison is false and the
-// script would exit 0 having decided nothing, which for a gate is a silent pass.
-if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]))
+if (isMain(import.meta.url))
   process.exitCode = main(process.argv.slice(2));

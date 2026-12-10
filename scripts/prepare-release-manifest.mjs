@@ -3,9 +3,11 @@
 // workflow removes that key and sets the release version in ITS OWN CHECKOUT
 // before `npm pack`, never in a commit. The version grammar is closed: a
 // 1.0.0 stable or a 1.0.0-rc.N candidate, so a stray string cannot reach npm.
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { isMain } from "./is-main.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -20,9 +22,7 @@ export function prepareReleaseManifest(manifest, version) {
   return { ...rest, version };
 }
 
-// realpath on both sides: through a symlinked path the plain comparison is false and the
-// script would exit 0 having decided nothing, which for a gate is a silent pass.
-if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
+if (isMain(import.meta.url)) {
   const path = join(root, "package.json");
   const next = prepareReleaseManifest(
     JSON.parse(readFileSync(path, "utf8")),

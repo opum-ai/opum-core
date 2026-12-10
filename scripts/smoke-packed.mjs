@@ -14,13 +14,14 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { isMain } from "./is-main.mjs";
 import { promisify } from "node:util";
 
 import { assertFileList } from "./check-package.mjs";
@@ -196,17 +197,4 @@ async function main() {
   }
 }
 
-// realpath on both sides: through a symlinked path the plain comparison is false and
-// the script would exit 0 having checked nothing. A missing path is false, not a throw.
-function isMain() {
-  try {
-    return (
-      Boolean(process.argv[1]) &&
-      realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
-    );
-  } catch {
-    return false;
-  }
-}
-
-if (isMain()) process.exitCode = await main();
+if (isMain(import.meta.url)) process.exitCode = await main();

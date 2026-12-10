@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
+import { isMain } from "../scripts/is-main.mjs";
 import { assertManifest } from "../scripts/check-package.mjs";
 import { RELEASE_VERSION, prepareReleaseManifest } from "../scripts/prepare-release-manifest.mjs";
 import {
@@ -70,6 +72,12 @@ test("planning refuses a prerelease promotion, a stable rc, an absent prior late
   }
   expect(() => planRelease({ version: "1.0.0-rc.1", tag: "release-candidate", status: 200, distTags: { latest: "0.0.0", "release-candidate": "1.0.0-rc.1" } })).toThrow("already live");
   expect(() => planRelease({ version: "1.0.0", tag: "bogus", ...ok })).toThrow("tag");
+  // The version grammar refuses before any registry value is read.
+  for (const version of ["", "1.0.0\nx", "2.0.0", "1.0.0-rc.0", undefined, 1])
+    expect(() => planRelease({ version: version as any, tag: "latest", ...ok }), String(version)).toThrow("not 1.0.0");
+  // A latest that is not a string refuses as an absent prior latest.
+  for (const latest of [1, null, true, ["0.0.0"], { v: "0.0.0" }])
+    expect(() => planRelease({ version: "1.0.0", tag: "latest", status: 200, distTags: { latest } }), JSON.stringify(latest)).toThrow("no prior latest");
 });
 
 test("the staged skip-check refuses a staged version and an unreadable list, and passes a list without it", () => {
@@ -88,6 +96,10 @@ test("the tarball manifest must be the release copy of @opum-ai/core", () => {
   expect(() => checkTarballManifest(copy, "1.0.0")).toThrow("version");
   expect(() => checkTarballManifest({ ...copy, name: "@opum-ai/other" }, "1.0.0-rc.1")).toThrow("name");
   expect(() => checkTarballManifest(null, "1.0.0")).toThrow();
+  // An absent or malformed version must not fall to check-package's DEV branch, which accepts private: true.
+  for (const version of [undefined, "", "1.0.0\nx", "0.0.0", 1])
+    expect(() => checkTarballManifest(dev, version as any), String(version)).toThrow("not 1.0.0");
+  expect(() => checkTarballManifest(copy, undefined as any)).toThrow("not 1.0.0");
 });
 
 test("an untrusted value cannot start a second workflow command", () => {
@@ -117,6 +129,8 @@ test("the CLI proceeds with 0, refuses with 1 and one escaped error line, and pr
   const copy = write("m.json", prepareReleaseManifest(dev, "1.0.0-rc.1"));
   expect(run("tarball", "--manifest", copy, "--version", "1.0.0-rc.1").status).toBe(0);
   expect(run("tarball", "--manifest", write("d.json", dev), "--version", "1.0.0-rc.1").status).toBe(1);
+  // No --version: the DEV manifest, which still says private, must be refused, not accepted.
+  expect(run("tarball", "--manifest", write("d2.json", dev)).status).toBe(1);
   expect(run().status).toBe(2);
 });
 
@@ -178,7 +192,7 @@ test("the publish job is clean armed and, with the refusal removed, clean unarme
   expect(workflowProblems(removed).join("\n")).toMatch(/first step/);
   // Refusal removed AND G3 and a finalize peel present: the unarmed scan accepts.
   const onRoute =
-    removed.replace("      - name: Stage the tarball with provenance", "      - name: G3\n        shell: bash\n        run: node scripts/verify-attestation.mjs\n      - name: Stage the tarball with provenance") +
+    removed.replace("      - name: Require the stage-only token", "      - name: G3\n        shell: bash\n        run: node scripts/verify-attestation.mjs\n      - name: Require the stage-only token") +
     "\n  finalize:\n    needs: publish\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - name: tag\n        shell: bash\n        run: |\n          git tag v\n          test \"$(git rev-parse v^{commit})\" = \"$PROVEN\"\n";
   expect(workflowProblems(onRoute, { armed: false })).toEqual([]);
   expect(workflowProblems(onRoute.replace("git tag v", "true"), { armed: false }).join("\n")).toMatch(/finalize/);
@@ -220,6 +234,17 @@ test("each publish-job rule goes red when its line is mutated", () => {
     ["continue-on-error on the job", inPublish((j) => j.replace("    timeout-minutes: 20\n", "    timeout-minutes: 20\n    continue-on-error: true\n")), /continue-on-error/],
     ["a softened refusal", inPublish((j) => j.replace("          exit 1\n      - name: Re-check", "          exit 1 # x\n      - name: Re-check")), /first step/],
     ["an expression interpolated into run", inPublish((j) => j.replace('test "$(git rev-parse HEAD)" = "$PROVEN"', 'test "$(git rev-parse HEAD)" = "${{ needs.gate.outputs.proven_sha }}"')), /interpolates an expression/],
+    ["a container carrying a token in its env", inPublish((j) => j.replace("    permissions:\n      contents: read\n      id-token: write\n", "    permissions:\n      contents: read\n      id-token: write\n    container:\n      image: node:22\n      env:\n        T: ${{ secrets.NPM_STAGE_TOKEN }}\n")), /allowlist/],
+    ["a services entry", inPublish((j) => j.replace("    permissions:\n      contents: read\n      id-token: write\n", "    permissions:\n      contents: read\n      id-token: write\n    services:\n      s:\n        image: x\n")), /allowlist: services/],
+    ["a job outputs block", inPublish((j) => j.replace("    permissions:\n      contents: read\n      id-token: write\n", "    permissions:\n      contents: read\n      id-token: write\n    outputs:\n      o: ${{ steps.x.outputs.y }}\n")), /allowlist: outputs/],
+    ["an upper-case SECRETS context in the publish env", inPublish((j) => j.replace("      VERSION: ${{ inputs.version }}", "      VERSION: ${{ inputs.version }}\n      T: ${{ SECRETS.NPM_STAGE_TOKEN }}")), /job env/],
+    ["a mixed-case Secrets context outside the publish job", text.replace("\njobs:\n", "\nenv:\n  X: ${{ Secrets.NPM_STAGE_TOKEN }}\n\njobs:\n"), /outside the publish job/],
+    ["GITHUB_ENV written in the publish job", inPublish((j) => j.replace("        run: npm install -g npm@12.2.3 --ignore-scripts", '        run: echo "X=1" >> "$GITHUB_ENV"\n      - name: x\n        shell: bash\n        run: npm install -g npm@12.2.3 --ignore-scripts')), /GITHUB_ENV/],
+    ["GITHUB_PATH written in the publish job", inPublish((j) => j.replace("run: node scripts/assert-npm-stage.mjs", 'run: echo "/x" >> "$GITHUB_PATH"')), /GITHUB_PATH/],
+    ["NODE_OPTIONS in the publish job", inPublish((j) => j.replace("      TAG: ${{ inputs.tag }}", "      TAG: ${{ inputs.tag }}\n      NODE_OPTIONS: --require ./x.js")), /NODE_OPTIONS/],
+    ["a step between the token step and the stage", inPublish((j) => j.replace("      - name: Stage the tarball with provenance", "      - name: x\n        shell: bash\n        run: true\n      - name: Stage the tarball with provenance")), /directly before/],
+    ["a second npm stage publish inside the last step", inPublish((j) => replaceLast(j, "--tag \"$TAG\"", "--tag \"$TAG\"\n          npm stage publish ./x.tgz")), /appears 2 times/],
+    ["a second npm stage publish in an earlier step", inPublish((j) => j.replace("run: node scripts/assert-npm-stage.mjs", "run: npm stage publish ./x.tgz")), /appears 2 times/],
     ["a fixed tag", inPublish((j) => replaceLast(j, '--tag "$TAG"', "--tag latest")), /flags/],
   ];
   for (const [name, mutated, expected] of mutations) {
@@ -307,6 +332,7 @@ test("the token and skip-check step refuses an empty, blank or placeholder token
   const ok = run("npm_dummyTokenValue0123456789");
   expect(ok.status).toBe(0);
   expect(ok.stdout).not.toContain("dummyTokenValue");
+  expect(ok.stderr).not.toContain("dummyTokenValue");
   for (const bad of [undefined, "", "   ", "\n", "undefined", "null", "XXXXX-XXXXX-XXXXX-XXXXX"])
     expect(run(bad).status, JSON.stringify(bad)).toBe(1);
   // A staged copy of this version refuses even with a good token.
@@ -350,4 +376,27 @@ test("every gate script still decides when run through a symlinked scripts direc
   writeFileSync(fake, "#!/bin/sh\nexit 1\n");
   chmodSync(fake, 0o755);
   expect(spawnSync("node", ["scripts/assert-npm-stage.mjs"], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", NPM_BIN: fake } }).status).toBe(1);
+});
+
+test("isMain is true through a symlink, false for a different file, an absent argv[1] and a path that cannot be resolved", () => {
+  const dir = tmp();
+  const real = join(root, "scripts/is-main.mjs");
+  const link = join(dir, "link.mjs");
+  symlinkSync(real, link);
+  const url = pathToFileURL(real).href;
+  expect(isMain(url, real)).toBe(true);
+  expect(isMain(url, link)).toBe(true); // the symlink case a plain comparison gets wrong
+  expect(isMain(url, join(root, "scripts/release-plan.mjs"))).toBe(false);
+  expect(isMain(url, undefined)).toBe(false);
+  expect(isMain(url, "")).toBe(false);
+  expect(isMain(url, join(dir, "absent.mjs"))).toBe(false);
+  expect(isMain("file:///does/not/exist.mjs", real)).toBe(false);
+});
+
+test("every script's main guard is the one shared helper, not a private comparison", () => {
+  for (const name of ["assert-npm-stage", "check-package", "pack-first-publication-stubs", "prepare-release-manifest", "prove-run", "release-plan", "smoke-packed"]) {
+    const source = readFileSync(join(root, "scripts", `${name}.mjs`), "utf8");
+    expect(source, name).toContain("isMain(import.meta.url)");
+    expect(source, name).not.toMatch(/realpathSync\(process\.argv/);
+  }
 });

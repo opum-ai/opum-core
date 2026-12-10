@@ -13,9 +13,9 @@
 //            OCORE-2 reserves the name with a 0.0.0 stub first)
 //   staged   `npm stage list --json` shows this version is not already staged
 //   tarball  the packed manifest is the release copy of @opum-ai/core
-import { readFileSync, realpathSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 
+import { isMain } from "./is-main.mjs";
 import { assertManifest } from "./check-package.mjs";
 import { RELEASE_VERSION } from "./prepare-release-manifest.mjs";
 
@@ -79,6 +79,10 @@ export function checkNotStaged(staged, version) {
 
 /** The packed manifest must be the release copy of @opum-ai/core. */
 export function checkTarballManifest(manifest, version) {
+  // Without a release version check-package takes its DEV branch and accepts
+  // `"private": true`, so an absent or malformed version refuses here, on entry.
+  if (typeof version !== "string" || !RELEASE_VERSION.test(version))
+    throw new Error(`version ${JSON.stringify(version)} is not 1.0.0 or 1.0.0-rc.N`);
   if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest))
     throw new Error("the packed manifest is not an object");
   assertManifest(manifest, { release: version });
@@ -116,6 +120,4 @@ function main(argv) {
   return 0;
 }
 
-// realpath on both sides: through a symlinked path the plain comparison is false and the
-// script would exit 0 having decided nothing, which for a gate is a silent pass.
-if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) process.exitCode = main(process.argv.slice(2));
+if (isMain(import.meta.url)) process.exitCode = main(process.argv.slice(2));

@@ -15,6 +15,8 @@ export const G3_MARKER = "verify-attestation.mjs";
 type Step = Record<string, any>;
 const runOf = (step: Step | undefined) => String(step?.run ?? "");
 const isCheckout = (step: Step | undefined) => /actions\/checkout/.test(step?.uses ?? "");
+/** The publish job's own keys, exactly: nothing else (container, services, outputs) may carry a secret or start before step 0. */
+export const PUBLISH_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"];
 const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
 
 /**
@@ -35,9 +37,9 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   // no secret, no id-token and no npm token variable.
   const { [PUBLISH]: _publish, ...otherJobs } = doc.jobs;
   const outside = JSON.stringify({ ...doc, jobs: otherJobs });
-  if (/secrets/.test(outside)) problems.push("a secret is read outside the publish job");
-  if (/id-token/.test(outside)) problems.push("id-token appears outside the publish job");
-  if (/NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN/.test(outside)) problems.push("an npm token variable appears outside the publish job");
+  if (/secrets/i.test(outside)) problems.push("a secret is read outside the publish job");
+  if (/id-token/i.test(outside)) problems.push("id-token appears outside the publish job");
+  if (/NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN/i.test(outside)) problems.push("an npm token variable appears outside the publish job");
   if (/self-hosted/.test(whole)) problems.push("a self-hosted runner");
   if (Object.keys(doc.on).join() !== "workflow_dispatch") problems.push("trigger is not workflow_dispatch only");
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
@@ -50,21 +52,24 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
       if (!(credentialed && perm === "id-token" && level === "write") && level !== "read")
         problems.push(`job ${name}: permission ${perm} is ${level}`);
     if (credentialed && job.permissions?.["id-token"] !== "write") problems.push("the publish job lacks id-token: write");
-    if (!credentialed && /id-token/.test(text)) problems.push(`job ${name} mentions id-token`);
+    if (!credentialed && /id-token/i.test(text)) problems.push(`job ${name} mentions id-token`);
     // The environment, the secret and the publish command belong to the publish job alone.
     if (credentialed) {
       if (job.environment !== "npm-release") problems.push("the publish job is not in the npm-release environment");
-      if (/secrets|NODE_AUTH_TOKEN|NPM_TOKEN/.test(JSON.stringify(job.env ?? {}))) problems.push("the publish job env carries a secret or token variable");
+      const extraKeys = Object.keys(job).filter((key) => !PUBLISH_KEYS.includes(key));
+      if (extraKeys.length) problems.push(`the publish job carries keys outside the allowlist: ${extraKeys.join(", ")}`);
+      if (/GITHUB_ENV|GITHUB_PATH|NODE_OPTIONS/i.test(text)) problems.push("the publish job mentions GITHUB_ENV, GITHUB_PATH or NODE_OPTIONS");
+      if (/secrets|NODE_AUTH_TOKEN|NPM_TOKEN/i.test(JSON.stringify(job.env ?? {}))) problems.push("the publish job env carries a secret or token variable");
       let secretSteps = 0;
       for (const step of job.steps ?? []) {
-        if (!/secrets/.test(JSON.stringify(step))) continue;
+        if (!/secrets/i.test(JSON.stringify(step))) continue;
         secretSteps += 1;
         const { NODE_AUTH_TOKEN: _token, ...otherEnv } = step.env ?? {};
         const allowed =
           step.uses === undefined &&
           /\bnpm stage (list|publish)\b/.test(runOf(step)) &&
           step.env?.NODE_AUTH_TOKEN === STAGE_SECRET &&
-          !/secrets/.test(JSON.stringify({ ...step, env: otherEnv }));
+          !/secrets/i.test(JSON.stringify({ ...step, env: otherEnv }));
         if (!allowed) problems.push(`step "${step.name}" reads a secret outside NODE_AUTH_TOKEN of an npm stage step`);
       }
       if (secretSteps !== 2) problems.push(`the stage-only secret is read in ${secretSteps} steps, expected exactly 2`);
@@ -72,8 +77,8 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
         problems.push("the publish job lacks a non-cancellable concurrency group");
     } else {
       if (job.environment !== undefined) problems.push(`job ${name} names an environment`);
-      if (/\bsecrets\b/.test(text)) problems.push(`job ${name} reads a secret`);
-      if (/NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN/.test(text)) problems.push(`job ${name} carries an npm token variable`);
+      if (/\bsecrets\b/i.test(text)) problems.push(`job ${name} reads a secret`);
+      if (/NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN/i.test(text)) problems.push(`job ${name} carries an npm token variable`);
       if (/\bnpm stage publish\b/.test(text)) problems.push(`job ${name} runs npm stage publish`);
     }
     if ("continue-on-error" in job) problems.push(`job ${name} has continue-on-error`);
@@ -82,7 +87,7 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
       if (runOf(step).includes("${{")) problems.push(`step "${step.name}" interpolates an expression into run:`);
     }
     if (/\b(always|cancelled|failure)\s*\(/.test(text)) problems.push(`job ${name} uses a status-function condition`);
-    if (job.uses && !pinned(job.uses)) problems.push(`${job.uses} is not pinned to a SHA`);
+    if (job.uses !== undefined) problems.push(`job ${name} is a reusable-workflow call (uses:); the design has none`);
     for (const step of job.steps ?? []) {
       if (step.run !== undefined && step.shell !== "bash") problems.push(`step "${step.name}" has no shell: bash (pipefail)`);
       if (step.uses && !pinned(step.uses)) problems.push(`${step.uses} is not pinned to a SHA`);
@@ -152,9 +157,13 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   if (!(plan > -1 && plan < publishAt)) problems.push("the registry plan does not run before staging");
   if (!(staged > -1 && staged < publishAt)) problems.push("the staged skip-check does not run before staging");
   if (publishAt !== body.length - 1) problems.push("npm stage publish is not the last step");
+  const tokenStep = body[body.length - 2];
+  if (!(/\bnpm stage list\b/.test(runOf(tokenStep)) && tokenStep?.env?.NODE_AUTH_TOKEN === STAGE_SECRET))
+    problems.push("the token and skip-check step is not directly before npm stage publish");
   if (!/--provenance --access public --ignore-scripts --tag "\$TAG"/.test(runOf(body[publishAt]))) problems.push("npm stage publish lacks its flags");
   if (!/dl\/opum-ai-core-\$\{VERSION\}\.tgz/.test(runOf(body[publishAt]))) problems.push("npm stage publish does not stage the downloaded tarball");
-  if (body.slice(0, publishAt + 1).filter((s) => runOf(s).includes("npm stage publish")).length !== 1) problems.push("more than one npm stage publish");
+  const stageCount = steps.map(runOf).join("\n").match(/\bnpm stage publish\b/g)?.length ?? 0;
+  if (stageCount !== 1) problems.push(`npm stage publish appears ${stageCount} times in the publish job's run text, expected exactly 1`);
   for (const step of steps) if (/\bbun\b|\btsc\b|npm pack|npm run|prepare-release-manifest/.test(runOf(step))) problems.push("the publish job rebuilds instead of staging the artifact");
   for (const step of steps) if (step.if !== undefined) problems.push("a publish step has an if:");
   return problems;

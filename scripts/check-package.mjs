@@ -4,10 +4,12 @@
 // --dry-run` builds the file list without producing a tarball, and
 // `--ignore-scripts` keeps a lifecycle hook from running.
 import { execFile as execFileCallback } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+import { isMain } from "./is-main.mjs";
 
 const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -135,17 +137,4 @@ async function main() {
   return 0;
 }
 
-// realpath on both sides: through a symlinked path the plain comparison is false and
-// the script would exit 0 having checked nothing. A missing path is false, not a throw.
-function isMain() {
-  try {
-    return (
-      Boolean(process.argv[1]) &&
-      realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
-    );
-  } catch {
-    return false;
-  }
-}
-
-if (isMain()) process.exitCode = await main();
+if (isMain(import.meta.url)) process.exitCode = await main();
