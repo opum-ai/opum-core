@@ -275,7 +275,7 @@ jobs:
       - name: Refuse every release until the route-complete test removes this step (OCORE-24 PR 2)
         shell: bash
         run: |
-          echo "::error::the credential job is closed: OCORE-20b2b has not removed this step yet, so nothing can be staged. Nothing was staged."
+          echo "::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged."
           exit 1
       - name: Re-check the values this job received (presence and grammar)
         shell: bash
@@ -293,8 +293,8 @@ jobs:
           package-manager-cache: false
       # Trust anchor (opum-doc, condition 1 ruling): GitHub's hosted runner image plus SHA-pinned
       # actions/setup-node provide the node binary. The sha256 check below is an identity and drift
-      # check, NOT a defence against a hostile runner. It is the first thing in this job that touches
-      # node, before any npm `prefix`/`config` call executes it.
+      # check, NOT a defence against a hostile runner. It is the first node-touch of this job's own
+      # steps (setup-node may print node's version), before any npm `prefix`/`config` call executes it.
       - name: Verify the pinned node binary before anything runs node (identity/drift check, not a defence)
         shell: bash
         run: |
@@ -329,22 +329,35 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          npmroot="$bin/../lib/node_modules/npm"
+          [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
           [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
           [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
           globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
-          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$npmroot/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
           /usr/bin/curl -sS --proto =https -o "$RUNNER_TEMP/npm-12.2.3.tgz" 'https://registry.npmjs.org/npm/-/npm-12.2.3.tgz' || { echo "::error::could not fetch the pinned tarball; refusing. Nothing was staged."; exit 1; }
           npmsha="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$RUNNER_TEMP/npm-12.2.3.tgz" | /usr/bin/openssl base64 -A)"
           [ "$npmsha" = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" ] || { echo "::error::the fetched tarball is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged."; exit 1; }
           "${clean[@]}" "$npm" install -g "$RUNNER_TEMP/npm-12.2.3.tgz" --ignore-scripts
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
+          [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
           proof="$(/usr/bin/mktemp -d)"
           /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
-          /usr/bin/diff -r "$proof/package" "$bin/../lib/node_modules/npm" > /dev/null || { echo "::error::the installed toolchain tree is not the verified 12.2.3 tarball's contents; refusing. Nothing was staged."; exit 1; }
+          rc=0
+          out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
+          [ "$out" = "Only in $npmroot/node_modules: .bin" ] || { echo "::error::the installed toolchain tree differs from the verified 12.2.3 tarball's contents beyond npm's bin links; refusing. Nothing was staged."; exit 1; }
+          badbin="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 ! -type l)" || { echo "::error::could not inspect npm's bin directory; refusing. Nothing was staged."; exit 1; }
+          [ -z "$badbin" ] || { echo "::error::npm's bin directory holds an entry that is not a symlink; refusing. Nothing was staged."; exit 1; }
+          binlinks="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 -maxdepth 1 -exec /usr/bin/basename {} \; | /usr/bin/sort | /usr/bin/tr '\n' ' ')" || { echo "::error::could not list npm's bin links; refusing. Nothing was staged."; exit 1; }
+          [ "$binlinks" = "arborist cssesc installed-package-contents node-gyp node-which nopt pacote qrcode-terminal semver " ] || { echo "::error::npm's bin links are not exactly the expected nine; refusing. Nothing was staged."; exit 1; }
+          for link in "$npmroot"/node_modules/.bin/*; do case "$(/usr/bin/readlink -f "$link")" in "$npmroot"/node_modules/*) ;; *) echo "::error::an npm bin link escapes the installed npm tree; refusing. Nothing was staged."; exit 1 ;; esac; done
           rm -rf "$proof"
           "${clean[@]}" "$npm" stage publish --help > /dev/null || { echo "::error::the stage command is missing from this toolchain. Nothing was staged."; exit 1; }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -389,19 +402,32 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          npmroot="$bin/../lib/node_modules/npm"
+          [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
+          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
+          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
+          [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          rc=0
+          out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
+          [ "$out" = "Only in $npmroot/node_modules: .bin" ] || { echo "::error::the installed toolchain tree differs from the verified 12.2.3 tarball's contents beyond npm's bin links; refusing. Nothing was staged."; exit 1; }
+          badbin="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 ! -type l)" || { echo "::error::could not inspect npm's bin directory; refusing. Nothing was staged."; exit 1; }
+          [ -z "$badbin" ] || { echo "::error::npm's bin directory holds an entry that is not a symlink; refusing. Nothing was staged."; exit 1; }
+          binlinks="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 -maxdepth 1 -exec /usr/bin/basename {} \; | /usr/bin/sort | /usr/bin/tr '\n' ' ')" || { echo "::error::could not list npm's bin links; refusing. Nothing was staged."; exit 1; }
+          [ "$binlinks" = "arborist cssesc installed-package-contents node-gyp node-which nopt pacote qrcode-terminal semver " ] || { echo "::error::npm's bin links are not exactly the expected nine; refusing. Nothing was staged."; exit 1; }
+          for link in "$npmroot"/node_modules/.bin/*; do case "$(/usr/bin/readlink -f "$link")" in "$npmroot"/node_modules/*) ;; *) echo "::error::an npm bin link escapes the installed npm tree; refusing. Nothing was staged."; exit 1 ;; esac; done
+          rm -rf "$proof"
           clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
           [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
           [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
           globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
-          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
-          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
-          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
-          /usr/bin/diff -r "$proof/package" "$bin/../lib/node_modules/npm" > /dev/null || { echo "::error::the installed toolchain tree is not the verified 12.2.3 tarball's contents; refusing. Nothing was staged."; exit 1; }
-          rm -rf "$proof"
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$npmroot/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
           npmroot="$bin/../lib/node_modules/npm"
           tarball="$PWD/dl/opum-ai-core-${VERSION}.tgz"
           work="$RUNNER_TEMP/ocore24-work"
@@ -409,7 +435,7 @@ jobs:
           mkdir -p "$work"
           members="$work/members.txt"
           manifest="$work/manifest.json"
-          ( cd "$work" && /usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "$node" -e 'const fs=require("fs"),path=require("path");const a=process.argv.slice(1);const tar=require(path.join(a[1],"node_modules/tar"));const pacote=require(path.join(a[1],"node_modules/pacote"));(async()=>{if(!path.isAbsolute(a[0])||!path.isAbsolute(a[1])){console.error("the tarball and npm root must be absolute paths");process.exit(1)}const m=[];await tar.t({file:a[0],strict:true,onentry:e=>m.push(e.path)});fs.writeFileSync(a[2],m.map(y=>y+"\n").join(""));const exp=["package/LICENSE","package/README.md","package/bin/opum.cjs","package/dist/cli.d.ts","package/dist/cli.js","package/dist/contract/envelope.d.ts","package/dist/contract/envelope.js","package/dist/contract/exit-codes.d.ts","package/dist/contract/exit-codes.js","package/dist/contract/index.d.ts","package/dist/contract/index.js","package/dist/contract/output-mode.d.ts","package/dist/contract/output-mode.js","package/dist/index.d.ts","package/dist/index.js","package/dist/installer/install.d.ts","package/dist/installer/install.js","package/dist/installer/package-manager.d.ts","package/dist/installer/package-manager.js","package/dist/launcher/presence.d.ts","package/dist/launcher/presence.js","package/dist/modules/known-modules.d.ts","package/dist/modules/known-modules.js","package/package.json"];const g=[...m].sort(),x=[...exp].sort();if(g.length!==x.length||g.some((v,i)=>v!==x[i])){console.error("member set is not the expected package files");process.exit(1)}const p=await pacote.manifest("file:"+path.resolve(a[0]),{fullMetadata:true,fullReadJson:true,cache:path.join(path.dirname(a[2]),"npmcache")});fs.writeFileSync(a[3],JSON.stringify(p));})().catch(e=>{console.error(e&&e.message||e);process.exit(1)});' -- "$tarball" "$npmroot" "$members" "$manifest" ) || { echo "::error::node-tar, pacote or the member-set check refused the tarball; refusing. Nothing was staged."; exit 1; }
+          ( cd "$work" && /usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "$node" -e 'const fs=require("fs"),path=require("path");const a=process.argv.slice(1);if(!path.isAbsolute(a[0])||!path.isAbsolute(a[1])){console.error("the tarball and npm root must be absolute paths");process.exit(1)}const tar=require(path.join(a[1],"node_modules/tar"));const pacote=require(path.join(a[1],"node_modules/pacote"));(async()=>{const m=[];await tar.t({file:a[0],strict:true,onentry:e=>m.push(e.path)});fs.writeFileSync(a[2],m.map(y=>y+"\n").join(""));const exp=["package/LICENSE","package/README.md","package/bin/opum.cjs","package/dist/cli.d.ts","package/dist/cli.js","package/dist/contract/envelope.d.ts","package/dist/contract/envelope.js","package/dist/contract/exit-codes.d.ts","package/dist/contract/exit-codes.js","package/dist/contract/index.d.ts","package/dist/contract/index.js","package/dist/contract/output-mode.d.ts","package/dist/contract/output-mode.js","package/dist/index.d.ts","package/dist/index.js","package/dist/installer/install.d.ts","package/dist/installer/install.js","package/dist/installer/package-manager.d.ts","package/dist/installer/package-manager.js","package/dist/launcher/presence.d.ts","package/dist/launcher/presence.js","package/dist/modules/known-modules.d.ts","package/dist/modules/known-modules.js","package/package.json"];const g=[...m].sort(),x=[...exp].sort();if(g.length!==x.length||g.some((v,i)=>v!==x[i])){console.error("member set is not the expected package files");process.exit(1)}const p=await pacote.manifest("file:"+path.resolve(a[0]),{fullMetadata:true,fullReadJson:true,cache:path.join(path.dirname(a[2]),"npmcache")});fs.writeFileSync(a[3],JSON.stringify(p));})().catch(e=>{console.error(e&&e.message||e);process.exit(1)});' -- "$tarball" "$npmroot" "$members" "$manifest" ) || { echo "::error::node-tar, pacote or the member-set check refused the tarball; refusing. Nothing was staged."; exit 1; }
           gnu="$(/usr/bin/tar -tzf "$tarball")" || { echo "::error::GNU tar could not read the tarball; refusing. Nothing was staged."; exit 1; }
           [ "$gnu" = "$(<"$members")" ] || { echo "::error::node-tar and GNU tar read different members from the tarball; refusing. Nothing was staged."; exit 1; }
           /usr/bin/jq -e --arg v "$VERSION" '(.name=="@opum-ai/core") and (.version==$v) and (.publishConfig=={"access":"public"}) and (has("tag")|not)' "$manifest" > /dev/null || { echo "::error::the manifest pacote reads is not the release copy (name, version, publishConfig exactly {access: public}, no top-level tag); refusing. Nothing was staged."; exit 1; }
@@ -437,13 +463,32 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          npmroot="$bin/../lib/node_modules/npm"
+          [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
+          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
+          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
+          [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          rc=0
+          out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
+          [ "$out" = "Only in $npmroot/node_modules: .bin" ] || { echo "::error::the installed toolchain tree differs from the verified 12.2.3 tarball's contents beyond npm's bin links; refusing. Nothing was staged."; exit 1; }
+          badbin="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 ! -type l)" || { echo "::error::could not inspect npm's bin directory; refusing. Nothing was staged."; exit 1; }
+          [ -z "$badbin" ] || { echo "::error::npm's bin directory holds an entry that is not a symlink; refusing. Nothing was staged."; exit 1; }
+          binlinks="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 -maxdepth 1 -exec /usr/bin/basename {} \; | /usr/bin/sort | /usr/bin/tr '\n' ' ')" || { echo "::error::could not list npm's bin links; refusing. Nothing was staged."; exit 1; }
+          [ "$binlinks" = "arborist cssesc installed-package-contents node-gyp node-which nopt pacote qrcode-terminal semver " ] || { echo "::error::npm's bin links are not exactly the expected nine; refusing. Nothing was staged."; exit 1; }
+          for link in "$npmroot"/node_modules/.bin/*; do case "$(/usr/bin/readlink -f "$link")" in "$npmroot"/node_modules/*) ;; *) echo "::error::an npm bin link escapes the installed npm tree; refusing. Nothing was staged."; exit 1 ;; esac; done
+          rm -rf "$proof"
           clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
           [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
           [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
           globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
-          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$npmroot/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
       - name: Require the stage-only token, then skip-check -- refuse to restage an unapproved version
         shell: bash
         env:
@@ -470,13 +515,32 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          npmroot="$bin/../lib/node_modules/npm"
+          [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
+          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
+          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
+          [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          rc=0
+          out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
+          [ "$out" = "Only in $npmroot/node_modules: .bin" ] || { echo "::error::the installed toolchain tree differs from the verified 12.2.3 tarball's contents beyond npm's bin links; refusing. Nothing was staged."; exit 1; }
+          badbin="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 ! -type l)" || { echo "::error::could not inspect npm's bin directory; refusing. Nothing was staged."; exit 1; }
+          [ -z "$badbin" ] || { echo "::error::npm's bin directory holds an entry that is not a symlink; refusing. Nothing was staged."; exit 1; }
+          binlinks="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 -maxdepth 1 -exec /usr/bin/basename {} \; | /usr/bin/sort | /usr/bin/tr '\n' ' ')" || { echo "::error::could not list npm's bin links; refusing. Nothing was staged."; exit 1; }
+          [ "$binlinks" = "arborist cssesc installed-package-contents node-gyp node-which nopt pacote qrcode-terminal semver " ] || { echo "::error::npm's bin links are not exactly the expected nine; refusing. Nothing was staged."; exit 1; }
+          for link in "$npmroot"/node_modules/.bin/*; do case "$(/usr/bin/readlink -f "$link")" in "$npmroot"/node_modules/*) ;; *) echo "::error::an npm bin link escapes the installed npm tree; refusing. Nothing was staged."; exit 1 ;; esac; done
+          rm -rf "$proof"
           clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
           [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
           [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
           globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
-          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$npmroot/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
           token="$(printf '%s' "${NODE_AUTH_TOKEN:-}" | /usr/bin/tr -d '[:space:]')"
           case "$token" in
             ""|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)
@@ -512,19 +576,32 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
+          npmroot="$bin/../lib/node_modules/npm"
+          [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
+          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
+          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
+          [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          rc=0
+          out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
+          [ "$out" = "Only in $npmroot/node_modules: .bin" ] || { echo "::error::the installed toolchain tree differs from the verified 12.2.3 tarball's contents beyond npm's bin links; refusing. Nothing was staged."; exit 1; }
+          badbin="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 ! -type l)" || { echo "::error::could not inspect npm's bin directory; refusing. Nothing was staged."; exit 1; }
+          [ -z "$badbin" ] || { echo "::error::npm's bin directory holds an entry that is not a symlink; refusing. Nothing was staged."; exit 1; }
+          binlinks="$(/usr/bin/find "$npmroot/node_modules/.bin" -mindepth 1 -maxdepth 1 -exec /usr/bin/basename {} \; | /usr/bin/sort | /usr/bin/tr '\n' ' ')" || { echo "::error::could not list npm's bin links; refusing. Nothing was staged."; exit 1; }
+          [ "$binlinks" = "arborist cssesc installed-package-contents node-gyp node-which nopt pacote qrcode-terminal semver " ] || { echo "::error::npm's bin links are not exactly the expected nine; refusing. Nothing was staged."; exit 1; }
+          for link in "$npmroot"/node_modules/.bin/*; do case "$(/usr/bin/readlink -f "$link")" in "$npmroot"/node_modules/*) ;; *) echo "::error::an npm bin link escapes the installed npm tree; refusing. Nothing was staged."; exit 1 ;; esac; done
+          rm -rf "$proof"
           clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
           [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
           [ "${NPM_CONFIG_USERCONFIG:-}" = "$RUNNER_TEMP/.npmrc" ] && [ "$("${clean[@]}" "$npm" config get userconfig)" = "$RUNNER_TEMP/.npmrc" ] || { echo "::error::the npm userconfig is not setup-node's file; refusing. Nothing was staged."; exit 1; }
           expected="$(printf '%s\n%s\n%s' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' 'registry=https://registry.npmjs.org/' 'always-auth=false')"
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
           globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
-          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$bin/../lib/node_modules/npm/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
-          got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
-          [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
-          /usr/bin/diff -r "$proof/package" "$bin/../lib/node_modules/npm" > /dev/null || { echo "::error::the installed toolchain tree is not the verified 12.2.3 tarball's contents; refusing. Nothing was staged."; exit 1; }
-          rm -rf "$proof"
+          [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$npmroot/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
           tarball="dl/opum-ai-core-${VERSION}.tgz"
           got="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$tarball" | /usr/bin/openssl base64 -A)"
           [[ "$got" == "$SHA512" ]] || { echo "::error::the tarball bytes changed since verification (sha512 mismatch immediately before publish); refusing. Nothing was staged."; exit 1; }

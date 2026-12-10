@@ -34,48 +34,8 @@ const idx = (prefix: string) => steps.findIndex((s) => String(s.name ?? "").star
 const PRE = idx("Preflight");
 const REG = "--registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/";
 
-// --- the guard, run for real under bash with a fake npm ------------------------------------
-const SETUP_NODE_NPMRC = "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\nregistry=https://registry.npmjs.org/\nalways-auth=false";
-const REAL_NPM = spawnSync("bash", ["-c", "command -v npm"], { encoding: "utf8" }).stdout.trim();
-const REAL_NODE = spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
-const FAKE_NPM = `#!/bin/sh
-case "$1 $2 $3" in
-  "config get userconfig") echo "\${FAKE_USERCONFIG:-$RUNNER_TEMP/.npmrc}"; exit 0;;
-  "config get globalconfig") echo "\${FAKE_GLOBALCONFIG:-$RUNNER_TEMP/g/etc/npmrc}"; exit 0;;
-esac
-if [ "$1 $2" = "prefix -g" ]; then echo "$RUNNER_TEMP/g"; exit 0; fi
-exit 1
-`;
-type Setup = { real?: boolean; env?: Record<string, string>; before?: (dir: string, temp: string) => void; npmrc?: string; elsewhere?: "npm" | "node" };
-/** A runner as the guard expects: npm and node under $RUNNER_TOOL_CACHE/node, setup-node's .npmrc in RUNNER_TEMP, a clean checkout as cwd. */
-function guard({ real = false, env = {}, before = () => {}, npmrc = SETUP_NODE_NPMRC, elsewhere }: Setup = {}) {
-  const dir = tmp();
-  const temp = join(dir, "runner-temp");
-  const cache = join(dir, "toolcache");
-  const bin = join(cache, "node", "22.0.0", "x64", "bin");
-  const other = join(dir, "other-bin");
-  mkdirSync(temp);
-  mkdirSync(bin, { recursive: true });
-  mkdirSync(other);
-  mkdirSync(join(dir, "checkout"));
-  writeFileSync(join(temp, ".npmrc"), npmrc);
-  const put = (where: string, name: string) => {
-    if (name === "npm" && real) symlinkSync(REAL_NPM, join(where, "npm"));
-    else if (name === "npm") {
-      writeFileSync(join(where, "npm"), FAKE_NPM);
-      chmodSync(join(where, "npm"), 0o755);
-    } else symlinkSync(REAL_NODE, join(where, "node"));
-  };
-  for (const name of ["npm", "node"]) put(elsewhere === name ? other : bin, name);
-  before(join(dir, "checkout"), temp);
-  const PATH = `${elsewhere ? other + ":" : ""}${bin}:${process.env.PATH ?? ""}`;
-  const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", GUARD_RUN], {
-    encoding: "utf8",
-    cwd: join(dir, "checkout"),
-    env: { PATH, HOME: temp, RUNNER_TEMP: temp, RUNNER_TOOL_CACHE: cache, NPM_CONFIG_USERCONFIG: join(temp, ".npmrc"), ...(real ? { NPM_CONFIG_PREFIX: join(temp, "g") } : {}), ...env },
-  });
-  return { dir, result };
-}
+// --- the guard helper was dead code and linked host binaries; deleted (NB4). The guard is exercised
+// for real in test/ocore24-credential-job.test.ts, which copies its runtimes and installs a temp toolchain.
 
 // --- the environment-policy preflight ----------------------------------------------------------
 const policy = () => ({ name: "npm-release", deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } });
