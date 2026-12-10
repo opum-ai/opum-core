@@ -293,10 +293,13 @@ test("the validation/drift pair at a code other than 6 is refused", () => {
 });
 
 test("an out-of-band code above the band is refused", () => {
-  expect(findViolations({ usage: 9 }, { usage: 9 })).toContainEqual({
+  // 8, not 9: the band's upper edge is 7, so 8 must already be refused. A test
+  // using 9 lets `FROZEN_MAX = 8`, `code > FROZEN_MAX + 1` and `code >= 9` all
+  // survive; 8 pins the edge exactly.
+  expect(findViolations({ usage: 8 }, { usage: 8 })).toContainEqual({
     kind: "out_of_band",
     key: "usage",
-    code: 9,
+    code: 8,
   });
 });
 
