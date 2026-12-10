@@ -192,8 +192,8 @@ test("the publish job is clean armed and, with the refusal removed, clean unarme
   expect(workflowProblems(removed).join("\n")).toMatch(/first step/);
   // Refusal removed AND G3 and a finalize peel present: the unarmed scan accepts.
   const onRoute =
-    removed.replace("      - name: Require the stage-only token", "      - name: G3\n        shell: bash\n        run: node scripts/verify-attestation.mjs\n      - name: Require the stage-only token") +
-    "\n  finalize:\n    needs: publish\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - name: tag\n        shell: bash\n        run: |\n          git tag v\n          test \"$(git rev-parse v^{commit})\" = \"$PROVEN\"\n";
+    removed +
+    "\n  finalize:\n    needs: publish\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - name: G3\n        shell: bash\n        run: node scripts/verify-attestation.mjs\n      - name: tag\n        shell: bash\n        run: |\n          git tag v\n          test \"$(git rev-parse v^{commit})\" = \"$PROVEN\"\n";
   expect(workflowProblems(onRoute, { armed: false })).toEqual([]);
   expect(workflowProblems(onRoute.replace("git tag v", "true"), { armed: false }).join("\n")).toMatch(/finalize/);
   expect(workflowProblems(onRoute.replace("verify-attestation.mjs", "x.mjs"), { armed: false }).join("\n")).toMatch(/verify-attestation/);
