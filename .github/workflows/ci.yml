@@ -106,6 +106,9 @@ jobs:
       - name: check the packed file list
         run: node scripts/check-package.mjs
         shell: bash
+      - name: smoke the packed bytes under Node only
+        run: node scripts/smoke-packed.mjs
+        shell: bash
 
   tracker:
     name: Tracker integrity
