@@ -296,11 +296,10 @@ test("the release scripts refuse a missing argument or flag, and each refusal si
       cwd: root,
       env: { PATH: process.env.PATH ?? "", ...env },
     });
-  // check-package --release with no value (and the dev mode as the clean control).
+  // check-package --release with no value. (Its clean control is the package-content CI job; it needs a build, which `bun test` runs before.)
   const noValue = node(["scripts/check-package.mjs", "--release"]);
   expect(noValue.status).not.toBe(0);
   expect(noValue.stderr).toContain("--release needs a version");
-  expect(node(["scripts/check-package.mjs"]).status).toBe(0);
   // prepare-release-manifest with no version refuses before it writes anything.
   const before = readFileSync(join(root, "package.json"), "utf8");
   const noVersion = node(["scripts/prepare-release-manifest.mjs"]);
