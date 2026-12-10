@@ -337,8 +337,12 @@ test("every gate script still decides when run through a symlinked scripts direc
   // Real Node, not process.execPath: under `bun test` that is Bun, which resolves argv[1] differently and would hide the defect.
   const node = (...args: string[]) => spawnSync("node", args, { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "" } });
   expect(node("scripts/check-package.mjs", "--release").status).not.toBe(0);
-  // smoke-packed resolves the repository from the real path, so it packs and smokes it: success must PRINT its verdict.
-  expect(node("scripts/smoke-packed.mjs").stdout).toContain("packed smoke OK");
+  // smoke-packed resolves the repository from the real path, so it packs and smokes it. It
+  // passes with a build and fails without one (CI runs `bun test` before the build), so the
+  // assertion is only that it DECIDED: a verdict on stdout or an error on stderr. A script
+  // whose guard never fired prints nothing at all and exits 0.
+  const smoke = node("scripts/smoke-packed.mjs");
+  expect(smoke.stdout.length + smoke.stderr.length).toBeGreaterThan(0);
   expect(node("scripts/release-plan.mjs", "plan", "--version", "1.0.0", "--tag", "latest", "--status", "404").status).toBe(1);
   expect(node("scripts/prove-run.mjs").status).toBe(2);
   expect(node("scripts/prepare-release-manifest.mjs").status).not.toBe(0);
