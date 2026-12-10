@@ -29,6 +29,76 @@ export const TOKEN_RUN =
   "token=\"$(printf '%s' \"${NODE_AUTH_TOKEN:-}\" | tr -d '[:space:]')\"\ncase \"$token\" in\n  \"\"|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)\n    echo \"::error::the npm-release environment's NPM_STAGE_TOKEN secret is empty or a placeholder. Nothing was staged.\"\n    exit 1 ;;\nesac\necho \"the stage-only token is present (${#token} characters; the value is never printed)\"\nnpm stage list @opum-ai/core --json > staged.json\nenv -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version \"$VERSION\"\n";
 export const STAGE_RUN =
   'npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG"';
+/**
+ * N1 and N3 (OCORE-20a): the publish job's live steps after step 0, in order, each pinned whole.
+ * A uses step is pinned by exact equality of its `with:` (so a registry-url, scope, mirror,
+ * repository, run-id or github-token key cannot be added) and a run step by its exact run text,
+ * so a substring refusal cannot be dodged by building a name in pieces. Keys are an exact set too.
+ */
+export const PUBLISH_BODY: Array<{ uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string> }> = [
+  { run: "safe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\n[[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo \"::error::the gate's proven_sha $(safe \"$PROVEN\") is empty or not 40 hex characters\"; exit 1; }\n[[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo \"::error::the package job's tarball_sha512 $(safe \"$SHA512\") is empty or malformed\"; exit 1; }\n[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]] || { echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"; exit 1; }\n[[ $TAG == release-candidate || $TAG == latest ]] || { echo \"::error::tag $(safe \"$TAG\") is not release-candidate or latest\"; exit 1; }\n" },
+  { uses: "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", with: {"ref": PROVEN_EXPR, "persist-credentials": false} },
+  { run: "test \"$(git rev-parse HEAD)\" = \"$PROVEN\"" },
+  { uses: "actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444", with: {"node-version": 22, "registry-url": "https://registry.npmjs.org"} },
+  { run: "npm install -g npm@12.2.3 --ignore-scripts" },
+  { run: "node scripts/assert-npm-stage.mjs" },
+  { uses: "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", with: {"name": "opum-core-release-tarball", "path": "dl"} },
+  { run: "node scripts/release-plan.mjs inputs --version \"$VERSION\" --tag \"$TAG\" --proven-sha \"$PROVEN\" --sha512 \"$SHA512\"\ntarball=\"dl/opum-ai-core-${VERSION}.tgz\"\n[[ \"$(find dl -name '*.tgz' | wc -l | tr -d ' ')\" == 1 && -f \"$tarball\" ]] || { echo \"::error::dl must hold exactly opum-ai-core-${VERSION}.tgz\"; exit 1; }\ngot=\"sha512-$(openssl dgst -sha512 -binary \"$tarball\" | openssl base64 -A)\"\n[[ \"$got\" == \"$SHA512\" ]] || { echo \"::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)\"; exit 1; }\ntar -xzOf \"$tarball\" package/package.json > manifest.json\nnode scripts/release-plan.mjs tarball --manifest manifest.json --version \"$VERSION\"\n" },
+  { run: "status=\"$(curl -sS -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')\"\nnode scripts/release-plan.mjs plan --version \"$VERSION\" --tag \"$TAG\" --status \"$status\" --dist-tags dist-tags.json\n" },
+  { run: TOKEN_RUN, env: { NODE_AUTH_TOKEN: STAGE_SECRET } },
+  { run: STAGE_RUN, env: { NODE_AUTH_TOKEN: STAGE_SECRET } },
+];
+/** N2: the four publish env values, exactly. */
+export const PUBLISH_ENV: Record<string, string> = {
+  PROVEN: PROVEN_EXPR,
+  SHA512: "${{ needs.package.outputs.tarball_sha512 }}",
+  TAG: "${{ inputs.tag }}",
+  VERSION: "${{ inputs.version }}",
+};
+const canon = (value: unknown): string =>
+  JSON.stringify(value, (_k, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
+
+/**
+ * Duplicate mapping keys, merge keys and anchors or aliases in the raw text. Bun.YAML keeps the
+ * LAST of two equal keys silently, so a second `publish:` or `steps:` would replace the reviewed
+ * one; the parsed document cannot see it, so this reads the lines. Block scalars are skipped.
+ */
+export function yamlKeyProblems(source: string): string[] {
+  const problems: string[] = [];
+  const frames: Array<{ col: number; keys: Set<string> }> = [];
+  let block = -1;
+  source.split("\n").forEach((raw, n) => {
+    const line = raw.replace(/\s+$/, "");
+    const indent = line.length - line.trimStart().length;
+    if (block >= 0) {
+      if (line === "" || indent > block) return;
+      block = -1;
+    }
+    if (/^\s*(#|$)/.test(line)) return;
+    let col = indent;
+    let rest = line.trimStart();
+    let fresh = false;
+    while (rest.startsWith("- ")) {
+      col += 2;
+      rest = rest.slice(2).trimStart();
+      fresh = true;
+    }
+    if (/(^|[:\s])[&*][\w-]+/.test(rest.replace(/\$\{\{.*?\}\}/g, "").replace(/(["']).*?\1/g, ""))) problems.push(`line ${n + 1}: a YAML anchor or alias`);
+    const key = /^("[^"]*"|'[^']*'|[^\s#'"][^:]*?):(\s|$)/.exec(rest)?.[1];
+    if (key === undefined) return;
+    if (key === "<<") problems.push(`line ${n + 1}: a << merge key`);
+    while (frames.length && frames[frames.length - 1]!.col > col) frames.pop();
+    if (fresh || frames.length === 0 || frames[frames.length - 1]!.col < col) {
+      while (fresh && frames.length && frames[frames.length - 1]!.col >= col) frames.pop();
+      frames.push({ col, keys: new Set() });
+    }
+    const top = frames[frames.length - 1]!;
+    if (top.keys.has(key)) problems.push(`line ${n + 1}: duplicate key ${key}`);
+    top.keys.add(key);
+    if (/:\s*[|>][+-]?\d*\s*$/.test(rest)) block = col;
+  });
+  return problems;
+}
 const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
 
 /**
@@ -37,7 +107,7 @@ const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
  * removes it, and the scan must still pass over the job that remains.
  */
 export function workflowProblems(source: string, { armed = true } = {}): string[] {
-  const problems: string[] = [];
+  const problems: string[] = yamlKeyProblems(source);
   const doc = Bun.YAML.parse(source) as {
     on: Record<string, unknown>;
     permissions: Record<string, string>;
@@ -151,7 +221,8 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   if (job === undefined) return [...problems, "there is no publish job"];
   const steps: Step[] = job.steps ?? [];
   const needs = [job.needs].flat();
-  if (!(needs.includes("gate") && needs.includes("package"))) problems.push("the publish job does not need gate and package");
+  if (needs.slice().sort().join() !== "gate,package") problems.push("the publish job does not need exactly gate and package");
+  if (canon(job.env) !== canon(PUBLISH_ENV)) problems.push("the publish job env values are not exactly the pinned expressions");
   const first = armed ? 0 : -1;
   if (armed) {
     if (steps[0]?.uses !== undefined || runOf(steps[0]) !== REFUSAL_RUN)
@@ -165,6 +236,20 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
       problems.push("the refusal is gone but there is no finalize job that creates the tag and asserts its peeled commit (OCORE-20)");
   }
   const body = steps.slice(first + 1);
+  if (body.length !== PUBLISH_BODY.length) problems.push(`the publish job has ${body.length} live steps after step 0, expected exactly ${PUBLISH_BODY.length}`);
+  body.forEach((step, i) => {
+    const want = PUBLISH_BODY[i];
+    if (want === undefined) return;
+    const wantKeys = want.uses ? ["uses", "with"] : ["name", "shell", "run", ...(want.env ? ["env"] : [])];
+    if (Object.keys(step).sort().join() !== wantKeys.sort().join()) problems.push(`publish step ${i + 1} keys [${Object.keys(step)}] are not exactly [${wantKeys}]`);
+    if (want.uses !== undefined) {
+      if (String(step.uses).split(" ")[0] !== want.uses) problems.push(`publish step ${i + 1} is not ${want.uses}`);
+      if (canon(step.with) !== canon(want.with)) problems.push(`publish step ${i + 1} (${want.uses.split("@")[0]}) with: is not exactly its pinned keys and values`);
+    } else {
+      if (runOf(step) !== want.run) problems.push(`publish step ${i + 1} run text is not byte for byte its pinned text`);
+      if (want.env && canon(step.env) !== canon(want.env)) problems.push(`publish step ${i + 1} env is not exactly its pinned env`);
+    }
+  });
   const at = (pred: (s: Step) => boolean) => body.findIndex(pred);
   const runAt = (needle: string) => at((s) => runOf(s).includes(needle));
   if (!/PROVEN/.test(runOf(body[0])) || !/SHA512/.test(runOf(body[0])))
