@@ -421,30 +421,38 @@ if (a[0] === "stage" && a[1] === "list") { const b = ov("staged.json"); process.
 if (a[0] === "stage" && a[1] === "publish") process.exit(0);
 process.exit(9);
 `;
-type Setup = { env?: Record<string, string>; before?: (ctx: { dir: string; bin: string; temp: string; cwd: string; fixture: string }) => void; npmrc?: string; elsewhere?: "npm" | "node"; cwdFiles?: Record<string, string> };
+type Setup = { env?: Record<string, string>; before?: (ctx: { dir: string; bin: string; realBin: string; temp: string; cwd: string; fixture: string }) => void; npmrc?: string; elsewhere?: "npm" | "node"; cwdFiles?: Record<string, string>; physicalBin?: boolean };
 /** A runner as the credential job expects: npm and node under $RUNNER_TOOL_CACHE/node, setup-node's .npmrc in RUNNER_TEMP, an EMPTY workspace as cwd. */
-function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_NPMRC, elsewhere }: Setup = {}) {
+function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_NPMRC, elsewhere, physicalBin }: Setup = {}) {
   const dir = tmp();
   const temp = join(dir, "runner-temp");
   const cache = join(dir, "toolcache");
   const bin = join(cache, "node", "22.0.0", "x64", "bin");
+  // physicalBin: the toolcache lives elsewhere and $bin is a SYMLINK to it, so the lexical "$bin/.."
+  // and the physical parent differ. The guard must prove the physical tree and every step must load
+  // from the proven root, never from node's textual path.resolve of "$bin/..".
+  const realBin = physicalBin ? join(dir, "elsewhere", "bin") : bin;
   const other = join(dir, "other-bin");
   const cwd = join(dir, "workspace");
-  for (const path of [temp, bin, other, cwd]) mkdirSync(path, { recursive: true });
+  for (const path of [temp, realBin, other, cwd]) mkdirSync(path, { recursive: true });
   writeFileSync(join(temp, ".npmrc"), npmrc, { flag: "wx" });
-  const npmroot = join(bin, "..", "lib", "node_modules", "npm");
+  const npmroot = join(realBin, "..", "lib", "node_modules", "npm");
   const npmbin = join(npmroot, "bin");
   const npmCli = join(npmbin, "npm-cli.js");
   // The fake npm's helper files and its call log live here, beside the toolcache node and OUTSIDE $npmroot (see FAKE_NPM).
-  const fixture = resolve(bin, "..", "lib", "ocore24-fixture");
+  const fixture = resolve(realBin, "..", "lib", "ocore24-fixture");
   mkdirSync(fixture, { recursive: true });
-  installToolchain(temp, bin, fakeToolchainBytes());
-  for (const [where, name] of [[elsewhere === "npm" ? other : bin, "npm"], [elsewhere === "node" ? other : bin, "node"]] as const) {
+  installToolchain(temp, realBin, fakeToolchainBytes());
+  for (const [where, name] of [[elsewhere === "npm" ? other : realBin, "npm"], [elsewhere === "node" ? other : realBin, "node"]] as const) {
     if (name === "npm") symlinkSync(npmCli, join(where, "npm"));
     else linkSync(NODE_COPY, join(where, "node"));
   }
+  if (physicalBin) {
+    mkdirSync(join(cache, "node", "22.0.0", "x64"), { recursive: true });
+    symlinkSync(realBin, bin);
+  }
   // the fake npm lives at the installed npm root; the toolcache bin holds a symlink to its npm-cli.js, as a real install does
-  before({ dir, bin, temp, cwd, fixture });
+  before({ dir, bin, realBin, temp, cwd, fixture });
   const PATH = `${elsewhere ? other + ":" : ""}${bin}:${process.env.PATH ?? ""}`;
   const result = spawnSync("bash", [...BASH, run], {
     encoding: "utf8",
@@ -694,6 +702,33 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(nodeWrong.result.status, "NODETAR wrong node").toBe(1);
   expect(nodeWrong.result.stdout).toContain("sha256 mismatch");
   expect(existsSync(join(nodeWrong.temp, "ocore24-work", "manifest.json")), "NODETAR wrong node: the node script never ran").toBe(false);
+});
+
+test("the node-tar step loads only from the proven npm root when the toolcache bin is a symlink", async () => {
+  // opum-doc required change: the node-tar step once reassigned npmroot="$bin/../lib/node_modules/npm",
+  // and node's textual path.resolve of that string collapses "$bin/.." WITHOUT following the symlink —
+  // a different tree from the one the guard proved with readlink -f. The step must use the proven root.
+  const npmTgz = await ensureRealNpmTgz();
+  const bytes = releaseTarballBytes();
+  const physical = runner(withNodePin(NODETAR_RUN), {
+    physicalBin: true,
+    before: ({ dir, realBin, temp, cwd }) => {
+      // install at the PHYSICAL bin: node:path.join normalizes ".." textually, so a path built from the
+      // symlink would land at the lexical location, which is exactly the decoy the step must not load.
+      installToolchain(temp, realBin, npmTgz);
+      // a decoy exactly where node's textual "$bin/.." would land: loading it is the defect.
+      const decoy = join(dir, "toolcache", "node", "22.0.0", "x64", "lib", "node_modules", "npm");
+      for (const name of ["tar", "pacote"]) {
+        mkdirSync(join(decoy, "node_modules", name), { recursive: true });
+        writeFileSync(join(decoy, "node_modules", name, "index.js"), `throw new Error("decoy-loaded: ${name} from the lexical npmroot");`);
+      }
+      writeFileSync(join(decoy, "package.json"), '{"name":"decoy"}');
+      mkdirSync(join(cwd, "dl"), { recursive: true });
+      writeFileSync(join(cwd, "dl/opum-ai-core-1.0.0-rc.1.tgz"), bytes);
+    },
+  });
+  expect(physical.result.status, out(physical)).toBe(0);
+  expect(physical.result.stdout, "never loads from the lexical npmroot").not.toContain("decoy-loaded");
 });
 
 test("BN1: TOOLCHAIN_PROOF is green on a real npm install and refuses an altered file, a non-symlink bin link or a symlink substituted for a file", async () => {

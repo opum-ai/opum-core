@@ -50,6 +50,8 @@ test("the guard is reached through every import style the suites use: named, nam
   // namespace import
   expect(() => fsNamespace.symlinkSync(realNode, join(dir, "ns-node"))).toThrow(/fixture guard/);
   expect(() => fsNamespace.linkSync(realNode, join(dir, "ns-hard"))).toThrow(/fixture guard/);
+  // the callback form of fs.symlink
+  expect(() => fsNamespace.symlink(realNode, join(dir, "cb-node"), () => {})).toThrow(/fixture guard/);
   // fs.promises
   await expect(fsPromises.symlink(realNode, join(dir, "p-node"))).rejects.toThrow(/fixture guard/);
   await expect(fsPromises.link(realNode, join(dir, "p-hard"))).rejects.toThrow(/fixture guard/);

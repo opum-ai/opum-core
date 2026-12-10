@@ -434,7 +434,6 @@ jobs:
           [ "$(<"$RUNNER_TEMP/.npmrc")" = "$expected" ] || { echo "::error::the npm userconfig is not exactly setup-node's content; refusing. Nothing was staged."; exit 1; }
           globalconfig="$("${clean[@]}" "$npm" config get globalconfig)"
           [ "$globalconfig" = "$("${clean[@]}" "$npm" prefix -g)/etc/npmrc" ] && [ ! -e "$globalconfig" ] && [ ! -e "$npmroot/npmrc" ] || { echo "::error::an npm globalconfig or builtin npmrc is in effect; refusing. Nothing was staged."; exit 1; }
-          npmroot="$bin/../lib/node_modules/npm"
           tarball="$PWD/dl/opum-ai-core-${VERSION}.tgz"
           work="$RUNNER_TEMP/ocore24-work"
           rm -rf "$work"
