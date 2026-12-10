@@ -32,45 +32,54 @@ function tempRoot(): string {
   return dir;
 }
 
-test("the script removes its own project's dist, not the cwd's", () => {
-  const tmp = tempRoot();
-  const proj = join(tmp, "proj");
-  const elsewhere = join(tmp, "elsewhere");
-  mkdirSync(join(proj, "scripts"), { recursive: true });
-  mkdirSync(join(proj, "dist", "stale"), { recursive: true });
-  mkdirSync(join(proj, "src"), { recursive: true });
-  mkdirSync(join(elsewhere, "dist"), { recursive: true });
-  copyFileSync(
-    join(root, "scripts", "clean-dist.mjs"),
-    join(proj, "scripts", "clean-dist.mjs"),
-  );
-  copyFileSync(
-    join(root, "scripts", "is-main.mjs"),
-    join(proj, "scripts", "is-main.mjs"),
-  );
-  writeFileSync(
-    join(proj, "package.json"),
-    JSON.stringify({ name: "@opum-ai/core" }),
-  );
-  writeFileSync(
-    join(proj, "dist", "stale", "from-another-branch.js"),
-    "module.exports = 1;\n",
-  );
-  writeFileSync(join(proj, "src", "index.ts"), "export {};\n");
-  writeFileSync(join(elsewhere, "dist", "keep.js"), "module.exports = 2;\n");
+// OCORE-35: `package.json` runs the build with `node`, so prove the CLI path
+// under node from PATH rather than only under process.execPath, which is Bun
+// under `bun test`. Bun runs the same case as well when this is Bun.
+const runtimes: Array<[string, string]> = [["node", "node"]];
+if ((process.versions as { bun?: string }).bun)
+  runtimes.push(["bun", process.execPath]);
 
-  const result = spawnSync(
-    process.execPath,
-    [join(proj, "scripts", "clean-dist.mjs")],
-    { cwd: elsewhere, encoding: "utf8" },
-  );
+for (const [label, runtime] of runtimes) {
+  test(`the script removes its own project's dist, not the cwd's (under ${label})`, () => {
+    const tmp = tempRoot();
+    const proj = join(tmp, "proj");
+    const elsewhere = join(tmp, "elsewhere");
+    mkdirSync(join(proj, "scripts"), { recursive: true });
+    mkdirSync(join(proj, "dist", "stale"), { recursive: true });
+    mkdirSync(join(proj, "src"), { recursive: true });
+    mkdirSync(join(elsewhere, "dist"), { recursive: true });
+    copyFileSync(
+      join(root, "scripts", "clean-dist.mjs"),
+      join(proj, "scripts", "clean-dist.mjs"),
+    );
+    copyFileSync(
+      join(root, "scripts", "is-main.mjs"),
+      join(proj, "scripts", "is-main.mjs"),
+    );
+    writeFileSync(
+      join(proj, "package.json"),
+      JSON.stringify({ name: "@opum-ai/core" }),
+    );
+    writeFileSync(
+      join(proj, "dist", "stale", "from-another-branch.js"),
+      "module.exports = 1;\n",
+    );
+    writeFileSync(join(proj, "src", "index.ts"), "export {};\n");
+    writeFileSync(join(elsewhere, "dist", "keep.js"), "module.exports = 2;\n");
 
-  expect(result.status, result.stderr).toBe(0);
-  expect(existsSync(join(proj, "dist"))).toBe(false);
-  // positive controls: the source tree and the decoy cwd are untouched
-  expect(existsSync(join(proj, "src", "index.ts"))).toBe(true);
-  expect(existsSync(join(elsewhere, "dist", "keep.js"))).toBe(true);
-});
+    const result = spawnSync(
+      runtime,
+      [join(proj, "scripts", "clean-dist.mjs")],
+      { cwd: elsewhere, encoding: "utf8" },
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(proj, "dist"))).toBe(false);
+    // positive controls: the source tree and the decoy cwd are untouched
+    expect(existsSync(join(proj, "src", "index.ts"))).toBe(true);
+    expect(existsSync(join(elsewhere, "dist", "keep.js"))).toBe(true);
+  });
+}
 
 test("the build script runs the cleaner before tsc", () => {
   const manifest = JSON.parse(

@@ -79,3 +79,33 @@ test("a root whose package.json names another package is refused", () => {
   expect(() => cleanBuildOutput(dir)).toThrow("@opum-ai/core");
   expect(existsSync(join(dir, "dist", "keep.js"))).toBe(true);
 });
+
+// OCORE-35: an unreadable manifest is refused, never silently treated as clean.
+const unusableManifests: ReadonlyArray<readonly [string, string]> = [
+  ["invalid JSON", "{"],
+  ["the literal null", "null"],
+  ["a non-string name", JSON.stringify({ name: 1 })],
+];
+
+for (const [label, contents] of unusableManifests) {
+  test(`a package.json holding ${label} is refused and its dist survives`, () => {
+    const dir = project();
+    writeFileSync(join(dir, "package.json"), contents);
+    mkdirSync(join(dir, "dist"));
+    writeFileSync(join(dir, "dist", "keep.js"), "module.exports = 1;\n");
+
+    expect(() => cleanBuildOutput(dir)).toThrow("@opum-ai/core");
+    expect(existsSync(join(dir, "dist", "keep.js"))).toBe(true);
+  });
+}
+
+test("a package.json that is a directory is refused and its dist survives", () => {
+  const dir = project();
+  rmSync(join(dir, "package.json"));
+  mkdirSync(join(dir, "package.json"));
+  mkdirSync(join(dir, "dist"));
+  writeFileSync(join(dir, "dist", "keep.js"), "module.exports = 1;\n");
+
+  expect(() => cleanBuildOutput(dir)).toThrow("@opum-ai/core");
+  expect(existsSync(join(dir, "dist", "keep.js"))).toBe(true);
+});
