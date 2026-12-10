@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -185,8 +185,12 @@ function runnerBin(dir: string, listBody: string, nodeBody?: string) {
   const realNode = spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
   writeFileSync(join(bin, "npm"), `#!/bin/sh\ncase "$1 $2 $3" in\n  "config get userconfig") echo "$RUNNER_TEMP/.npmrc"; exit 0;;\n  "config get globalconfig") echo "$RUNNER_TEMP/g/etc/npmrc"; exit 0;;\nesac\nif [ "$1 $2" = "prefix -g" ]; then echo "$RUNNER_TEMP/g"; exit 0; fi\n${listBody}\nexit 1\n`);
   chmodSync(join(bin, "npm"), 0o755);
-  if (nodeBody === undefined) symlinkSync(realNode, join(bin, "node"));
-  else {
+  // A COPY of the host node, never a symlink: a fixture that writes through a symlink to the host binary
+  // is how the fleet's node and bun were overwritten (ODOC-692). The preload fixture guard enforces this.
+  if (nodeBody === undefined) {
+    copyFileSync(realpathSync(realNode), join(bin, "node"), constants.COPYFILE_EXCL);
+    chmodSync(join(bin, "node"), 0o755);
+  } else {
     writeFileSync(join(bin, "node"), nodeBody);
     chmodSync(join(bin, "node"), 0o755);
   }

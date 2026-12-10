@@ -65,7 +65,7 @@ test("N4c: ci.yml carries a step that refuses a committed .npmrc, run red and gr
       mkdirSync(join(dir, file, ".."), { recursive: true });
       writeFileSync(join(dir, file), "registry=https://evil.example/\n");
     }
-    if (kind === "symlink") symlinkSync("/nonexistent-target", join(dir, "pkg/.npmrc"));
+    if (kind === "symlink") symlinkSync(join(dir, "pkg", "absent-target"), join(dir, "pkg/.npmrc"));
     if (kind === "dir") mkdirSync(join(dir, "pkg/.npmrc"));
     return spawnSync("bash", ["-eo", "pipefail", "-c", run], { cwd: dir, encoding: "utf8" });
   };

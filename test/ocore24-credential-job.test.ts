@@ -485,7 +485,7 @@ test("the guard accepts a clean runner and refuses each code-running variable, .
     ["a project root other than the workspace (an ancestor package.json)", { before: ({ fixture }) => writeFileSync(join(fixture, "prefix"), "/home/runner/work", { flag: "wx" }) }, "the npm project root is not the empty workspace"],
     ["NODE_OPTIONS set but empty", { env: { NODE_OPTIONS: "" } }],
     ["a .npmrc in the workspace", { before: ({ cwd }) => writeFileSync(join(cwd, ".npmrc"), "registry=https://evil.example/\n") }],
-    ["a dangling .npmrc symlink", { before: ({ cwd }) => symlinkSync("/nonexistent-target", join(cwd, ".npmrc")) }],
+    ["a dangling .npmrc symlink", { before: ({ cwd }) => symlinkSync(join(cwd, "absent-target"), join(cwd, ".npmrc")) }],
     ["a .npmrc directory", { before: ({ cwd }) => mkdirSync(join(cwd, ".npmrc")) }],
     ["a foreign NPM_CONFIG_USERCONFIG", { env: { NPM_CONFIG_USERCONFIG: "/tmp/other.npmrc" } }],
     ["npm reporting another userconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "userconfig"), "/home/runner/.npmrc", { flag: "wx" }) }, "the npm userconfig is not setup-node's file"],
