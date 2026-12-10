@@ -115,12 +115,15 @@ export const NODETAR_NODE_CALL = NODETAR_BODY.slice(NODE_CALL_AT, NODETAR_BODY.i
 export const NODETAR_RUN = GUARD_RUN + NODETAR_BODY;
 /** The one place `$node` is HASHED (not run) in the install step; removed before tokenising so hashing the pinned binary is allowed and any other `$node` is still refused. */
 /** The install step's node-hash check is now part of TOOLCHAIN_PROOF (the node-tar and stage steps reuse it). */
-/** Step 0, pinned byte for byte so it can only be removed, never softened. */
-export const REFUSAL_RUN = "echo \"::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged.\"\nexit 1\n";/**
- * Step 0 stays until the route-complete change (OCORE-24 PR 2). `ARMED` is a constant of this module,
- * never a caller option: the real file is scanned armed, and only the removal change flips it.
+/** The fail-closed refusal step, pinned byte for byte: if it is ever re-armed it can only be that text. OCORE-24 PR 2 removed it from release.yml; the armed form is still exercisable through workflowProblemsWithRoute({armed:true}). */
+export const REFUSAL_RUN = "echo \"::error::the credential job is closed: OCORE-24 PR 2 has not removed this step yet, so nothing can be staged. Nothing was staged.\"\nexit 1\n";
+/**
+ * `ARMED` is a constant of this module, never a caller option: the shipped release.yml has step 0
+ * removed (OCORE-24 PR 2, with the route-complete test), so this is false and the real file is scanned
+ * disarmed. Only the armed form — step 0 present as exactly REFUSAL_RUN — is accepted when it is true;
+ * tests pass {armed:true} to prove that side. It is flipped, not deleted, so both states stay provable.
  */
-export const ARMED = true;
+export const ARMED = false;
 /** The plan job's run texts (secret-free; they run repository code, so they live outside the credential job). */
 export const PLAN_HEAD_RUN = "test \"$(git rev-parse HEAD)\" = \"$PROVEN\"\ntest \"$PROVEN\" = \"$GITHUB_SHA\"\n";
 export const PLAN_VERIFY_RUN = "node scripts/release-plan.mjs inputs --version \"$VERSION\" --tag \"$TAG\" --proven-sha \"$PROVEN\" --sha512 \"$SHA512\"\ntarball=\"dl/opum-ai-core-${VERSION}.tgz\"\n[ \"$(find dl -mindepth 1)\" = \"$tarball\" ] || { echo \"::error::dl must hold exactly opum-ai-core-${VERSION}.tgz\"; exit 1; }\ngot=\"sha512-$(openssl dgst -sha512 -binary \"$tarball\" | openssl base64 -A)\"\n[[ \"$got\" == \"$SHA512\" ]] || { echo \"::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)\"; exit 1; }\nnames=\"$(tar -tzf \"$tarball\")\"\ntypes=\"$(tar -tvzf \"$tarball\" | cut -c1)\"\nif grep -qvE '^[-d]$' <<< \"$types\"; then echo \"::error::the tarball holds a member that is not a plain file or directory; refusing. Nothing was staged.\"; exit 1; fi\nif grep -qvE '^package/((([A-Za-z0-9@_+~-]|\\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)/)*(([A-Za-z0-9@_+~-]|\\.[A-Za-z0-9@_+~-])[A-Za-z0-9@_.+~-]*)?$' <<< \"$names\"; then echo \"::error::the tarball holds a member outside package/ or with a dot or empty path part; refusing. Nothing was staged.\"; exit 1; fi\n[ \"$(grep -cx 'package/package.json' <<< \"$names\")\" = 1 ] || { echo \"::error::the tarball must hold exactly one package/package.json; refusing. Nothing was staged.\"; exit 1; }\ntar -xzOf \"$tarball\" package/package.json > manifest.json\nnode scripts/release-plan.mjs tarball --manifest manifest.json --version \"$VERSION\"\n{\n  echo \"version=$VERSION\"\n  echo \"tag=$TAG\"\n  echo \"sha512=$got\"\n} >> \"$GITHUB_OUTPUT\"\n";
@@ -131,7 +134,7 @@ export const PREFLIGHT_RUN = "api=\"https://api.github.com/repos/$REPO/environme
 type Step = Record<string, any>;
 const runOf = (step: Step | undefined) => String(step?.run ?? "");
 const isCheckout = (step: Step | undefined) => /actions\/checkout/.test(step?.uses ?? "");
-/** Exact job key sets: nothing else (container, services, outputs on the credential job) may carry a secret or start before step 0. */
+/** Exact job key sets: nothing else (container, services, outputs on the credential job) may carry a secret or start before the first step. */
 export const PUBLISH_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"];
 export const PLAN_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"];
 export const JOB_NAMES = ["gate", "package", "plan", "publish", "next-step"];
@@ -172,8 +175,10 @@ export const RELEASE_INPUTS = {
   },
 };
 /**
- * The credential job's live steps (after step 0), in order, each pinned whole: a uses step by exact
+ * The credential job's live steps, in order, each pinned whole: a uses step by exact
  * equality of its `with:`, a run step by its exact run text, env by exact keys and values. No checkout.
+ * When armed, the body is every step after the pinned refusal; when disarmed (the shipped state) it is
+ * the whole job and INPUTS_RUN is the first step scanned for repository code.
  */
 export const PUBLISH_BODY: Want[] = [
   { run: INPUTS_RUN },
@@ -330,7 +335,11 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
         if (isCheckout(step)) problems.push("the publish job has a checkout: it must run no repository code");
         if (step.uses !== undefined && ![SETUP_NODE, DOWNLOAD].includes(String(step.uses).split(" ")[0] ?? "")) problems.push(`the publish job runs ${step.uses}, outside its exact uses allowlist`);
         if (step.uses !== undefined && step.env !== undefined) problems.push(`the publish uses step ${step.uses} carries an env`);
-        if (step.uses === undefined && step !== job.steps[0]) for (const p of repoCodeProblems(runOf(step))) problems.push(`step "${step.name}" ${p}`);
+        // The armed refusal is the ONLY step exempt from the repository-code scan, and only while armed:
+        // it is pinned byte for byte above. When disarmed there is no exemption, so the new first step
+        // (INPUTS_RUN) is scanned like every other.
+        const armedRefusal = armed && step === job.steps[0];
+        if (step.uses === undefined && !armedRefusal) for (const p of repoCodeProblems(runOf(step))) problems.push(`step "${step.name}" ${p}`);
       }
       if (/secrets|NODE_AUTH_TOKEN|NPM_TOKEN/i.test(JSON.stringify(job.env ?? {}))) problems.push("the publish job env carries a secret or token variable");
       let secretSteps = 0;

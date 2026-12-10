@@ -1,7 +1,7 @@
 // Shared by the workflow scanners (OCORE-20b2, C). A LEAF: it imports nothing from the scanners, so
 // release-workflow-scan.ts can import release-verify-scan.ts (and scan the real file) without a cycle.
 
-/** The only actions the publish job may run, at their pinned SHAs: an arbitrary pinned action can declare runs.pre, which would run before step 0 with id-token. */
+/** The only actions the publish job may run, at their pinned SHAs: an arbitrary pinned action can declare runs.pre, which would run before the first step with id-token. */
 export const PUBLISH_USES = [
   "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
   "actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444",
