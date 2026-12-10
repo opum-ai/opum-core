@@ -51,6 +51,21 @@ top-level envelope keys (keeping `principal` last), and new exports. Renaming,
 removing or repurposing a shipped export is a breaking change and needs a spec
 amendment, never a silent edit.
 
+**Conformance.** Core's result envelope, exit codes and diagnostics conform to
+the spec linked above, including the reserved (still `null`) `principal` field.
+Core's conformance test is `test/contract-conformance.test.ts`. It enumerates
+two live sources — the `exitCodes` table and the error_type→code map built by
+asking the live `exitCodeForType` for each of the seven `DiagnosticErrorType`s —
+asserts non-vacuity by exact equality, and proves the check rejects every
+deliberate violation the spec names: an empty live or golden enumeration, a
+corrupted entry, a missing entry in either direction, an undocumented
+exit-code collision, and an out-of-band code above or below 0–7. It accepts the
+real data, allowing only the documented `validation`/`drift` pair at code 6 — not
+that pair at another code, and not a third type at 6. Per DEC-333 point 5 the
+dotted `kind` registry is each module's own obligation; Core keeps the
+non-empty-`kind` runtime rule. §1a.7 streaming is per streaming module, not Core
+(DEC-333 (a1), option A).
+
 ## Development
 
 Requires **Bun 1.3.14** (`.bun-version`) and **Node 22 or newer**. The published
