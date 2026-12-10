@@ -45,6 +45,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isMain } from "./is-main.mjs";
+import { isolateNpmEnv } from "./npm-env.mjs";
 import { promisify } from "node:util";
 
 const execFile = promisify(execFileCallback);
@@ -197,7 +198,7 @@ export async function pack(stub, destination) {
   const { stdout } = await execFile(
     "npm",
     ["pack", "--pack-destination", destination, "--ignore-scripts", "--json"],
-    { cwd: stub.path, maxBuffer: 8 * 1024 * 1024 },
+    { cwd: stub.path, maxBuffer: 8 * 1024 * 1024, env: isolateNpmEnv() },
   );
   const parsed = JSON.parse(stdout);
   if (parsed?.error)

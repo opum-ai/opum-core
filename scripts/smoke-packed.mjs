@@ -22,6 +22,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isMain } from "./is-main.mjs";
+import { isolateNpmEnv } from "./npm-env.mjs";
 import { promisify } from "node:util";
 
 import { assertFileList } from "./check-package.mjs";
@@ -175,7 +176,7 @@ async function main() {
     const { stdout } = await execFile(
       "npm",
       ["pack", "--ignore-scripts", "--json", "--pack-destination", out],
-      { cwd: root, maxBuffer: 8 * 1024 * 1024 },
+      { cwd: root, maxBuffer: 8 * 1024 * 1024, env: isolateNpmEnv() },
     );
     const parsed = JSON.parse(stdout);
     const [entry] = Array.isArray(parsed) ? parsed : Object.values(parsed ?? {});

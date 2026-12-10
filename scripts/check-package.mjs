@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { isMain } from "./is-main.mjs";
+import { isolateNpmEnv } from "./npm-env.mjs";
 
 const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -122,7 +123,7 @@ async function main() {
   const { stdout } = await execFile(
     "npm",
     ["pack", "--dry-run", "--ignore-scripts", "--json"],
-    { cwd: root, maxBuffer: 8 * 1024 * 1024 },
+    { cwd: root, maxBuffer: 8 * 1024 * 1024, env: isolateNpmEnv() },
   );
   const parsed = JSON.parse(stdout);
   const entries = Array.isArray(parsed) ? parsed : Object.values(parsed ?? {});
