@@ -4,7 +4,7 @@
 // --dry-run` builds the file list without producing a tarball, and
 // `--ignore-scripts` keeps a lifecycle hook from running.
 import { execFile as execFileCallback } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -80,6 +80,10 @@ export function assertManifest(manifest, { release } = {}) {
       throw new Error(
         `private is present (${JSON.stringify(manifest.private)}), expected it removed from the release copy`,
       );
+    if (JSON.stringify(manifest.publishConfig) !== JSON.stringify({ access: "public" }))
+      throw new Error(
+        `publishConfig is ${JSON.stringify(manifest.publishConfig)}, expected exactly {"access":"public"} in the release copy`,
+      );
     if (manifest.version !== release)
       throw new Error(
         `version is ${JSON.stringify(manifest.version)}, expected the release version ${JSON.stringify(release)}`,
@@ -131,8 +135,17 @@ async function main() {
   return 0;
 }
 
-if (
-  process.argv[1] &&
-  fileURLToPath(import.meta.url) === process.argv[1]
-)
-  process.exitCode = await main();
+// realpath on both sides: through a symlinked path the plain comparison is false and
+// the script would exit 0 having checked nothing. A missing path is false, not a throw.
+function isMain() {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) process.exitCode = await main();

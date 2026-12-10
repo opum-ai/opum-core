@@ -4,6 +4,7 @@
 // can name two different byte-sets is never trusted. Run it before anything
 // touches the registry.
 import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export function npmStagePresent(npmBin = "npm") {
@@ -14,7 +15,9 @@ export function npmStagePresent(npmBin = "npm") {
   return result.status === 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// realpath on both sides: through a symlinked path the plain comparison is false and the
+// script would exit 0 having decided nothing, which for a gate is a silent pass.
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   if (!npmStagePresent(process.env.NPM_BIN ?? "npm")) {
     process.stderr.write(
       "this npm has no 'npm stage' command: 'npm stage publish --help' exited non-zero. DEC-331 stages with it. Nothing was staged.\n",
