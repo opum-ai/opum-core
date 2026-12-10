@@ -72,24 +72,30 @@ test("an import of a non-built-in package is refused", () => {
 });
 
 test("the scan fails closed on what it cannot classify", () => {
-  for (const dist of [
-    "require(name);\n",
-    "import(name);\n",
-    "require(`left-${x}`);\n",
-    'require("a" + b);\n',
-    'require("node:module").createRequire(__filename)("x");\n',
-    'module.require("x");\n',
-    'process.dlopen(m, "x");\n',
-    'const r = require;\nr("left-pad");\n',
-  ])
-    expect(() => scanPackedTree(fixture({ dist }))).toThrow("cannot classify");
+  // OCORE-38: each source names its own refusal, so a source that stopped
+  // parsing cannot pass on the shared phrase in the parse-error message.
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["require(name);\n", "a non-literal require( call"],
+    ["import(name);\n", "a non-literal import( call"],
+    ["require(`left-${x}`);\n", "a non-literal require( call"],
+    ['require("a" + b);\n', "a non-literal require( call"],
+    [
+      'require("node:module").createRequire(__filename)("x");\n',
+      "a createRequire reference",
+    ],
+    ['module.require("x");\n', "a module reference other than module.exports"],
+    ['process.dlopen(m, "x");\n', "a dlopen reference"],
+    ['const r = require;\nr("left-pad");\n', "a require reference"],
+  ];
+  for (const [dist, reason] of cases)
+    expect(() => scanPackedTree(fixture({ dist }))).toThrow(reason);
   // Positive control: a literal call is not refused.
   expect(() => scanPackedTree(fixture())).not.toThrow();
   // OCORE-22's AST walk allows a `require` reference only as a literal call's
   // callee, so `require.resolve` now fails closed too.
   expect(() =>
     scanPackedTree(fixture({ dist: CLEAN + 'require.resolve("./other.js");\n' })),
-  ).toThrow("cannot classify");
+  ).toThrow("a require reference");
 });
 
 test("a relative specifier that leaves the package is refused", () => {
