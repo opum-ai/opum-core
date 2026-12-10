@@ -44,6 +44,9 @@ export const EXPECTED_FILES = Object.freeze([
   "package.json",
 ]);
 
+/** The manifest's `files` allow-list, in its committed order. */
+const DECLARED_FILES = Object.freeze(["bin/", "dist/", "LICENSE", "README.md"]);
+
 function sorted(values) {
   return [...values].sort();
 }
@@ -75,9 +78,17 @@ export function assertManifest(manifest) {
     ["bin.opum", manifest.bin?.opum, "./bin/opum.cjs"],
     ["engines.node", manifest.engines?.node, ">=22"],
     ["publishConfig.access", manifest.publishConfig?.access, "public"],
+    ["license", manifest.license, "MIT"],
+    ["repository.type", manifest.repository?.type, "git"],
+    [
+      "repository.url",
+      manifest.repository?.url,
+      "git+https://github.com/opum-ai/opum-core.git",
+    ],
+    ["files", manifest.files, DECLARED_FILES],
   ];
   for (const [field, actual, expected] of checks)
-    if (actual !== expected)
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
       throw new Error(
         `${field} is ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
       );
