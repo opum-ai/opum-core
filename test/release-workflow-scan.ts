@@ -45,11 +45,14 @@ export const NPM_BIN_LINKS = "arborist cssesc installed-package-contents node-gy
 export const TOOLCHAIN_PROOF =
   "got=\"$(/usr/bin/openssl dgst -sha256 -binary \"$node\" | /usr/bin/openssl base64 -A)\"\n" +
   "[ \"$got\" = \"" + NODE_SHA256 + "\" ] || { echo \"::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged.\"; exit 1; }\n" +
-  "tarbins=\"$(/usr/bin/tar -tzf \"$RUNNER_TEMP/npm-12.2.3.tgz\")\" || { echo \"::error::could not list the verified npm tarball; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "proof=\"$(/usr/bin/mktemp -d)\"\n" +
+  "/bin/cp \"$RUNNER_TEMP/npm-12.2.3.tgz\" \"$proof/npm.tgz\" || { echo \"::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "npsha=\"sha512-$(/usr/bin/openssl dgst -sha512 -binary \"$proof/npm.tgz\" | /usr/bin/openssl base64 -A)\"\n" +
+  "[ \"$npsha\" = \"" + NPM_INTEGRITY + "\" ] || { echo \"::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged.\"; exit 1; }\n" +
+  "tarbins=\"$(/usr/bin/tar -tzf \"$proof/npm.tgz\")\" || { echo \"::error::could not list the verified npm tarball; refusing. Nothing was staged.\"; exit 1; }\n" +
   "tarbin=\"$(printf '%s\\n' \"$tarbins\" | /usr/bin/grep -E '(^|/)\\.bin(/|$)' || true)\"\n" +
   "[ -z \"$tarbin\" ] || { echo \"::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged.\"; exit 1; }\n" +
-  "proof=\"$(/usr/bin/mktemp -d)\"\n" +
-  "/usr/bin/tar -xzf \"$RUNNER_TEMP/npm-12.2.3.tgz\" -C \"$proof\" || { echo \"::error::could not extract the verified tarball; refusing. Nothing was staged.\"; exit 1; }\n" +
+  "/usr/bin/tar -xzf \"$proof/npm.tgz\" -C \"$proof\" || { echo \"::error::could not extract the verified tarball; refusing. Nothing was staged.\"; exit 1; }\n" +
   "rc=0\n" +
   "out=\"$(/usr/bin/diff -r --no-dereference \"$proof/package\" \"$npmroot\")\" || rc=$?\n" +
   "[ \"$rc\" = 1 ] || { echo \"::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged.\"; exit 1; }\n" +

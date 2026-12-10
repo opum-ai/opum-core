@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -306,9 +306,18 @@ const NPM_PIN = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N
 const NODE_B64 = createHash("sha256").update(readFileSync(REAL_NODE)).digest("base64");
 /** Rewrite a step that carries TOOLCHAIN_PROOF so its node hash pin matches this host's node. */
 const withNodePin = (run: string) => run.split(NODE_PIN).join(NODE_B64);
-/** The guarded steps as the fixtures run them: the node pin matches the copied host node. */
-const GUARD_STEP = withNodePin(GUARD_RUN);
-const TOKEN_STEP = withNodePin(TOKEN_RUN);
+/**
+ * Fleet finding 6: the proof re-verifies the sha512 of the copy it extracts, so a fixture that installs
+ * the fake toolchain must pin that fake's sha512 too. The real-tarball fixtures keep the true NPM_PIN.
+ */
+const withPins = (run: string) => withNodePin(run).split(NPM_PIN).join(`sha512-${createHash("sha512").update(fakeToolchainBytes()).digest("base64")}`);
+/** The guarded steps as the fixtures run them: both pins match the fixture's copied node and fake toolchain. Built in beforeAll, after every helper is initialized. */
+let GUARD_STEP: string;
+let TOKEN_STEP: string;
+beforeAll(() => {
+  GUARD_STEP = withPins(GUARD_RUN);
+  TOKEN_STEP = withPins(TOKEN_RUN);
+});
 /** The nine bin links arborist reify creates for npm 12.2.3's bundled bins; the fixture reproduces them exactly (BN1). */
 const BIN_TARGETS: Record<string, string> = {
   arborist: "../@npmcli/arborist/bin/index.js",
@@ -353,11 +362,16 @@ function installToolchain(temp: string, bin: string, tgz: Buffer): void {
   chmodSync(join(npmroot, "bin", "npm-cli.js"), 0o755);
   linkBins(npmroot);
 }
+/** One deterministic fake toolchain for the whole file, so its sha512 can be pinned into the step text. */
+let fakeToolchainCache: Buffer | null = null;
 function fakeToolchainBytes(): Buffer {
-  const d = tmp();
-  const f = join(d, "t.tgz");
-  makeToolchainTgz(f);
-  return readFileSync(f);
+  if (fakeToolchainCache === null) {
+    const d = tmp();
+    const f = join(d, "t.tgz");
+    makeToolchainTgz(f);
+    fakeToolchainCache = readFileSync(f);
+  }
+  return fakeToolchainCache;
 }
 /** B1: fetch the REAL npm 12.2.3 tarball (verified against NPM_PIN) for the node-tar step, and extract it once for direct probes. */
 let realNpmTgz: Buffer | null = null;
@@ -549,7 +563,7 @@ test("the stage step: npm gets the exact provenance allowlist and the pinned arg
   const bytes = Buffer.from("dummy-release-tarball-bytes");
   const sha = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
   const ftg = fakeToolchainBytes();
-  const stageRun = withNodePin(STAGE_RUN);
+  const stageRun = withPins(STAGE_RUN);
   const withTar = (extra: Record<string, string> = {}, body: Buffer = bytes, tamperTree = false) => ({
     env: { ...hostile, SHA512: sha, ...extra },
     before: (ctx: { bin: string; temp: string; cwd: string }) => {
@@ -591,7 +605,7 @@ test("the install step hash-verifies the pinned node and npm 12.2.3 tree before 
   writeFileSync(npmTgz, ftg);
   const npmSha = `sha512-${createHash("sha512").update(ftg).digest("base64")}`;
   const CURL = `/usr/bin/curl -sS --proto =https -o "$RUNNER_TEMP/npm-12.2.3.tgz" 'https://registry.npmjs.org/npm/-/npm-12.2.3.tgz'`;
-  const greenRun = withNodePin(INSTALL_RUN).replace(NPM_PIN, npmSha).replace(CURL, `cp '${npmTgz}' "$RUNNER_TEMP/npm-12.2.3.tgz"`);
+  const greenRun = withPins(INSTALL_RUN).replace(CURL, `cp '${npmTgz}' "$RUNNER_TEMP/npm-12.2.3.tgz"`);
   expect(greenRun).not.toBe(INSTALL_RUN);
   const setup = (tamperTree = false) => ({
     before: ({ bin, temp }: { bin: string; temp: string }) => {
@@ -636,9 +650,9 @@ test("the node identity step is the first node-touch of this job's own steps and
 
 test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR steps, and a tampered tree or wrong node refuses before any npm call", async () => {
   // TOKEN: the fake toolchain, so an npm call would be observed.
-  const green = runner(withNodePin(TOKEN_RUN));
+  const green = runner(TOKEN_STEP);
   expect(green.result.status, out(green)).toBe(0);
-  const tampered = runner(withNodePin(TOKEN_RUN), {
+  const tampered = runner(TOKEN_STEP, {
     before: ({ bin }) => writeFileSync(join(bin, "..", "lib", "node_modules", "npm", "EXTRA.js"), "x", { flag: "wx" }),
   });
   expect(tampered.result.status, "TOKEN tampered tree").toBe(1);
@@ -648,6 +662,16 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(wrongNode.result.status, "TOKEN wrong node").toBe(1);
   expect(wrongNode.result.stdout).toContain("sha256 mismatch");
   expect(wrongNode.calls.length, "TOKEN wrong node: no npm ran").toBe(0);
+  // Fleet finding 6: the proof refuses when its material is absent, and re-verifies the COPY it extracts
+  // (a RUNNER_TEMP file altered after the install step cannot become the tree that is proved).
+  const missing = runner(TOKEN_STEP, { before: ({ temp }) => rmSync(join(temp, "npm-12.2.3.tgz"), { force: true }) });
+  expect(missing.result.status, "missing proof material").toBe(1);
+  expect(missing.result.stdout).toContain("could not copy the verified npm tarball");
+  expect(missing.calls.length, "missing proof material: no npm ran").toBe(0);
+  const altered = runner(TOKEN_STEP, { before: ({ temp }) => writeFileSync(join(temp, "npm-12.2.3.tgz"), "not the pinned tarball") });
+  expect(altered.result.status, "altered proof material").toBe(1);
+  expect(altered.result.stdout).toContain("the npm tarball the proof reads is not the pinned bytes");
+  expect(altered.calls.length, "altered proof material: no npm ran").toBe(0);
   // NODETAR: the real npm tree (it carries pacote and tar), and the real release tarball shape.
   const npmTgz = await ensureRealNpmTgz();
   const bytes = releaseTarballBytes();

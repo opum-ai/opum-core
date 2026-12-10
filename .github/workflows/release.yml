@@ -344,11 +344,14 @@ jobs:
           "${clean[@]}" "$npm" install -g "$RUNNER_TEMP/npm-12.2.3.tgz" --ignore-scripts
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /bin/cp "$RUNNER_TEMP/npm-12.2.3.tgz" "$proof/npm.tgz" || { echo "::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged."; exit 1; }
+          npsha="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$proof/npm.tgz" | /usr/bin/openssl base64 -A)"
+          [ "$npsha" = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" ] || { echo "::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$proof/npm.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
           tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
           [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/tar -xzf "$proof/npm.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
           rc=0
           out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
           [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
@@ -406,11 +409,14 @@ jobs:
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /bin/cp "$RUNNER_TEMP/npm-12.2.3.tgz" "$proof/npm.tgz" || { echo "::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged."; exit 1; }
+          npsha="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$proof/npm.tgz" | /usr/bin/openssl base64 -A)"
+          [ "$npsha" = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" ] || { echo "::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$proof/npm.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
           tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
           [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/tar -xzf "$proof/npm.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
           rc=0
           out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
           [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
@@ -467,11 +473,14 @@ jobs:
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /bin/cp "$RUNNER_TEMP/npm-12.2.3.tgz" "$proof/npm.tgz" || { echo "::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged."; exit 1; }
+          npsha="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$proof/npm.tgz" | /usr/bin/openssl base64 -A)"
+          [ "$npsha" = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" ] || { echo "::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$proof/npm.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
           tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
           [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/tar -xzf "$proof/npm.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
           rc=0
           out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
           [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
@@ -519,11 +528,14 @@ jobs:
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /bin/cp "$RUNNER_TEMP/npm-12.2.3.tgz" "$proof/npm.tgz" || { echo "::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged."; exit 1; }
+          npsha="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$proof/npm.tgz" | /usr/bin/openssl base64 -A)"
+          [ "$npsha" = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" ] || { echo "::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$proof/npm.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
           tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
           [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/tar -xzf "$proof/npm.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
           rc=0
           out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
           [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
@@ -580,11 +592,14 @@ jobs:
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
-          tarbins="$(/usr/bin/tar -tzf "$RUNNER_TEMP/npm-12.2.3.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
+          proof="$(/usr/bin/mktemp -d)"
+          /bin/cp "$RUNNER_TEMP/npm-12.2.3.tgz" "$proof/npm.tgz" || { echo "::error::could not copy the verified npm tarball into a private proof directory; refusing. Nothing was staged."; exit 1; }
+          npsha="sha512-$(/usr/bin/openssl dgst -sha512 -binary "$proof/npm.tgz" | /usr/bin/openssl base64 -A)"
+          [ "$npsha" = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==" ] || { echo "::error::the npm tarball the proof reads is not the pinned bytes (sha512 mismatch); refusing. Nothing was staged."; exit 1; }
+          tarbins="$(/usr/bin/tar -tzf "$proof/npm.tgz")" || { echo "::error::could not list the verified npm tarball; refusing. Nothing was staged."; exit 1; }
           tarbin="$(printf '%s\n' "$tarbins" | /usr/bin/grep -E '(^|/)\.bin(/|$)' || true)"
           [ -z "$tarbin" ] || { echo "::error::the verified npm tarball unexpectedly contains a .bin entry; refusing. Nothing was staged."; exit 1; }
-          proof="$(/usr/bin/mktemp -d)"
-          /usr/bin/tar -xzf "$RUNNER_TEMP/npm-12.2.3.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
+          /usr/bin/tar -xzf "$proof/npm.tgz" -C "$proof" || { echo "::error::could not extract the verified tarball; refusing. Nothing was staged."; exit 1; }
           rc=0
           out="$(/usr/bin/diff -r --no-dereference "$proof/package" "$npmroot")" || rc=$?
           [ "$rc" = 1 ] || { echo "::error::the installed toolchain tree is not exactly the verified tarball's contents plus npm's bin links (diff exit $rc); refusing. Nothing was staged."; exit 1; }
