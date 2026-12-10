@@ -18,6 +18,32 @@ opum add tasks
 streams and exit code through unchanged. Bare `opum` lists the modules Core
 knows and any other `opum-*` command on `PATH`.
 
+## Library
+
+Modules take a caret range of `@opum-ai/core` and compile the command-contract
+surface in (opum-doc DEC-305 item 2). The contract is specified in opum-doc
+`docs/specs/opum-command-contract.md`; Core implements it and does not change it.
+The seven OCORE-4 open points are resolved by DEC-333, so this is the frozen
+1.0.0 surface, exported from the package root:
+
+- **Output modes** (§1) — `OutputMode`, `ModeInputs`, `resolveMode`.
+- **The result envelope** (§2) — `ResultEnvelope`, `success`, with a per-kind
+  `schemaVersion` override map and an extension mechanism that keeps `principal`
+  as the last key.
+- **Exit codes** (§3) — `exitCodes`, `ExitCode`, the full table 0–7.
+- **Diagnostics** (§3, §5) — `DiagnosticErrorType`, `DiagnosticEnvelope`,
+  `OpumError`, `toErrorEnvelope`, `UncaughtEnvelope`, `toUncaughtEnvelope`,
+  `exitCodeFor`.
+- **Presence detection** (DEC-333 point 7) — `findExecutable`,
+  `detectModulePresence`, `PresenceEnv`, `DetectedCommand`: a `PATH` lookup only,
+  new command first then the legacy alias, never a version comparison.
+
+**Semver promise: additive-only.** Per the spec's versioning policy, Core only
+adds — new fields in `data`, new `kind` values, new `error_type` values, new
+top-level envelope keys (keeping `principal` last), and new exports. Renaming,
+removing or repurposing a shipped export is a breaking change and needs a spec
+amendment, never a silent edit.
+
 ## Development
 
 Requires **Bun 1.3.14** (`.bun-version`) and **Node 22 or newer**. The published
