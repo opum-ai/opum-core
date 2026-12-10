@@ -61,18 +61,30 @@ export function assertFileList(files) {
   }
 }
 
-export function assertManifest(manifest) {
-  // OCORE-11: the dev publish guard. This package declares version 1.0.0 but is
-  // not released, so it must stay `private` on dev: a manual `npm publish` from
-  // dev is then refused instead of pushing an untested 1.0.0 straight to
-  // `latest` and skipping the rc path (opum-doc's review of PR opum-ai/opum-core#4).
-  // OCORE-7's release step removes this flag and this check together when it
-  // sets the release version; npm refuses to publish a private package, so a
-  // release that forgets either step fails loudly rather than shipping.
-  if (manifest.private !== true)
-    throw new Error(
-      `private is ${JSON.stringify(manifest.private)}, expected true on dev (OCORE-11; OCORE-7 removes it for release)`,
-    );
+export function assertManifest(manifest, { release } = {}) {
+  if (release === undefined) {
+    // OCORE-11: the dev publish guard. This package declares version 1.0.0 but is
+    // not released, so it must stay `private` on dev: a manual `npm publish` from
+    // dev is then refused instead of pushing an untested 1.0.0 straight to
+    // `latest` and skipping the rc path (opum-doc's review of PR opum-ai/opum-core#4).
+    // The release workflow (OCORE-17) never edits dev: it removes the flag from a
+    // COPY in its package job and re-checks that copy in release mode below.
+    if (manifest.private !== true)
+      throw new Error(
+        `private is ${JSON.stringify(manifest.private)}, expected true on dev (OCORE-11; OCORE-7's release package job removes it from its own copy)`,
+      );
+  } else {
+    // Release mode (OCORE-17): the packed copy must carry no `private` key at
+    // all, or npm refuses to publish it, and it must carry the release version.
+    if ("private" in manifest)
+      throw new Error(
+        `private is present (${JSON.stringify(manifest.private)}), expected it removed from the release copy`,
+      );
+    if (manifest.version !== release)
+      throw new Error(
+        `version is ${JSON.stringify(manifest.version)}, expected the release version ${JSON.stringify(release)}`,
+      );
+  }
   const checks = [
     ["name", manifest.name, "@opum-ai/core"],
     ["bin", manifest.bin, { opum: "./bin/opum.cjs" }],
@@ -96,7 +108,10 @@ export function assertManifest(manifest) {
 
 async function main() {
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  assertManifest(manifest);
+  const flag = process.argv.indexOf("--release");
+  const release = flag === -1 ? undefined : process.argv[flag + 1];
+  if (flag !== -1 && !release) throw new Error("--release needs a version");
+  assertManifest(manifest, { release });
 
   const { stdout } = await execFile(
     "npm",
