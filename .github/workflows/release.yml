@@ -329,7 +329,7 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
-          npmroot="$bin/../lib/node_modules/npm"
+          npmroot="$(/usr/bin/readlink -f "$bin/../lib/node_modules/npm")"
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           clean=(/usr/bin/env -i "PATH=$bin:/usr/bin:/bin" "HOME=$HOME" "NPM_CONFIG_USERCONFIG=$RUNNER_TEMP/.npmrc")
           [ "$("${clean[@]}" "$npm" prefix)" = "$PWD" ] || { echo "::error::the npm project root is not the empty workspace; refusing. Nothing was staged."; exit 1; }
@@ -402,7 +402,7 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
-          npmroot="$bin/../lib/node_modules/npm"
+          npmroot="$(/usr/bin/readlink -f "$bin/../lib/node_modules/npm")"
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
@@ -463,7 +463,7 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
-          npmroot="$bin/../lib/node_modules/npm"
+          npmroot="$(/usr/bin/readlink -f "$bin/../lib/node_modules/npm")"
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
@@ -515,7 +515,7 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
-          npmroot="$bin/../lib/node_modules/npm"
+          npmroot="$(/usr/bin/readlink -f "$bin/../lib/node_modules/npm")"
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }
@@ -576,7 +576,7 @@ jobs:
           done
           bin="${npm%/*}"
           [ "${node%/*}" = "$bin" ] || { echo "::error::npm and node are not in one toolcache bin directory; refusing. Nothing was staged."; exit 1; }
-          npmroot="$bin/../lib/node_modules/npm"
+          npmroot="$(/usr/bin/readlink -f "$bin/../lib/node_modules/npm")"
           [ "$(/usr/bin/readlink -f "$npm")" = "$(/usr/bin/readlink -f "$npmroot/bin/npm-cli.js")" ] || { echo "::error::$npm is not the toolcache npm's own bin/npm-cli.js; refusing. Nothing was staged."; exit 1; }
           got="$(/usr/bin/openssl dgst -sha256 -binary "$node" | /usr/bin/openssl base64 -A)"
           [ "$got" = "cuIdSZfN8dG0BGoC0thVal765tHXNNB3Z0vGseg6EX4=" ] || { echo "::error::the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch); refusing. Nothing was staged."; exit 1; }

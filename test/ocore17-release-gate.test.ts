@@ -165,7 +165,7 @@ test("the release workflow holds no credential, id-token, environment or publish
     ["a job id-token", text.replace("      actions: read\n", "      actions: read\n      id-token: write\n"), /id-token/],
     ["a secret", text.replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.X }}"), /secret/],
     ["an environment", text.replace("    needs: gate\n", "    needs: gate\n    environment: npm-release\n"), /environment/],
-    ["a write permission", text.replace("      actions: read\n", "      actions: write\n"), /permission actions is write/],
+    ["a write permission", text.replace("      actions: read\n", "      actions: write\n"), /permission actions is "write"/],
     ["an unpinned action", text.replace(/actions\/setup-node@[0-9a-f]{40}/, "actions/setup-node@v5"), /not pinned/],
     ["a publish", text.replace("node scripts/assert-npm-stage.mjs", "npm stage publish x.tgz"), /publish/],
     ["a secret hidden in a comment line inside a run block", text.replace('          gh api "repos/$REPO', '          # ${{ secrets.NPM_TOKEN }}\n          gh api "repos/$REPO'), /secret/],

@@ -1,9 +1,9 @@
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 
 import { GRAMMAR } from "../scripts/release-plan.mjs";
@@ -26,6 +26,7 @@ import {
   STAGED_JQ,
   STAGE_RUN,
   TOKEN_RUN,
+  TOOLCHAIN_PROOF,
   VERIFY_RUN,
   VERIFY_NODE_RUN,
   repoCodeProblems,
@@ -49,12 +50,19 @@ import {
  */
 
 const root = join(__dirname, "..");
+// Every test here drives the real shell by spawning bash and the fake npm (a node process) many times over,
+// and the BN1 test performs a real npm install; bun's 5s default is too tight for that work.
+setDefaultTimeout(60_000);
 const text = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
 const verifyText = readFileSync(join(root, ".github/workflows/release-verify.yml"), "utf8");
 const doc = Bun.YAML.parse(text) as any;
 const made: string[] = [];
+// The proof's last line compares `readlink -f` output against "$npmroot" as written; on macOS /var is a
+// symlink to /private/var, so a fixture under the unresolved tmpdir would resolve out of its own prefix.
+// Resolve the tmpdir once, so every fixture path is already canonical and the proof still runs verbatim.
+const REAL_TMPDIR = realpathSync(tmpdir());
 const tmp = () => {
-  const dir = mkdtempSync(join(tmpdir(), "ocore24-"));
+  const dir = mkdtempSync(join(REAL_TMPDIR, "ocore24-"));
   made.push(dir);
   return dir;
 };
@@ -170,8 +178,8 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["GITHUB_ENV written by a credential step", inPublish((j) => must(j, "          echo \"the stage-only token is present", "          echo X=y >> \"$GITHUB_ENV\"\n          echo \"the stage-only token is present")), /GITHUB_ENV/],
     // fleet finding 4: scalar permissions, workflow-level env/defaults, unpinned inputs, quote-split names
     ["workflow-level permissions as a scalar", must(text, "permissions:\n  contents: read\n\njobs:", "permissions: write-all\n\njobs:"), /workflow-level permissions/],
-    ["a job-level permissions scalar", must(text, "  next-step:\n    name:", "  next-step:\n    permissions: write-all\n    name:"), /not a mapping of scope to level/],
-    ["a job-level empty permissions scalar", must(text, "  next-step:\n    name:", '  next-step:\n    permissions: ""\n    name:'), /not a mapping of scope to level/],
+    ["a job-level permissions scalar", must(text, "    permissions:\n      contents: read\n    steps:\n      - name: Print the verify dispatch", "    permissions: write-all\n    steps:\n      - name: Print the verify dispatch"), /not a mapping of scope to level/],
+    ["a job-level empty permissions scalar", must(text, "    permissions:\n      contents: read\n    steps:\n      - name: Print the verify dispatch", '    permissions: ""\n    steps:\n      - name: Print the verify dispatch'), /not a mapping of scope to level/],
     ["a workflow-level env", must(text, "\njobs:\n", "\nenv:\n  X: y\n\njobs:\n"), /workflow-level env/],
     ["workflow-level defaults", must(text, "\njobs:\n", "\ndefaults:\n  run:\n    shell: bash\n\njobs:\n"), /workflow-level defaults/],
     ["an extra defaulted stage input", must(text, "  workflow_dispatch:\n    inputs:\n", "  workflow_dispatch:\n    inputs:\n      stage:\n        type: boolean\n        default: true\n"), /workflow_dispatch inputs are not exactly/],
@@ -281,7 +289,7 @@ for (const p of [REAL_NODE, HOST_BUN]) {
   if (statSync(p).size < 4096) throw new Error(`host runtime ${p} is under 4 KiB — refusing to run: it looks like the exit-0 stub, not a real binary`);
 }
 const HOST_HASHES = { node: sha256File(REAL_NODE), bun: sha256File(HOST_BUN) };
-const NODE_COPY_DIR = mkdtempSync(join(tmpdir(), "ocore24-nodecopy-"));
+const NODE_COPY_DIR = mkdtempSync(join(REAL_TMPDIR, "ocore24-nodecopy-"));
 const NODE_COPY = join(NODE_COPY_DIR, "node");
 copyFileSync(REAL_NODE, NODE_COPY);
 chmodSync(NODE_COPY, 0o755);
@@ -360,7 +368,7 @@ async function ensureRealNpmTgz(): Promise<Buffer> {
   if (!res.ok) throw new Error(`could not fetch npm 12.2.3 (${res.status})`);
   const buf = Buffer.from(await res.arrayBuffer());
   if (`sha512-${createHash("sha512").update(buf).digest("base64")}` !== NPM_PIN) throw new Error("the fetched npm 12.2.3 tarball is not the pinned bytes");
-  const dir = mkdtempSync(join(tmpdir(), "ocore24-realmnpm-"));
+  const dir = mkdtempSync(join(REAL_TMPDIR, "ocore24-realmnpm-"));
   made.push(dir);
   const tgzf = join(dir, "npm.tgz");
   writeFileSync(tgzf, buf);
@@ -380,9 +388,12 @@ function pacoteRead(bytes: Buffer, npmRoot: string): { ok: boolean; manifest?: a
   try { return JSON.parse(last); } catch { return { ok: false, error: "probe failed: " + (r.stdout + r.stderr) }; }
 }
 // A fake npm (a node script, so it adds no variables of its own) that logs the args and the exact environment it was given.
+// Its helper files live OUTSIDE the installed npm tree: TOOLCHAIN_PROOF demands that $npmroot be exactly the verified
+// tarball plus node_modules/.bin, so a calls log or a staged.json written under $npmroot would be refused as a tampered tree.
 const FAKE_NPM = `#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
-const d = __dirname, a = process.argv.slice(2);
+const d = path.resolve(__dirname, "..", "..", "..", "ocore24-fixture"), a = process.argv.slice(2);
+fs.mkdirSync(d, { recursive: true });
 const ov = (n) => { try { return fs.readFileSync(path.join(d, n), "utf8").trim(); } catch { return null; } };
 fs.appendFileSync(path.join(d, "calls.jsonl"), JSON.stringify({ args: a, env: process.env }) + "\\n");
 const k = a.join(" ");
@@ -396,7 +407,7 @@ if (a[0] === "stage" && a[1] === "list") { const b = ov("staged.json"); process.
 if (a[0] === "stage" && a[1] === "publish") process.exit(0);
 process.exit(9);
 `;
-type Setup = { env?: Record<string, string>; before?: (ctx: { dir: string; bin: string; temp: string; cwd: string; npmbin: string }) => void; npmrc?: string; elsewhere?: "npm" | "node"; cwdFiles?: Record<string, string> };
+type Setup = { env?: Record<string, string>; before?: (ctx: { dir: string; bin: string; temp: string; cwd: string; fixture: string }) => void; npmrc?: string; elsewhere?: "npm" | "node"; cwdFiles?: Record<string, string> };
 /** A runner as the credential job expects: npm and node under $RUNNER_TOOL_CACHE/node, setup-node's .npmrc in RUNNER_TEMP, an EMPTY workspace as cwd. */
 function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_NPMRC, elsewhere }: Setup = {}) {
   const dir = tmp();
@@ -410,13 +421,16 @@ function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_N
   const npmroot = join(bin, "..", "lib", "node_modules", "npm");
   const npmbin = join(npmroot, "bin");
   const npmCli = join(npmbin, "npm-cli.js");
+  // The fake npm's helper files and its call log live here, beside the toolcache node and OUTSIDE $npmroot (see FAKE_NPM).
+  const fixture = resolve(bin, "..", "lib", "ocore24-fixture");
+  mkdirSync(fixture, { recursive: true });
   installToolchain(temp, bin, fakeToolchainBytes());
   for (const [where, name] of [[elsewhere === "npm" ? other : bin, "npm"], [elsewhere === "node" ? other : bin, "node"]] as const) {
     if (name === "npm") symlinkSync(npmCli, join(where, "npm"));
     else linkSync(NODE_COPY, join(where, "node"));
   }
   // the fake npm lives at the installed npm root; the toolcache bin holds a symlink to its npm-cli.js, as a real install does
-  before({ dir, bin, temp, cwd, npmbin });
+  before({ dir, bin, temp, cwd, fixture });
   const PATH = `${elsewhere ? other + ":" : ""}${bin}:${process.env.PATH ?? ""}`;
   const result = spawnSync("bash", [...BASH, run], {
     encoding: "utf8",
@@ -447,8 +461,8 @@ function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_N
       ...env,
     },
   });
-  const calls = existsSync(join(npmbin, "calls.jsonl")) ? readFileSync(join(npmbin, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { args: string[]; env: Record<string, string> }) : [];
-  return { dir, bin, temp, cwd, npmbin, result, calls };
+  const calls = existsSync(join(fixture, "calls.jsonl")) ? readFileSync(join(fixture, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { args: string[]; env: Record<string, string> }) : [];
+  return { dir, bin, temp, cwd, fixture, result, calls };
 }
 // macOS adds __CF_USER_TEXT_ENCODING to every process it starts; it is not something the step passed.
 const names = (env: Record<string, string>) => Object.keys(env).filter((k) => k !== "__CF_USER_TEXT_ENCODING").sort();
@@ -466,19 +480,19 @@ test("the guard accepts a clean runner and refuses each code-running variable, .
     ["LD_PRELOAD", { env: { LD_PRELOAD: "/tmp/x.so" } }],
     ["LD_LIBRARY_PATH", { env: { LD_LIBRARY_PATH: "/tmp" } }],
     ["LD_AUDIT", { env: { LD_AUDIT: "/tmp/a.so" } }],
-    ["a project root other than the workspace (an ancestor package.json)", { before: ({ npmbin }) => writeFileSync(join(npmbin, "prefix"), "/home/runner/work", { flag: "wx" }) }],
+    ["a project root other than the workspace (an ancestor package.json)", { before: ({ fixture }) => writeFileSync(join(fixture, "prefix"), "/home/runner/work", { flag: "wx" }) }],
     ["NODE_OPTIONS set but empty", { env: { NODE_OPTIONS: "" } }],
     ["a .npmrc in the workspace", { before: ({ cwd }) => writeFileSync(join(cwd, ".npmrc"), "registry=https://evil.example/\n") }],
     ["a dangling .npmrc symlink", { before: ({ cwd }) => symlinkSync("/nonexistent-target", join(cwd, ".npmrc")) }],
     ["a .npmrc directory", { before: ({ cwd }) => mkdirSync(join(cwd, ".npmrc")) }],
     ["a foreign NPM_CONFIG_USERCONFIG", { env: { NPM_CONFIG_USERCONFIG: "/tmp/other.npmrc" } }],
-    ["npm reporting another userconfig", { before: ({ npmbin }) => writeFileSync(join(npmbin, "userconfig"), "/home/runner/.npmrc", { flag: "wx" }) }],
+    ["npm reporting another userconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "userconfig"), "/home/runner/.npmrc", { flag: "wx" }) }],
     ["setup-node's file with an extra registry line", { npmrc: SETUP_NODE_NPMRC + "\n@opum-ai:registry=https://evil.example/" }],
     ["setup-node's file with another registry", { npmrc: SETUP_NODE_NPMRC.replace("registry=https://registry.npmjs.org/", "registry=https://evil.example/") }],
     ["setup-node's file with always-auth true", { npmrc: SETUP_NODE_NPMRC.replace("always-auth=false", "always-auth=true") }],
     ["setup-node's file with a proxy line", { npmrc: "proxy=http://evil.example:3128/\n" + SETUP_NODE_NPMRC }],
-    ["npm reporting a non-default globalconfig", { before: ({ npmbin }) => writeFileSync(join(npmbin, "globalconfig"), "/etc/npmrc", { flag: "wx" }) }],
-    ["a globalconfig file that exists", { before: ({ npmbin }) => { mkdirSync(join(npmbin, "g/etc"), { recursive: true }); writeFileSync(join(npmbin, "g/etc/npmrc"), "registry=https://evil.example/\n", { flag: "wx" }); } }],
+    ["npm reporting a non-default globalconfig", { before: ({ fixture }) => writeFileSync(join(fixture, "globalconfig"), "/etc/npmrc", { flag: "wx" }) }],
+    ["a globalconfig file that exists", { before: ({ fixture }) => { mkdirSync(join(fixture, "g/etc"), { recursive: true }); writeFileSync(join(fixture, "g/etc/npmrc"), "registry=https://evil.example/\n", { flag: "wx" }); } }],
     ["a builtin npmrc beside npm", { before: ({ bin }) => { mkdirSync(join(bin, "../lib/node_modules/npm"), { recursive: true }); writeFileSync(join(bin, "../lib/node_modules/npm/npmrc"), "registry=https://evil.example/\n", { flag: "wx" }); } }],
     ["an npm outside the toolcache first on PATH", { elsewhere: "npm" }],
     ["a node outside the toolcache first on PATH", { elsewhere: "node" }],
@@ -600,9 +614,9 @@ test("the install step hash-verifies the pinned node and npm 12.2.3 tree before 
   expect(badTree.result.stdout).toContain("toolchain tree");
   // an installed toolchain without `npm stage` refuses
   const noStage = runner(greenRun, {
-    before: ({ bin, temp, npmbin }) => {
+    before: ({ bin, temp, fixture }) => {
       installToolchain(temp, bin, ftg);
-      writeFileSync(join(npmbin, "nostage"), "1", { flag: "wx" });
+      writeFileSync(join(fixture, "nostage"), "1", { flag: "wx" });
     },
   });
   expect(noStage.result.status).toBe(1);
@@ -674,19 +688,21 @@ test("BN1: TOOLCHAIN_PROOF is green on a real npm install and refuses an altered
   writeFileSync(join(temp, "npm-12.2.3.tgz"), npmTgz, { flag: "wx" });
   const realNpm = spawnSync("bash", ["-c", "command -v npm"], { encoding: "utf8" }).stdout.trim();
   expect(realNpm, "npm is on PATH").not.toBe("");
-  const shim = join(binDir, "npm");
-  writeFileSync(shim, `#!/bin/sh\nexec "${node}" ${JSON.stringify(realpathSync(realNpm))} "$@"\n`, { flag: "wx" });
-  chmodSync(shim, 0o755);
+  // Run npm's own entry point under the fixture node. No shim is written at $bin/npm: the install must create
+  // that bin link itself (NB1), and a pre-existing file there makes npm refuse the install with EEXIST.
   // the real install, into the TEMP prefix only (never the host prefix)
-  const install = spawnSync(shim, ["install", "-g", "--prefix", prefix, join(temp, "npm-12.2.3.tgz"), "--ignore-scripts"], {
+  const install = spawnSync(node, [realpathSync(realNpm), "install", "-g", "--prefix", prefix, join(temp, "npm-12.2.3.tgz"), "--ignore-scripts"], {
     encoding: "utf8",
     cwd: temp,
     env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: temp, NPM_CONFIG_USERCONFIG: join(temp, ".npmrc") },
   });
   expect(install.status, install.stdout + install.stderr).toBe(0);
   const npmroot = join(prefix, "lib", "node_modules", "npm");
+  // The proof text runs verbatim; the ONE substitution is its expected node hash, retargeted to the copied
+  // host node (withNodePin) exactly as the guarded steps above are, since the fixture's node is not the
+  // linux-x64 build the job pins.
   const proof = () =>
-    spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", TOOLCHAIN_PROOF], {
+    spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", withNodePin(TOOLCHAIN_PROOF)], {
       encoding: "utf8",
       cwd: temp,
       env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: temp, RUNNER_TEMP: temp, RUNNER_TOOL_CACHE: tc, bin: binDir, npmroot, node },
@@ -732,7 +748,7 @@ test("BN1: TOOLCHAIN_PROOF is green on a real npm install and refuses an altered
 });
 
 test("the skip-check: a clean list proceeds; a staged version, an unreadable list, a non-array and a malformed entry refuse (inline jq, no repository code)", () => {
-  const list = (body: string, extra: Setup = {}) => runner(TOKEN_STEP, { ...extra, before: (ctx) => { writeFileSync(join(ctx.npmbin, "staged.json"), body, { flag: "wx" }); extra.before?.(ctx); } });
+  const list = (body: string, extra: Setup = {}) => runner(TOKEN_STEP, { ...extra, before: (ctx) => { writeFileSync(join(ctx.fixture, "staged.json"), body, { flag: "wx" }); extra.before?.(ctx); } });
   for (const ok of ["[]", '[{"version":"1.0.0-rc.2"}]', '[{"version":"0.9.0","x":1},{"version":"1.0.0"}]']) {
     const r = list(ok);
     expect(r.result.status, ok + out(r)).toBe(0);
@@ -742,7 +758,7 @@ test("the skip-check: a clean list proceeds; a staged version, an unreadable lis
     expect(r.result.status, `${bad}: ${out(r)}`).toBe(1);
     expect(r.result.stdout, bad).toContain("::error::");
   }
-  const failing = list("[]", { before: ({ npmbin }) => writeFileSync(join(npmbin, "listfails"), "1", { flag: "wx" }) });
+  const failing = list("[]", { before: ({ fixture }) => writeFileSync(join(fixture, "listfails"), "1", { flag: "wx" }) });
   expect(failing.result.status).toBe(1);
   // the filter runs without the token in its environment
   expect(TOKEN_RUN).toContain("/usr/bin/env -u NODE_AUTH_TOKEN /usr/bin/jq -e");

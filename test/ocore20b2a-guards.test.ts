@@ -1,15 +1,14 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { checkEnvironmentPolicy } from "../scripts/release-plan.mjs";
-import { verifyWorkflowProblems } from "./release-verify-scan";
-import { ARMED, GUARD_RUN, PREFLIGHT_RUN, REFUSAL_RUN, STAGE_RUN, TOKEN_RUN, workflowProblems, workflowProblemsWithRoute } from "./release-workflow-scan";
+import { workflowProblemsWithRoute } from "./release-workflow-scan";
 
 /**
- * OCORE-20b2a: the credential job's guards, with step 0 STILL ARMED (OCORE-20b2b removes it after the
+ * OCORE-20b2a: the credential job's guards, with step 0 STILL ARMED (OCORE-24 PR 2 removes it after the
  * design ruling). The route is scanned from release-verify.yml on disk by workflowProblems itself; the
  * environment-policy preflight (custom policy AND main-only branch list, token on stdin, https only)
  * runs before the first token read; a secretless guard step sits directly before the token step and
@@ -32,7 +31,6 @@ afterAll(() => made.forEach((dir) => rmSync(dir, { recursive: true, force: true 
 
 const idx = (prefix: string) => steps.findIndex((s) => String(s.name ?? "").startsWith(prefix));
 const PRE = idx("Preflight");
-const REG = "--registry=https://registry.npmjs.org/ --@opum-ai:registry=https://registry.npmjs.org/";
 
 // --- the guard helper was dead code and linked host binaries; deleted (NB4). The guard is exercised
 // for real in test/ocore24-credential-job.test.ts, which copies its runtimes and installs a temp toolchain.
