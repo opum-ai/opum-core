@@ -20,6 +20,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { isMain } from "./is-main.mjs";
 import { promisify } from "node:util";
 
 import { assertFileList } from "./check-package.mjs";
@@ -195,5 +197,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1])
-  process.exitCode = await main();
+if (isMain(import.meta.url)) process.exitCode = await main();

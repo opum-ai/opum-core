@@ -31,7 +31,7 @@
 
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -43,6 +43,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { isMain } from "./is-main.mjs";
 import { promisify } from "node:util";
 
 const execFile = promisify(execFileCallback);
@@ -354,11 +356,4 @@ async function main() {
   }
 }
 
-// The guard compares REAL paths: invoked through a symlink, `resolve` would
-// keep the link in argv[1] while import.meta.url is the realpath, and the
-// script would exit 0 having done nothing.
-if (
-  process.argv[1] &&
-  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-)
-  process.exitCode = await main();
+if (isMain(import.meta.url)) process.exitCode = await main();

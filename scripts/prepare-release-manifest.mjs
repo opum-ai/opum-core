@@ -7,6 +7,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isMain } from "./is-main.mjs";
+
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
 export const RELEASE_VERSION = /^1\.0\.0(-rc\.[1-9][0-9]*)?$/;
@@ -20,7 +22,7 @@ export function prepareReleaseManifest(manifest, version) {
   return { ...rest, version };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isMain(import.meta.url)) {
   const path = join(root, "package.json");
   const next = prepareReleaseManifest(
     JSON.parse(readFileSync(path, "utf8")),

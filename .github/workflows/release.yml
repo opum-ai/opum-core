@@ -1,11 +1,13 @@
 name: Release
 
-# OCORE-17 (slice of OCORE-7; DEC-331, ODOC-664, tag at finalize per
-# opum-ai/opum-doc#2330). This file holds the GATE and PACKAGE jobs only. It
-# carries NO credential, NO id-token and NO environment: the credential jobs,
-# the G3 attestation bind and finalize arrive in OCORE-18, OCORE-19 and
-# OCORE-20, and nothing here can stage or publish. Manual dispatch only, from
-# main, so committing or tagging can never start a release.
+# OCORE-17 and OCORE-18 (slices of OCORE-7; DEC-331, ODOC-664, tag at finalize
+# per opum-ai/opum-doc#2330). The GATE and PACKAGE jobs hold no credential. The
+# PUBLISH job (OCORE-18) is the only job with id-token, the npm-release
+# environment and the stage-only token, and it lands FAIL-CLOSED: its first
+# step refuses every run, so nothing can be staged until OCORE-19 (G3) and
+# OCORE-20 (the finalize peel) put their checks on the route and OCORE-20
+# removes that step in the same change. Manual dispatch only, from main, so
+# committing or tagging can never start a release.
 #
 # gate:    proves WHICH CI run built the dispatched commit (the which-run proof,
 #          DEC-331 (a4)(i)) and fixes the PROVEN SHA every later job checks out.
@@ -21,9 +23,17 @@ on:
         description: "The release version: 1.0.0-rc.N (staging) or 1.0.0 (promotion). N is a positive integer with no leading zero."
         type: string
         required: true
+      tag:
+        description: "The dist-tag: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest."
+        type: choice
+        options:
+          - release-candidate
+          - latest
+        default: release-candidate
 
-# Read-only by default; no job below widens it beyond `actions: read` for the
-# gate's run lookup. No `id-token`, no `secrets.`, no `environment:`.
+# Read-only by default. The gate adds `actions: read` for its run lookup. Only
+# the publish job has `id-token: write`, an `environment:` and a secret, and the
+# secret is read in exactly two of its steps (`npm stage list`, `npm stage publish`).
 permissions:
   contents: read
 
@@ -83,6 +93,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      tarball_sha512: ${{ steps.pack.outputs.tarball_sha512 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -126,6 +138,7 @@ jobs:
           node scripts/check-package.mjs --release "$VERSION"
           node scripts/smoke-packed.mjs
       - name: Pack and record the sha512
+        id: pack
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -136,6 +149,7 @@ jobs:
           tarball="release-out/opum-ai-core-${VERSION}.tgz"
           test -f "$tarball"
           sha512="$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          echo "tarball_sha512=sha512-$sha512" >> "$GITHUB_OUTPUT"
           echo "$tarball sha512-$sha512" | tee release-out/SHA512.txt
           echo "tarball $tarball sha512-$sha512 at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -144,3 +158,93 @@ jobs:
           path: release-out/
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    name: publish (npm stage, DEC-331)
+    needs: [gate, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The ONLY job with a credential: the npm-release environment, id-token
+    # (provenance) and the environment's stage-only token. The environment's
+    # main-only branch restriction is the operator's repository setting.
+    environment: npm-release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+      TAG: ${{ inputs.tag }}
+      PROVEN: ${{ needs.gate.outputs.proven_sha }}
+      SHA512: ${{ needs.package.outputs.tarball_sha512 }}
+    steps:
+      - name: Refuse every release until G3 and the finalize peel are on the route
+        shell: bash
+        run: |
+          echo "::error::the credential job is closed: OCORE-19 (G3, the attestation bind) and OCORE-20 (the finalize peel) are not on the release route yet, and OCORE-20 removes this step in the same change that adds the peel. Nothing was staged."
+          exit 1
+      - name: Re-check the gate and package outputs and the inputs (presence and grammar)
+        shell: bash
+        run: |
+          safe() { local q; q="$(printf '%q' "$1")"; printf '%s' "${q//%/%25}"; }
+          [[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the gate's proven_sha $(safe "$PROVEN") is empty or not 40 hex characters"; exit 1; }
+          [[ $SHA512 =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]] || { echo "::error::the package job's tarball_sha512 $(safe "$SHA512") is empty or malformed"; exit 1; }
+          [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"; exit 1; }
+          [[ $TAG == release-candidate || $TAG == latest ]] || { echo "::error::tag $(safe "$TAG") is not release-candidate or latest"; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.gate.outputs.proven_sha }}
+          persist-credentials: false
+      - name: Check out the proven SHA, not a moved ref
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$PROVEN"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Install the exact npm pin that carries `npm stage` (DEC-331, G2)
+        shell: bash
+        run: npm install -g npm@12.2.3 --ignore-scripts
+      - name: Assert `npm stage` is present, by presence and not by version (G2)
+        shell: bash
+        run: node scripts/assert-npm-stage.mjs
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: opum-core-release-tarball
+          path: dl
+      - name: Verify the downloaded tarball is the package job's bytes (sha512 and manifest)
+        shell: bash
+        run: |
+          node scripts/release-plan.mjs inputs --version "$VERSION" --tag "$TAG" --proven-sha "$PROVEN" --sha512 "$SHA512"
+          tarball="dl/opum-ai-core-${VERSION}.tgz"
+          [[ "$(find dl -name '*.tgz' | wc -l | tr -d ' ')" == 1 && -f "$tarball" ]] || { echo "::error::dl must hold exactly opum-ai-core-${VERSION}.tgz"; exit 1; }
+          got="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          [[ "$got" == "$SHA512" ]] || { echo "::error::the downloaded tarball is not the package job's bytes (sha512 mismatch)"; exit 1; }
+          tar -xzOf "$tarball" package/package.json > manifest.json
+          node scripts/release-plan.mjs tarball --manifest manifest.json --version "$VERSION"
+      - name: Plan against the registry (refuse an absent prior latest, a wrong tag, a live version)
+        shell: bash
+        run: |
+          status="$(curl -sS -o dist-tags.json -w '%{http_code}' 'https://registry.npmjs.org/-/package/@opum-ai%2fcore/dist-tags')"
+          node scripts/release-plan.mjs plan --version "$VERSION" --tag "$TAG" --status "$status" --dist-tags dist-tags.json
+      - name: Require the stage-only token, then skip-check -- refuse to restage an unapproved version
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
+        run: |
+          token="$(printf '%s' "${NODE_AUTH_TOKEN:-}" | tr -d '[:space:]')"
+          case "$token" in
+            ""|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)
+              echo "::error::the npm-release environment's NPM_STAGE_TOKEN secret is empty or a placeholder. Nothing was staged."
+              exit 1 ;;
+          esac
+          echo "the stage-only token is present (${#token} characters; the value is never printed)"
+          npm stage list @opum-ai/core --json > staged.json
+          env -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version "$VERSION"
+      - name: Stage the tarball with provenance (DEC-331)
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
+        run: npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG"

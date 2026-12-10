@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,6 +8,7 @@ import { assertManifest } from "../scripts/check-package.mjs";
 import { npmStagePresent } from "../scripts/assert-npm-stage.mjs";
 import { RELEASE_VERSION, prepareReleaseManifest } from "../scripts/prepare-release-manifest.mjs";
 import { runProofProblems, selectRun } from "../scripts/prove-run.mjs";
+import { workflowProblems } from "./release-workflow-scan";
 
 /**
  * OCORE-17: the release workflow's gate and package jobs. Every refusal runs
@@ -16,6 +17,15 @@ import { runProofProblems, selectRun } from "../scripts/prove-run.mjs";
  */
 
 const root = join(__dirname, "..");
+const made: string[] = [];
+const tmp = () => {
+  const dir = mkdtempSync(join(tmpdir(), "ocore17-"));
+  made.push(dir);
+  return dir;
+};
+afterAll(() => {
+  for (const dir of made) rmSync(dir, { recursive: true, force: true });
+});
 const SHA = "a".repeat(40);
 const expectations = {
   path: ".github/workflows/ci.yml",
@@ -66,7 +76,7 @@ test("the which-run proof refuses each clause on its own, beside the clean run",
 });
 
 test("the which-run CLI exits 0 on a proven run and refuses an unreadable, invalid, null or unproving list", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ocore17-"));
+  const dir = tmp();
   const file = (name: string, body: string) => {
     writeFileSync(join(dir, name), body);
     return join(dir, name);
@@ -104,7 +114,7 @@ test("a newer pull_request run is never chosen over an older push run, and an al
 });
 
 test("npm stage is proved by presence, never by version", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ocore17-"));
+  const dir = tmp();
   const make = (name: string, code: number) => {
     const file = join(dir, name);
     // Exits `code` ONLY for exactly `stage publish --help`, so a changed probe goes red.
@@ -146,72 +156,12 @@ test("release mode refuses a private key and a wrong version, and the version gr
 
 const GATE_CHECKOUT =
   "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          persist-credentials: false\n";
-const PROVEN_EXPR = "${{ needs.gate.outputs.proven_sha }}";
-
-/** The structural refusals over a workflow text, so each is provable on a mutation. */
-function workflowProblems(source: string): string[] {
-  const problems: string[] = [];
-  // Parse first, then scan the parsed document: YAML comments drop out (they
-  // explain the rules and name the forbidden words), but a `#` line INSIDE a
-  // block scalar is content and is scanned.
-  const doc = Bun.YAML.parse(source) as {
-    on: Record<string, unknown>;
-    permissions: Record<string, string>;
-    jobs: Record<string, any>;
-  };
-  const text = JSON.stringify(doc);
-  if (/id-token/.test(text)) problems.push("id-token appears");
-  if (/\bsecrets\b/.test(text)) problems.push("a secret is read");
-  if (/NODE_AUTH_TOKEN|NPM_TOKEN/.test(text)) problems.push("an npm token variable appears");
-  if (/\bnpm (stage )?publish\b/.test(text)) problems.push("a publish command appears");
-  if (/self-hosted/.test(text)) problems.push("a self-hosted runner");
-  if (Object.keys(doc.on).join() !== "workflow_dispatch") problems.push("trigger is not workflow_dispatch only");
-  const scopes = [doc.permissions, ...Object.values(doc.jobs).map((job) => job.permissions)];
-  for (const scope of scopes)
-    for (const [name, level] of Object.entries(scope ?? {}))
-      if (level !== "read") problems.push(`permission ${name} is ${level}`);
-  const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
-  for (const [name, job] of Object.entries(doc.jobs)) {
-    if (job.environment !== undefined) problems.push(`job ${name} names an environment`);
-    if (job.uses && !pinned(job.uses)) problems.push(`${job.uses} is not pinned to a SHA`);
-    for (const step of job.steps ?? [])
-      if (step.run !== undefined && step.shell !== "bash")
-        problems.push(`step "${step.name}" has no shell: bash (pipefail)`);
-    for (const step of job.steps ?? [])
-      if (step.uses && !pinned(step.uses)) problems.push(`${step.uses} is not pinned to a SHA`);
-  }
-  // Ordering and exact commands that carry the gate (each is mutated below).
-  const gate = doc.jobs.gate?.steps ?? [];
-  const pack = doc.jobs.package?.steps ?? [];
-  const runOf = (step: any) => String(step?.run ?? "");
-  const isCheckout = (step: any) => /actions\/checkout/.test(step?.uses ?? "");
-  if (!runOf(gate[0]).includes("refs/heads/main")) problems.push("the main refusal is not the first gate step");
-  if (!isCheckout(gate[1])) problems.push("gate does not check out directly after the main refusal");
-  const prove = gate.map(runOf).find((run: string) => run.includes("prove-run.mjs")) ?? "";
-  if (!prove.includes('--head-sha "$SHA"')) problems.push("the proof is not against --head-sha $SHA");
-  if (!/--event push\b/.test(prove) || /--event (?!push\b)/.test(prove)) problems.push("the proof's event list is not exactly push");
-  const checkoutAt = pack.findIndex(isCheckout);
-  if (checkoutAt !== 0) problems.push("the package job does not start with the checkout");
-  const headStep = pack[checkoutAt + 1];
-  if (!/git rev-parse HEAD.*= "\$PROVEN"/.test(runOf(headStep)) || headStep?.env?.PROVEN !== PROVEN_EXPR)
-    problems.push("HEAD == $PROVEN (the gate's proven_sha) is not directly after the package checkout");
-  if (pack[checkoutAt]?.with?.ref !== PROVEN_EXPR) problems.push("the package checkout is not at the gate's proven_sha");
-  const packRuns = pack.map(runOf);
-  const idx = (needle: string) => packRuns.findIndex((run: string) => run.includes(needle));
-  if (!packRuns.some((run: string) => run.includes("npm pack --ignore-scripts"))) problems.push("npm pack lacks --ignore-scripts");
-  const prepared = idx("prepare-release-manifest.mjs");
-  for (const needle of ["check-package.mjs --release", "smoke-packed.mjs"])
-    if (!(idx(needle) > prepared && prepared > -1)) problems.push(`${needle} does not come after prepare`);
-  if (!(idx("assert-npm-stage.mjs") > -1 && idx("assert-npm-stage.mjs") < idx("bun run build")))
-    problems.push("npm stage is not asserted before the build");
-  return problems;
-}
 
 test("the release workflow holds no credential, id-token, environment or publish, in every job and at workflow level", () => {
   const text = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
   expect(workflowProblems(text)).toEqual([]);
   const mutations: Array<[string, string, RegExp]> = [
-    ["id-token", text.replace("contents: read\n\njobs:", "contents: read\n  id-token: write\n\njobs:"), /id-token/],
+    ["id-token", text.replace("contents: read\n\njobs:", "contents: read\n  id-token: write\n\njobs:"), /workflow-level permissions/],
     ["a job id-token", text.replace("      actions: read\n", "      actions: read\n      id-token: write\n"), /id-token/],
     ["a secret", text.replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.X }}"), /secret/],
     ["an environment", text.replace("    needs: gate\n", "    needs: gate\n    environment: npm-release\n"), /environment/],
@@ -221,7 +171,8 @@ test("the release workflow holds no credential, id-token, environment or publish
     ["a secret hidden in a comment line inside a run block", text.replace('          gh api "repos/$REPO', '          # ${{ secrets.NPM_TOKEN }}\n          gh api "repos/$REPO'), /secret/],
     ["NODE_AUTH_TOKEN", text.replace("REPO: ${{ github.repository }}", "REPO: ${{ github.repository }}\n          NODE_AUTH_TOKEN: x"), /npm token/],
     ["a self-hosted runner", text.replace("runs-on: ubuntu-latest", "runs-on: self-hosted"), /self-hosted/],
-    ["an unpinned job-level uses", text + "\n  caller:\n    uses: owner/repo/.github/workflows/x.yml@v1\n", /not pinned/],
+    ["an unpinned job-level uses", text + "\n  caller:\n    uses: owner/repo/.github/workflows/x.yml@v1\n", /reusable-workflow call/],
+    ["a pinned remote reusable-workflow job", text + "\n  caller:\n    uses: owner/repo/.github/workflows/x.yml@" + "a".repeat(40) + "\n", /reusable-workflow call/],
     ["the gate checkout above the main refusal", text.replace(GATE_CHECKOUT, "").replace("      - name: Refuse a dispatch", GATE_CHECKOUT + "      - name: Refuse a dispatch"), /main refusal is not the first/],
     ["HEAD == PROVEN replaced by true", text.replace('run: test "$(git rev-parse HEAD)" = "$PROVEN"', 'run: "true"'), /directly after the package checkout/],
     ["HEAD compared against another value", text.replace('= "$PROVEN"', '= "x"'), /directly after the package checkout/],
@@ -296,7 +247,9 @@ test("the release scripts refuse a missing argument or flag, and each refusal si
       cwd: root,
       env: { PATH: process.env.PATH ?? "", ...env },
     });
-  // check-package --release with no value. (Its clean control is the package-content CI job; it needs a build, which `bun test` runs before.)
+  // check-package --release with no value. Its green case is the function-level
+  // `assertManifest(copy, { release })` test above: a CLI run needs a built dist, which
+  // `bun test` runs before in CI.
   const noValue = node(["scripts/check-package.mjs", "--release"]);
   expect(noValue.status).not.toBe(0);
   expect(noValue.stderr).toContain("--release needs a version");
@@ -306,7 +259,8 @@ test("the release scripts refuse a missing argument or flag, and each refusal si
   expect(noVersion.status).not.toBe(0);
   expect(readFileSync(join(root, "package.json"), "utf8")).toBe(before);
   // The assert-npm-stage CLI: exit 1 without the command, 0 with it.
-  const dir = mkdtempSync(join(tmpdir(), "ocore17-"));
+  const dir = tmp();
+  try {
   const fake = (name: string, code: number) => {
     const file = join(dir, name);
     writeFileSync(file, `#!/bin/sh\nexit ${code}\n`);
@@ -331,5 +285,8 @@ test("the release scripts refuse a missing argument or flag, and each refusal si
   for (let i = 0; i < flags.length; i += 1) {
     const missing = flags.filter((_, j) => j !== i).flat();
     expect(node(["scripts/prove-run.mjs", ...missing]).status, flags[i]?.[0]).toBe(2);
+  }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

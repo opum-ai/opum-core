@@ -12,7 +12,8 @@
 // to. Modelled on opum-ai/opum-tasks scripts/qualification/prove-run.mjs.
 // Exit codes: 0 proven, 1 refuse, 2 usage.
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+
+import { isMain } from "./is-main.mjs";
 
 const str = (value) => (typeof value === "string" ? value : "");
 
@@ -89,5 +90,5 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1])
+if (isMain(import.meta.url))
   process.exitCode = main(process.argv.slice(2));
