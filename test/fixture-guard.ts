@@ -28,6 +28,10 @@ const cp = require("node:child_process") as typeof import("node:child_process");
 const REAL_TMP = fs.realpathSync(os.tmpdir());
 const REAL_REPO = fs.realpathSync(path.join(__dirname, ".."));
 
+// Fleet finding 8 (loud preload): a marker any test can see WITHOUT importing this module, so a test
+// that never imports the guard proves bunfig's preload actually ran.
+(globalThis as Record<symbol, unknown>)[Symbol.for("opum.fixture-guard")] = "loaded";
+
 /** True when `p` is the real tmpdir or the repository root, or lies inside either. */
 export function insideFixtureRoots(p: string): boolean {
   return p === REAL_TMP || p.startsWith(REAL_TMP + path.sep) || p === REAL_REPO || p.startsWith(REAL_REPO + path.sep);
@@ -120,10 +124,17 @@ if (fsp !== fs.promises) {
 // --- the host-runtime guard ----------------------------------------------------------------------
 // Ask node for its own native execPath: bash's `command -v node` yields a POSIX path on Windows
 // (/c/hostedtoolcache/...) that fs cannot stat, and this preload runs on every test file there too.
-const nodeProbe = cp.spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" });
-const nodePath = (nodeProbe.stdout ?? "").trim();
-if (nodeProbe.status !== 0 || nodePath === "") throw new Error(`fixture guard: node is not on PATH; the suite needs it to exercise the pinned scripts (${(nodeProbe.stderr ?? "").trim()})`);
-const HOSTS = [nodePath, process.execPath];
+// Fleet finding 8: on win32 a missing node must not crash the launcher-dispatch leg, which does not
+// need it; the notice is logged and the re-hash is scoped to the runtimes that were found.
+const WIN32 = process.platform === "win32";
+const probe = cp.spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" });
+let nodePath = (probe.stdout ?? "").trim();
+if (probe.status !== 0 || nodePath === "") nodePath = Bun.which("node") ?? "";
+if (nodePath === "") {
+  if (WIN32) console.error("fixture guard: node not found on win32 — the host-runtime re-hash covers bun only");
+  else throw new Error(`fixture guard: node is not on PATH; the suite needs it to exercise the pinned scripts (${(probe.stderr ?? "").trim()})`);
+}
+const HOSTS = nodePath === "" ? [process.execPath] : [nodePath, process.execPath];
 for (const p of HOSTS) assertHostRuntime(p);
 const HASHES = new Map(HOSTS.map((p) => [p, sha256(p)]));
 afterEach(() => {
