@@ -5,16 +5,30 @@
 // is clean. This removes the build directory before each build. On a fresh
 // checkout (CI) there is nothing to remove, so the build output is unchanged.
 import { rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { isMain } from "./is-main.mjs";
 
+// The repository root comes from this module's own URL, never the cwd, so the
+// build step removes the same directory however it was invoked.
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
 /** Remove a project's build output directory, if present. */
 export function cleanBuildOutput(projectRoot = root) {
-  rmSync(join(projectRoot, "dist"), { recursive: true, force: true });
+  // The target is always <root>/dist: an absolute root is required, so a cwd
+  // can never choose what is removed, and the computed path is checked.
+  if (!isAbsolute(projectRoot))
+    throw new Error(
+      `refusing the relative project root ${JSON.stringify(projectRoot)}; the build directory is resolved against the repository root, never the cwd`,
+    );
+  const base = resolve(projectRoot);
+  const target = join(base, "dist");
+  if (dirname(target) !== base)
+    throw new Error(
+      `refusing to clean ${JSON.stringify(target)}: not <root>/dist`,
+    );
+  rmSync(target, { recursive: true, force: true });
 }
 
 if (isMain(import.meta.url)) cleanBuildOutput();

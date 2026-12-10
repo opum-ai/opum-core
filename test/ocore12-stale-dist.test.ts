@@ -51,3 +51,9 @@ test("a fresh checkout with no dist is a clean no-op", () => {
   expect(() => cleanBuildOutput(dir)).not.toThrow();
   expect(existsSync(join(dir, "dist"))).toBe(false);
 });
+
+test("a relative project root is refused, so the cwd never chooses what is removed", () => {
+  expect(() => cleanBuildOutput("relative-root")).toThrow(
+    "refusing the relative project root",
+  );
+});
