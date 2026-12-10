@@ -245,6 +245,28 @@ test("each publish-job rule goes red when its line is mutated", () => {
     ["a step between the token step and the stage", inPublish((j) => j.replace("      - name: Stage the tarball with provenance", "      - name: x\n        shell: bash\n        run: true\n      - name: Stage the tarball with provenance")), /directly before/],
     ["a second npm stage publish inside the last step", inPublish((j) => replaceLast(j, "--tag \"$TAG\"", "--tag \"$TAG\"\n          npm stage publish ./x.tgz")), /appears 2 times/],
     ["a second npm stage publish in an earlier step", inPublish((j) => j.replace("run: node scripts/assert-npm-stage.mjs", "run: npm stage publish ./x.tgz")), /appears 2 times/],
+    ["a custom runner label on publish", inPublish((j) => j.replace("runs-on: ubuntu-latest", "runs-on: my-box")), /runs-on/],
+    ["a runner group on publish", inPublish((j) => j.replace("runs-on: ubuntu-latest", "runs-on:\n      group: x")), /runs-on/],
+    ["an expression runner on publish", inPublish((j) => j.replace("runs-on: ubuntu-latest", "runs-on: ${{ inputs.version }}")), /runs-on/],
+    ["a custom runner label on the gate", text.replace("runs-on: ubuntu-latest", "runs-on: my-box"), /runs-on/],
+    ["BASH_ENV in a publish step env", inPublish((j) => j.replace("        run: node scripts/assert-npm-stage.mjs", "        env:\n          BASH_ENV: ./x.sh\n        run: node scripts/assert-npm-stage.mjs")), /BASH_ENV/],
+    ["BASH_ENV in the publish job env", inPublish((j) => j.replace("      TAG: ${{ inputs.tag }}", "      TAG: ${{ inputs.tag }}\n      BASH_ENV: ./x.sh")), /BASH_ENV/],
+    ["BASH_ENV in the gate", text.replace("          SHA: ${{ github.sha }}\n", "          SHA: ${{ github.sha }}\n          BASH_ENV: ./x.sh\n"), /BASH_ENV/],
+    ["NODE_OPTIONS in the package job", text.replace("          VERSION: ${{ inputs.version }}\n        run: node scripts/prepare", "          VERSION: ${{ inputs.version }}\n          NODE_OPTIONS: --require ./x.js\n        run: node scripts/prepare"), /NODE_OPTIONS/],
+    ["GITHUB_ENV written in the gate", text.replace("grep -E '^(run_id|proven_sha)=' proof.txt >> \"$GITHUB_OUTPUT\"", "echo X=1 >> \"$GITHUB_ENV\""), /GITHUB_ENV/],
+    ["GITHUB_PATH written in the package job", text.replace("run: node scripts/prepare-release-manifest.mjs \"$VERSION\"", "run: echo /x >> \"$GITHUB_PATH\""), /GITHUB_PATH/],
+    ["a workflow-level env", text.replace("\njobs:\n", "\nenv:\n  X: y\n\njobs:\n"), /workflow-level env/],
+    ["workflow-level defaults", text.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash\n\njobs:\n"), /workflow-level defaults/],
+    ["an extra publish job env key", inPublish((j) => j.replace("      TAG: ${{ inputs.tag }}", "      TAG: ${{ inputs.tag }}\n      npm_config_userconfig: ./x")), /env keys are not exactly/],
+    ["a missing publish job env key", inPublish((j) => j.replace("      TAG: ${{ inputs.tag }}\n", "")), /env keys are not exactly/],
+    ["an extra env key on the token step", inPublish((j) => j.replace("          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}\n        run: |\n          token=", "          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}\n          HTTPS_PROXY: http://x\n        run: |\n          token=")), /outside the exact allowlist/],
+    ["an env on an ordinary publish step", inPublish((j) => j.replace("        run: npm install -g npm@12.2.3 --ignore-scripts", "        env:\n          NPM_CONFIG_USERCONFIG: ./x\n        run: npm install -g npm@12.2.3 --ignore-scripts")), /outside the exact allowlist/],
+    ["a working-directory in publish", inPublish((j) => j.replace("        run: node scripts/assert-npm-stage.mjs", "        working-directory: dl\n        run: node scripts/assert-npm-stage.mjs")), /working-directory/],
+    ["another pinned action in publish", inPublish((j) => j.replace("      - name: Install the exact npm pin", "      - uses: actions/cache@" + "b".repeat(40) + "\n      - name: Install the exact npm pin")), /uses allowlist/],
+    ["an allowed action at another SHA in publish", inPublish((j) => j.replace(/actions\/download-artifact@[0-9a-f]{40}/, "actions/download-artifact@" + "c".repeat(40))), /uses allowlist/],
+    ["a softened token step", inPublish((j) => j.replace("tr -d '[:space:]')", "tr -d ' ')")), /byte for byte/],
+    ["the skip-check handed the token", inPublish((j) => j.replace("env -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged", "node scripts/release-plan.mjs staged")), /byte for byte/],
+    ["a softened stage step", inPublish((j) => j.replace("--access public ", "--access public --otp 1 ")), /byte for byte/],
     ["a fixed tag", inPublish((j) => replaceLast(j, '--tag "$TAG"', "--tag latest")), /flags/],
   ];
   for (const [name, mutated, expected] of mutations) {
@@ -341,6 +363,25 @@ test("the token and skip-check step refuses an empty, blank or placeholder token
   // An unreadable list refuses too.
   writeFileSync(join(bin, "npm"), '#!/bin/sh\necho "not json"\n');
   expect(run("npm_dummyTokenValue0123456789").status).toBe(1);
+});
+
+test("the skip-check runs without the token in its environment, and the token step still passes the token to npm", () => {
+  const step = stepNamed("Require the stage-only token");
+  const dir = workdir();
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "npm"), `#!/bin/sh\nif [ "$1 $2" = "stage list" ]; then echo "npm sees: \${NODE_AUTH_TOKEN:-unset}" > npm-saw; echo "[]"; exit 0; fi\nexit 1\n`);
+  writeFileSync(join(bin, "node"), '#!/bin/sh\necho "node sees: ${NODE_AUTH_TOKEN:-unset}" > node-saw\nexit 0\n');
+  chmodSync(join(bin, "npm"), 0o755);
+  chmodSync(join(bin, "node"), 0o755);
+  const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], {
+    encoding: "utf8",
+    cwd: dir,
+    env: { PATH: `${bin}:${process.env.PATH ?? ""}`, VERSION: "1.0.0-rc.1", NODE_AUTH_TOKEN: "npm_dummyTokenValue0123456789" },
+  });
+  expect(result.status).toBe(0);
+  expect(readFileSync(join(dir, "npm-saw"), "utf8")).toContain("npm_dummyTokenValue0123456789");
+  expect(readFileSync(join(dir, "node-saw"), "utf8")).toBe("node sees: unset\n");
 });
 
 test("release mode requires publishConfig to be exactly {access: public}, and the staged check validates its version", () => {

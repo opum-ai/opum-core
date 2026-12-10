@@ -242,7 +242,7 @@ jobs:
           esac
           echo "the stage-only token is present (${#token} characters; the value is never printed)"
           npm stage list @opum-ai/core --json > staged.json
-          node scripts/release-plan.mjs staged --staged staged.json --version "$VERSION"
+          env -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version "$VERSION"
       - name: Stage the tarball with provenance (DEC-331)
         shell: bash
         env:

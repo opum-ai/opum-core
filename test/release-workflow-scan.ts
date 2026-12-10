@@ -17,6 +17,18 @@ const runOf = (step: Step | undefined) => String(step?.run ?? "");
 const isCheckout = (step: Step | undefined) => /actions\/checkout/.test(step?.uses ?? "");
 /** The publish job's own keys, exactly: nothing else (container, services, outputs) may carry a secret or start before step 0. */
 export const PUBLISH_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"];
+/** The only actions the publish job may run, at their pinned SHAs: an arbitrary pinned action can declare runs.pre, which would run before step 0 with id-token. */
+export const PUBLISH_USES = [
+  "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
+  "actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444",
+  "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+];
+export const PUBLISH_ENV_KEYS = ["PROVEN", "SHA512", "TAG", "VERSION"];
+/** The two secret-bearing steps' run text, byte for byte, so each can only be removed, never softened. */
+export const TOKEN_RUN =
+  "token=\"$(printf '%s' \"${NODE_AUTH_TOKEN:-}\" | tr -d '[:space:]')\"\ncase \"$token\" in\n  \"\"|undefined|null|XXXXX-XXXXX-XXXXX-XXXXX)\n    echo \"::error::the npm-release environment's NPM_STAGE_TOKEN secret is empty or a placeholder. Nothing was staged.\"\n    exit 1 ;;\nesac\necho \"the stage-only token is present (${#token} characters; the value is never printed)\"\nnpm stage list @opum-ai/core --json > staged.json\nenv -u NODE_AUTH_TOKEN node scripts/release-plan.mjs staged --staged staged.json --version \"$VERSION\"\n";
+export const STAGE_RUN =
+  'npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG"';
 const pinned = (uses: string) => /@[0-9a-f]{40}( |$)/.test(uses);
 
 /**
@@ -40,6 +52,11 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   if (/secrets/i.test(outside)) problems.push("a secret is read outside the publish job");
   if (/id-token/i.test(outside)) problems.push("id-token appears outside the publish job");
   if (/NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN/i.test(outside)) problems.push("an npm token variable appears outside the publish job");
+  // id-token: write is job-wide, so code that runs before or in step 0 can mint an OIDC token.
+  // These variables each make a runner or a shell run code of the caller's choosing.
+  if (/BASH_ENV|NODE_OPTIONS|GITHUB_ENV|GITHUB_PATH/i.test(whole)) problems.push("BASH_ENV, NODE_OPTIONS, GITHUB_ENV or GITHUB_PATH appears in the workflow");
+  if ((doc as any).env !== undefined) problems.push("the workflow has a workflow-level env");
+  if ((doc as any).defaults !== undefined) problems.push("the workflow has workflow-level defaults");
   if (/self-hosted/.test(whole)) problems.push("a self-hosted runner");
   if (Object.keys(doc.on).join() !== "workflow_dispatch") problems.push("trigger is not workflow_dispatch only");
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
@@ -47,6 +64,7 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
   for (const [name, job] of Object.entries(doc.jobs)) {
     const text = JSON.stringify(job);
     const credentialed = name === PUBLISH;
+    if (job["runs-on"] !== "ubuntu-latest") problems.push(`job ${name} runs-on is ${JSON.stringify(job["runs-on"])}, not exactly "ubuntu-latest"`);
     // Permissions: read everywhere; id-token: write ONLY on the publish job.
     for (const [perm, level] of Object.entries(job.permissions ?? {}))
       if (!(credentialed && perm === "id-token" && level === "write") && level !== "read")
@@ -59,6 +77,16 @@ export function workflowProblems(source: string, { armed = true } = {}): string[
       const extraKeys = Object.keys(job).filter((key) => !PUBLISH_KEYS.includes(key));
       if (extraKeys.length) problems.push(`the publish job carries keys outside the allowlist: ${extraKeys.join(", ")}`);
       if (/GITHUB_ENV|GITHUB_PATH|NODE_OPTIONS/i.test(text)) problems.push("the publish job mentions GITHUB_ENV, GITHUB_PATH or NODE_OPTIONS");
+      if (Object.keys(job.env ?? {}).sort().join() !== PUBLISH_ENV_KEYS.join()) problems.push(`the publish job env keys are not exactly ${PUBLISH_ENV_KEYS.join(", ")}`);
+      if (/working-directory/.test(text)) problems.push("the publish job sets a working-directory");
+      const tokenIds = [job.steps?.at(-2), job.steps?.at(-1)];
+      for (const step of job.steps ?? []) {
+        if (step.uses !== undefined && !PUBLISH_USES.includes(String(step.uses).split(" ")[0] ?? "")) problems.push(`the publish job runs ${step.uses}, outside its exact uses allowlist`);
+        const keys = Object.keys(step.env ?? {}).join();
+        if (tokenIds.includes(step) ? keys !== "NODE_AUTH_TOKEN" : step.env !== undefined) problems.push(`step "${step.name}" has env keys [${keys}], outside the exact allowlist`);
+      }
+      if (runOf(job.steps?.at(-2)) !== TOKEN_RUN) problems.push("the token and skip-check step is not byte for byte its pinned text");
+      if (runOf(job.steps?.at(-1)) !== STAGE_RUN) problems.push("the stage step is not byte for byte its pinned text");
       if (/secrets|NODE_AUTH_TOKEN|NPM_TOKEN/i.test(JSON.stringify(job.env ?? {}))) problems.push("the publish job env carries a secret or token variable");
       let secretSteps = 0;
       for (const step of job.steps ?? []) {
