@@ -1,30 +1,30 @@
 /**
  * Output-mode resolution (opum-doc `docs/specs/opum-command-contract.md` §1;
- * DEC-305 (2)). The mode is resolved once, up front, so a single invocation
- * never emits a mixed stream.
+ * DEC-305 (2), DEC-333 point 6). The mode is resolved once, up front, so a
+ * single invocation never emits a mixed stream.
  *
  * The precedence is undisputed and identical in both modules: `--json` wins
  * over everything, else `--plain` OR a non-TTY stdout selects plain, else
- * pretty. `stdoutIsTty` being falsy (piped/redirected) auto-selects plain with
- * no flag required.
+ * pretty. `isTTY` being falsy (piped/redirected) auto-selects plain with no
+ * flag required.
  *
- * The function NAME (`selectOutputMode`) matches opum-tasks and is PROVISIONAL
- * (OPEN point 6: `resolveMode` vs `selectOutputMode`). If opum-doc rules the
- * other name, this is a one-symbol rename before the 15 Dec API freeze. The
- * input field name (`stdoutIsTty`) likewise follows opum-tasks.
+ * Names are the spec-cited ones (DEC-333 point 6): `OutputMode`, `resolveMode`,
+ * `ModeInputs` and `isTTY` (§1 cites the resolver `resolveMode()` and its typed
+ * inputs). The provisional `selectOutputMode`/`OutputModeFlags`/`stdoutIsTty`
+ * from OCORE-4 part 1 are renamed here before the 15 Dec freeze.
  */
 export type OutputMode = "json" | "plain" | "pretty";
 
-export interface OutputModeFlags {
+export interface ModeInputs {
   readonly json?: boolean;
   readonly plain?: boolean;
   /** Whether stdout is a TTY. Falsy (piped/redirected) auto-selects plain. */
-  readonly stdoutIsTty: boolean;
+  readonly isTTY: boolean;
 }
 
-/** Resolve the output mode with the locked precedence `json > plain > pretty`. */
-export function selectOutputMode(flags: OutputModeFlags): OutputMode {
-  if (flags.json) return "json";
-  if (flags.plain || !flags.stdoutIsTty) return "plain";
+/** Resolve the output mode with the locked precedence `json > plain > pretty` (§1). */
+export function resolveMode(input: ModeInputs): OutputMode {
+  if (input.json) return "json";
+  if (input.plain || !input.isTTY) return "plain";
   return "pretty";
 }

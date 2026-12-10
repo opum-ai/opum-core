@@ -1,12 +1,12 @@
 /**
- * The ONE presence-detection seam (OCORE-5; OCORE-4 open point 7).
+ * The ONE presence-detection seam (OCORE-5; OCORE-4 point 7, ratified by DEC-333
+ * point 7).
  *
  * Every PATH lookup, the legacy-alias fallback and the `opum-*` PATH scan live
- * here and nowhere else. When opum-doc rules the presence-detection API (point
- * 7), only this file changes; the launcher's dispatch, reserved-command
- * handling and tests are untouched. It is INTERNAL: it is not re-exported from
- * `@opum-ai/core`'s public index, so it freezes nothing at the 15 Dec API
- * freeze.
+ * here and nowhere else. `findExecutable` and `detectModulePresence` are the
+ * public API modules consume; they are re-exported from `@opum-ai/core`'s index
+ * (`../index.ts`). The rest of this file (the launcher dispatch, the PATH scan,
+ * the Windows spawn planner) stays internal to Core.
  *
  * Presence is detected by an executable being on PATH and NEVER by comparing
  * versions (DEC-305 (5)). The environment is injectable, so every rule here is
@@ -103,9 +103,10 @@ export function resolveLauncherCommand(
 /**
  * Presence detection with the legacy-alias fallback (OCORE-4 AC3): the new
  * command first, the pre-rebrand command second (`opum-tasks` then `quest`,
- * `opum-context` then `lore`). Used for the bare listing; the same rule is the
- * point-7 API modules consume once the 12 Dec ruling lands. It DETECTS and does
- * not run anything.
+ * `opum-context` then `lore`). This is the point-7 module API (DEC-333 point 7),
+ * fed by {@link KNOWN_MODULES}: a PATH lookup only, no version comparison. It
+ * DETECTS and does not run anything; a module that adopts it keeps any
+ * pair-version check it already has.
  */
 export function detectModulePresence(
   name: string,
