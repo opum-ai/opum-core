@@ -26,6 +26,8 @@ afterAll(() => {
 function project(): string {
   const dir = mkdtempSync(join(tmpdir(), "ocore12-"));
   made.push(dir);
+  // The cleaner removes only this package's own build output (OCORE-34 F2).
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@opum-ai/core" }));
   return dir;
 }
 
@@ -56,4 +58,24 @@ test("a relative project root is refused, so the cwd never chooses what is remov
   expect(() => cleanBuildOutput("relative-root")).toThrow(
     "refusing the relative project root",
   );
+});
+
+test("a root with no package.json is refused and its dist survives", () => {
+  const dir = project();
+  rmSync(join(dir, "package.json"));
+  mkdirSync(join(dir, "dist"));
+  writeFileSync(join(dir, "dist", "keep.js"), "module.exports = 1;\n");
+
+  expect(() => cleanBuildOutput(dir)).toThrow("@opum-ai/core");
+  expect(existsSync(join(dir, "dist", "keep.js"))).toBe(true);
+});
+
+test("a root whose package.json names another package is refused", () => {
+  const dir = project();
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "left-pad" }));
+  mkdirSync(join(dir, "dist"));
+  writeFileSync(join(dir, "dist", "keep.js"), "module.exports = 1;\n");
+
+  expect(() => cleanBuildOutput(dir)).toThrow("@opum-ai/core");
+  expect(existsSync(join(dir, "dist", "keep.js"))).toBe(true);
 });
