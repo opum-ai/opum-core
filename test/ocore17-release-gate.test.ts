@@ -144,19 +144,22 @@ test("release mode refuses a private key and a wrong version, and the version gr
     expect(() => prepareReleaseManifest(dev, bad), bad).toThrow();
 });
 
+const GATE_CHECKOUT =
+  "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          persist-credentials: false\n";
+const PROVEN_EXPR = "${{ needs.gate.outputs.proven_sha }}";
+
 /** The structural refusals over a workflow text, so each is provable on a mutation. */
 function workflowProblems(source: string): string[] {
   const problems: string[] = [];
-  // Whole-line comments explain the rules and name the forbidden words; only code counts.
-  const text = source
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("#"))
-    .join("\n");
-  const doc = Bun.YAML.parse(text) as {
+  // Parse first, then scan the parsed document: YAML comments drop out (they
+  // explain the rules and name the forbidden words), but a `#` line INSIDE a
+  // block scalar is content and is scanned.
+  const doc = Bun.YAML.parse(source) as {
     on: Record<string, unknown>;
     permissions: Record<string, string>;
     jobs: Record<string, any>;
   };
+  const text = JSON.stringify(doc);
   if (/id-token/.test(text)) problems.push("id-token appears");
   if (/\bsecrets\b/.test(text)) problems.push("a secret is read");
   if (/NODE_AUTH_TOKEN|NPM_TOKEN/.test(text)) problems.push("an npm token variable appears");
@@ -189,7 +192,10 @@ function workflowProblems(source: string): string[] {
   if (!/--event push\b/.test(prove) || /--event (?!push\b)/.test(prove)) problems.push("the proof's event list is not exactly push");
   const checkoutAt = pack.findIndex(isCheckout);
   if (checkoutAt !== 0) problems.push("the package job does not start with the checkout");
-  if (!runOf(pack[checkoutAt + 1]).includes('git rev-parse HEAD')) problems.push("HEAD == PROVEN is not directly after the package checkout");
+  const headStep = pack[checkoutAt + 1];
+  if (!/git rev-parse HEAD.*= "\$PROVEN"/.test(runOf(headStep)) || headStep?.env?.PROVEN !== PROVEN_EXPR)
+    problems.push("HEAD == $PROVEN (the gate's proven_sha) is not directly after the package checkout");
+  if (pack[checkoutAt]?.with?.ref !== PROVEN_EXPR) problems.push("the package checkout is not at the gate's proven_sha");
   const packRuns = pack.map(runOf);
   const idx = (needle: string) => packRuns.findIndex((run: string) => run.includes(needle));
   if (!packRuns.some((run: string) => run.includes("npm pack --ignore-scripts"))) problems.push("npm pack lacks --ignore-scripts");
@@ -212,7 +218,16 @@ test("the release workflow holds no credential, id-token, environment or publish
     ["a write permission", text.replace("      actions: read\n", "      actions: write\n"), /permission actions is write/],
     ["an unpinned action", text.replace(/actions\/setup-node@[0-9a-f]{40}/, "actions/setup-node@v5"), /not pinned/],
     ["a publish", text.replace("node scripts/assert-npm-stage.mjs", "npm stage publish x.tgz"), /publish/],
-    ["a job-level secret word", text.replace("      actions: read\n", "      actions: read\n    # x\n").replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ github.token }}\n          Y: ${{ secrets.Z }}"), /secret/],
+    ["a secret hidden in a comment line inside a run block", text.replace('          gh api "repos/$REPO', '          # ${{ secrets.NPM_TOKEN }}\n          gh api "repos/$REPO'), /secret/],
+    ["NODE_AUTH_TOKEN", text.replace("REPO: ${{ github.repository }}", "REPO: ${{ github.repository }}\n          NODE_AUTH_TOKEN: x"), /npm token/],
+    ["a self-hosted runner", text.replace("runs-on: ubuntu-latest", "runs-on: self-hosted"), /self-hosted/],
+    ["an unpinned job-level uses", text + "\n  caller:\n    uses: owner/repo/.github/workflows/x.yml@v1\n", /not pinned/],
+    ["the gate checkout above the main refusal", text.replace(GATE_CHECKOUT, "").replace("      - name: Refuse a dispatch", GATE_CHECKOUT + "      - name: Refuse a dispatch"), /main refusal is not the first/],
+    ["HEAD == PROVEN replaced by true", text.replace('run: test "$(git rev-parse HEAD)" = "$PROVEN"', 'run: "true"'), /directly after the package checkout/],
+    ["HEAD compared against another value", text.replace('= "$PROVEN"', '= "x"'), /directly after the package checkout/],
+    ["the package checkout away from proven_sha", text.replace("ref: ${{ needs.gate.outputs.proven_sha }}", "ref: ${{ github.sha }}"), /not at the gate's proven_sha/],
+    ["G2 after the build", text.replace("node scripts/assert-npm-stage.mjs", "true").replace("bun run build\n", "bun run build\n          node scripts/assert-npm-stage.mjs\n"), /before the build/],
+    ["smoke-packed before prepare", text.replace("          node scripts/smoke-packed.mjs\n", "").replace("bun run build\n", "bun run build\n          node scripts/smoke-packed.mjs\n"), /smoke-packed.mjs does not come after prepare/],
     ["a missing shell", text.replace("        shell: bash\n        env:\n          VERSION: ${{ inputs.version }}\n        run: node scripts/prepare", "        env:\n          VERSION: ${{ inputs.version }}\n        run: node scripts/prepare"), /shell: bash/],
     ["the proof against another sha", text.replace('--head-sha "$SHA"', '--head-sha "$GITHUB_SHA"'), /--head-sha/],
     ["workflow_dispatch in the event list", text.replace("--event push --head-repository", "--event push --event workflow_dispatch --head-repository"), /event list/],
@@ -272,4 +287,50 @@ test("an untrusted ref or version cannot start a second workflow command", () =>
   expect(lines[0]).toStartWith("::error::release.yml must be dispatched from main");
   expect(lines[0]).not.toContain("\n");
   expect(lines[0]).toContain("%250A");
+});
+
+test("the release scripts refuse a missing argument or flag, and each refusal sits beside a good run", () => {
+  const node = (args: string[], env: Record<string, string> = {}) =>
+    spawnSync(process.execPath, args, {
+      encoding: "utf8",
+      cwd: root,
+      env: { PATH: process.env.PATH ?? "", ...env },
+    });
+  // check-package --release with no value (and the dev mode as the clean control).
+  const noValue = node(["scripts/check-package.mjs", "--release"]);
+  expect(noValue.status).not.toBe(0);
+  expect(noValue.stderr).toContain("--release needs a version");
+  expect(node(["scripts/check-package.mjs"]).status).toBe(0);
+  // prepare-release-manifest with no version refuses before it writes anything.
+  const before = readFileSync(join(root, "package.json"), "utf8");
+  const noVersion = node(["scripts/prepare-release-manifest.mjs"]);
+  expect(noVersion.status).not.toBe(0);
+  expect(readFileSync(join(root, "package.json"), "utf8")).toBe(before);
+  // The assert-npm-stage CLI: exit 1 without the command, 0 with it.
+  const dir = mkdtempSync(join(tmpdir(), "ocore17-"));
+  const fake = (name: string, code: number) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\nexit ${code}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+  const without = node(["scripts/assert-npm-stage.mjs"], { NPM_BIN: fake("no", 1) });
+  expect(without.status).toBe(1);
+  expect(without.stderr).toContain("no 'npm stage' command");
+  expect(node(["scripts/assert-npm-stage.mjs"], { NPM_BIN: fake("yes", 0) }).status).toBe(0);
+  // prove-run usage: each flag missing in turn exits 2.
+  const flags: Array<[string, string]> = [
+    ["--runs-json", join(dir, "x.json")],
+    ["--path", ".github/workflows/ci.yml"],
+    ["--event", "push"],
+    ["--head-repository", "opum-ai/opum-core"],
+    ["--head-sha", SHA],
+  ];
+  writeFileSync(join(dir, "x.json"), JSON.stringify([goodRun]));
+  const full = flags.flat();
+  expect(node(["scripts/prove-run.mjs", ...full]).status).toBe(0);
+  for (let i = 0; i < flags.length; i += 1) {
+    const missing = flags.filter((_, j) => j !== i).flat();
+    expect(node(["scripts/prove-run.mjs", ...missing]).status, flags[i]?.[0]).toBe(2);
+  }
 });

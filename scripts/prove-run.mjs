@@ -3,7 +3,8 @@
 // commit being released did not necessarily BUILD that commit: ci.yml also runs
 // on pull_request, and a pull_request run builds refs/pull/N/merge while
 // reporting the PR head as head_sha. So a run proves the commit only when its
-// workflow path is the expected one, its event is push (or workflow_dispatch),
+// workflow path is the expected one, its event is one the caller allows (ci.yml allows push only: it has no
+// workflow_dispatch trigger),
 // its head repository is this repository, its head_sha is the commit, and its
 // conclusion is success. A missing or unreadable field refuses: an unprovable
 // run is not a proven run. The SHA this proof establishes is the PROVEN SHA that
