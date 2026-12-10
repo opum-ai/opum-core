@@ -16,7 +16,17 @@ const RUN_ID_RE = "^[1-9][0-9]{0,17}$";
 type Step = Record<string, any>;
 const runOf = (step: Step | undefined) => String(step?.run ?? "");
 
-export function verifyWorkflowProblems(source: string): string[] {
+/** Each verify step's EXACT key set, by index: an env on checkout or setup-node (GIT_CONFIG_*, LD_PRELOAD, ...) would run foreign code before G3. */
+export const STEP_KEY_SETS: string[][] = [
+  ["env", "name", "run", "shell"],
+  ["uses", "with"],
+  ["uses", "with"],
+  ["env", "id", "name", "run", "shell"],
+  ["env", "name", "run", "shell"],
+];
+
+/** `jobs` is the exact set of job names; OCORE-20 widens it to verify and finalize in its own change. */
+export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["verify"] }: { jobs?: string[] } = {}): string[] {
   const problems: string[] = [];
   const doc = Bun.YAML.parse(source) as Record<string, any>;
   const whole = JSON.stringify(doc);
@@ -38,6 +48,7 @@ export function verifyWorkflowProblems(source: string): string[] {
     if (input?.type !== "string" || input?.required !== true) problems.push(`input ${name} is not a required string`);
 
   const jobs: Record<string, any> = doc.jobs ?? {};
+  if (Object.keys(jobs).sort().join() !== [...expectedJobs].sort().join()) problems.push(`the job names are [${Object.keys(jobs).join(", ")}], not exactly [${expectedJobs.join(", ")}]`);
   for (const [name, job] of Object.entries(jobs)) {
     const extra = Object.keys(job).filter((key) => !JOB_KEYS.includes(key));
     if (extra.length) problems.push(`job ${name} carries keys outside the allowlist: ${extra.join(", ")}`);
@@ -65,6 +76,11 @@ export function verifyWorkflowProblems(source: string): string[] {
   if (JSON.stringify(verify.permissions) !== '{"contents":"read","actions":"read"}') problems.push("the verify job permissions are not exactly contents: read and actions: read");
   if (verify.needs !== undefined) problems.push("the verify job has needs");
   const steps: Step[] = verify.steps ?? [];
+  steps.forEach((step, index) => {
+    const keys = Object.keys(step).filter((key) => !(key === "name" && STEP_KEY_SETS[index]?.[0] === "uses")).sort().join();
+    const expected = STEP_KEY_SETS[index]?.join();
+    if (expected !== undefined && keys !== expected) problems.push(`verify step ${index} has keys [${keys}], not exactly [${expected}] (no env on checkout or setup-node)`);
+  });
   const refuse = runOf(steps[0]);
   if (!(refuse.includes('"$REF" != "refs/heads/main"') && steps[0]?.env?.REF === "${{ github.ref }}")) problems.push("the main refusal is not the verify job's first step");
   if (!refuse.includes(`[[ $RUN_ID =~ ${RUN_ID_RE} ]]`)) problems.push("the run_id grammar is not checked in the first step");

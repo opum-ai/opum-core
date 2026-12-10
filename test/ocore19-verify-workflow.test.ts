@@ -77,6 +77,11 @@ const mutations: Array<[string, string, RegExp]> = [
   ["|| true appended to the proof pipeline", text.replace("--repo \"$REPO\" | tee proof.txt", "--repo \"$REPO\" | tee proof.txt || true"), /proof step is not byte for byte/],
   ["the proof run with the token in its environment", text.replace("env -u GH_TOKEN node scripts/prove-staging-run.mjs", "node scripts/prove-staging-run.mjs"), /proof step is not byte for byte/],
   ["step 0 env widened", text.replace("          VERSION: ${{ inputs.version }}\n        run: |\n          # %q", "          VERSION: ${{ inputs.version }}\n          X: y\n        run: |\n          # %q"), /first step env/],
+  ["env on checkout", text.replace("          persist-credentials: false\n", "          persist-credentials: false\n        env:\n          GIT_CONFIG_COUNT: 1\n"), /verify step 1 has keys/],
+  ["env on setup-node", text.replace("          node-version: 22\n", "          node-version: 22\n        env:\n          LD_PRELOAD: ./x.so\n"), /verify step 2 has keys/],
+  ["an extra key on the proof step", text.replace("        id: prove\n        shell: bash\n", "        id: prove\n        shell: bash\n        working-directory: dl\n"), /verify step 3 has keys/],
+  ["an extra key on step 0", text.replace("      - name: Refuse any ref but main and any malformed input\n        shell: bash\n", "      - name: Refuse any ref but main and any malformed input\n        shell: bash\n        working-directory: dl\n"), /verify step 0 has keys/],
+  ["an extra job", text + "\n  other:\n    name: x\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - name: x\n        shell: bash\n        run: true\n", /job names are/],
   ["npm publish in the workflow", text.replace('node scripts/verify-attestation.mjs', 'npm publish\n          node scripts/verify-attestation.mjs'), /npm publish/],
 ];
 
@@ -89,8 +94,9 @@ test("each rule of the verify scanner goes red when its line is mutated", () => 
 
 test("a finalize that needs verify and holds only contents: write is the one allowed writer", () => {
   const withFinalize = text + "\n  finalize:\n    name: x\n    runs-on: ubuntu-latest\n    needs: verify\n    permissions:\n      contents: write\n    steps:\n      - name: x\n        shell: bash\n        run: true\n";
-  expect(verifyWorkflowProblems(withFinalize)).toEqual([]);
-  expect(verifyWorkflowProblems(withFinalize.replace("      contents: write\n", "      contents: write\n      packages: write\n")).join("\n")).toMatch(/non-read permission/);
+  expect(verifyWorkflowProblems(withFinalize)).toEqual([expect.stringContaining("job names are")]); // widened only by OCORE-20
+  expect(verifyWorkflowProblems(withFinalize, { jobs: ["verify", "finalize"] })).toEqual([]);
+  expect(verifyWorkflowProblems(withFinalize.replace("      contents: write\n", "      contents: write\n      packages: write\n"), { jobs: ["verify", "finalize"] }).join("\n")).toMatch(/non-read permission/);
 });
 
 /** Run the first step under bash with an environment. */
