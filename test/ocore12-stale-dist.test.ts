@@ -1,0 +1,59 @@
+import { afterAll, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { cleanBuildOutput } from "../scripts/clean-dist.mjs";
+
+/**
+ * OCORE-12: a build starts by removing dist/. `dist/` is gitignored and tsc
+ * does not clean outDir, so output compiled on another branch otherwise
+ * survives a checkout and reaches `npm pack`. The positive control is a sibling
+ * `src/` file, which the cleaner must not touch.
+ */
+
+const made: string[] = [];
+afterAll(() => {
+  for (const dir of made) rmSync(dir, { recursive: true, force: true });
+});
+
+function project(): string {
+  const dir = mkdtempSync(join(tmpdir(), "ocore12-"));
+  made.push(dir);
+  return dir;
+}
+
+test("stale dist output from another branch is removed and a sibling survives", () => {
+  const dir = project();
+  mkdirSync(join(dir, "dist", "contract"), { recursive: true });
+  writeFileSync(
+    join(dir, "dist", "contract", "stale-from-another-branch.js"),
+    'module.exports = "stale";\n',
+  );
+  mkdirSync(join(dir, "src"));
+  writeFileSync(join(dir, "src", "index.ts"), "export {};\n");
+
+  cleanBuildOutput(dir);
+
+  expect(existsSync(join(dir, "dist"))).toBe(false);
+  // positive control: the cleaner removes the build output only
+  expect(existsSync(join(dir, "src", "index.ts"))).toBe(true);
+});
+
+test("a fresh checkout with no dist is a clean no-op", () => {
+  const dir = project();
+  expect(() => cleanBuildOutput(dir)).not.toThrow();
+  expect(existsSync(join(dir, "dist"))).toBe(false);
+});
+
+test("a relative project root is refused, so the cwd never chooses what is removed", () => {
+  expect(() => cleanBuildOutput("relative-root")).toThrow(
+    "refusing the relative project root",
+  );
+});
