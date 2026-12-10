@@ -140,17 +140,29 @@ test("the form the old clause classifier accepted is refused", () => {
 });
 
 test("dangerous identifiers, escaped loaders and a foreign hashbang are refused", () => {
-  for (const source of [
-    'module["re" + "quire"]("left-pad");\n',
-    'module.constructor._load("left-pad");\n',
-    'const f = arguments[1];\n',
-    'eval("req" + "uire")("left-pad");\n',
-    'require(name);\n',
-    'process.getBuiltinModule("module")["create" + "Require"]("left-pad");\n',
-    'x._load("left-pad");\n',
-    '#!/usr/bin/env -S node -r left-pad\nrequire("node:fs");\n',
-  ])
-    expect(() => scanPackedTree(packageWith(source))).toThrow("cannot classify");
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ['module["re" + "quire"]("left-pad");\n', "element access on module"],
+    [
+      'module.constructor._load("left-pad");\n',
+      "a module reference other than module.exports",
+    ],
+    ["const f = arguments[1];\n", "a arguments reference"],
+    ['eval("req" + "uire")("left-pad");\n', "a eval reference"],
+    ["require(name);\n", "a non-literal require( call"],
+    [
+      'process.getBuiltinModule("module")["create" + "Require"]("left-pad");\n',
+      "a getBuiltinModule reference",
+    ],
+    ['x._load("left-pad");\n', "a _load reference"],
+    ["const c = caller;\n", "a caller reference"],
+    ["const c = callee;\n", "a callee reference"],
+    [
+      '#!/usr/bin/env -S node -r left-pad\nrequire("node:fs");\n',
+      "a hashbang other than",
+    ],
+  ];
+  for (const [source, reason] of cases)
+    expect(() => scanPackedTree(packageWith(source))).toThrow(reason);
 });
 
 test("a block-scoped module binding does not leak into the enclosing scope", () => {
@@ -158,7 +170,9 @@ test("a block-scoped module binding does not leak into the enclosing scope", () 
     'for (const module of []) {}\nmodule.constructor["_lo" + "ad"]("left-pad");\n',
     'try {} catch (module) {}\nmodule.constructor["_lo" + "ad"]("left-pad");\n',
   ])
-    expect(() => scanPackedTree(packageWith(source))).toThrow("cannot classify");
+    expect(() => scanPackedTree(packageWith(source))).toThrow(
+      "a module reference other than module.exports",
+    );
 });
 
 test("a top-level var module is refused because it aliases the wrapper's module", () => {
@@ -167,7 +181,9 @@ test("a top-level var module is refused because it aliases the wrapper's module"
     '{ var module; module.constructor["_lo" + "ad"]("left-pad", module); }\n',
     'with ({}) { var module; module.constructor["_lo" + "ad"]("left-pad", module); }\n',
   ])
-    expect(() => scanPackedTree(packageWith(source))).toThrow("cannot classify");
+    expect(() => scanPackedTree(packageWith(source))).toThrow(
+      "aliases the CommonJS wrapper",
+    );
   // a var inside a function is a fresh binding, not the wrapper's module
   expect(() =>
     scanPackedTree(
@@ -196,7 +212,7 @@ test("identifier escapes are decoded, so an escaped require is still a load", ()
   ).toThrow('"left-pad"');
   expect(() =>
     scanPackedTree(packageWith("const r = \\u0072equire;\n")),
-  ).toThrow("cannot classify");
+  ).toThrow("a require reference");
 });
 
 test("only the built-ins the shipped dist loads are allowed", () => {
@@ -211,8 +227,12 @@ test("only the built-ins the shipped dist loads are allowed", () => {
 });
 
 test("Function and mainModule are refused as identifiers", () => {
-  for (const source of ["const F = Function;\n", "const m = mainModule;\n"])
-    expect(() => scanPackedTree(packageWith(source))).toThrow("cannot classify");
+  expect(() =>
+    scanPackedTree(packageWith("const F = Function;\n")),
+  ).toThrow("a Function reference");
+  expect(() =>
+    scanPackedTree(packageWith("const m = mainModule;\n")),
+  ).toThrow("a mainModule reference");
 });
 
 test("an import = declaration is refused", () => {

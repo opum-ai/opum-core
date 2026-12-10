@@ -11,9 +11,10 @@
 // a call `import("x")` or `require("x")` with exactly one StringLiteral
 // argument, and `import.meta`. Every other Identifier whose decoded text is
 // require, eval, arguments, createRequire, getBuiltinModule, dlopen, _load,
-// Function or mainModule is refused, as is any `module` reference other than
-// `module.exports` (a locally bound `module` is a plain variable, and an element
-// access on `module` is refused even then). A top-level `var module` outside
+// Function, mainModule, caller or callee is refused, as is any `module`
+// reference other than `module.exports` (a locally bound `module` is a plain
+// variable, and an element access on `module` is refused even then). A
+// top-level `var module` outside
 // every function is refused because it aliases the CommonJS wrapper's own
 // `module` rather than creating a binding. An `import x = require("y")`
 // declaration is refused. A hashbang other than exactly `#!/usr/bin/env node`
@@ -109,6 +110,8 @@ const DENIED_IDENTIFIERS = Object.freeze([
   "_load",
   "Function",
   "mainModule",
+  "caller",
+  "callee",
 ]);
 
 /** The Node built-ins the shipped dist actually loads, in both spellings. */
