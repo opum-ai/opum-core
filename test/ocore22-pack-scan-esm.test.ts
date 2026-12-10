@@ -22,6 +22,7 @@ import {
   resolveTypescriptPath,
   scanPackedTree,
   specifiersOf,
+  typescriptPath,
 } from "../scripts/smoke-packed.mjs";
 
 /**
@@ -160,6 +161,21 @@ test("a block-scoped module binding does not leak into the enclosing scope", () 
     expect(() => scanPackedTree(packageWith(source))).toThrow("cannot classify");
 });
 
+test("a top-level var module is refused because it aliases the wrapper's module", () => {
+  for (const source of [
+    'var module;\nmodule.constructor["_lo" + "ad"]("left-pad", module);\n',
+    '{ var module; module.constructor["_lo" + "ad"]("left-pad", module); }\n',
+    'with ({}) { var module; module.constructor["_lo" + "ad"]("left-pad", module); }\n',
+  ])
+    expect(() => scanPackedTree(packageWith(source))).toThrow("cannot classify");
+  // a var inside a function is a fresh binding, not the wrapper's module
+  expect(() =>
+    scanPackedTree(
+      packageWith("function f() { var module = 1; return module; }\n"),
+    ),
+  ).not.toThrow();
+});
+
 test("a locally bound module is a plain variable, but its element access is refused", () => {
   // deviation (a), green controls: a parameter and a loop binding are locals
   expect(() =>
@@ -213,6 +229,8 @@ test("typescript that does not expose parseDiagnostics is refused, not read as c
 });
 
 test("typescript must resolve from this repository's own node_modules", () => {
+  // The module's own load uses this exact path, so the red covers the load.
+  expect(typescriptPath.startsWith(join(root, "node_modules") + sep)).toBe(true);
   const resolved = resolveTypescriptPath(root);
   expect(assertTypescriptUnder(root, resolved)).toBe(resolved);
   const outside = join(

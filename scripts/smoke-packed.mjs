@@ -13,7 +13,9 @@
 // require, eval, arguments, createRequire, getBuiltinModule, dlopen, _load,
 // Function or mainModule is refused, as is any `module` reference other than
 // `module.exports` (a locally bound `module` is a plain variable, and an element
-// access on `module` is refused even then). An `import x = require("y")`
+// access on `module` is refused even then). A top-level `var module` outside
+// every function is refused because it aliases the CommonJS wrapper's own
+// `module` rather than creating a binding. An `import x = require("y")`
 // declaration is refused. A hashbang other than exactly `#!/usr/bin/env node`
 // is refused. Every specifier is checked with isAllowedSpecifier, an explicit
 // allowlist of the Node built-ins the shipped dist actually loads. The scan
@@ -66,14 +68,26 @@ export function assertTypescriptUnder(projectRoot, resolvedPath) {
   return resolvedPath;
 }
 
-let ts;
-try {
-  const tsPath = assertTypescriptUnder(root, resolveTypescriptPath(root));
-  ts = (await import(pathToFileURL(tsPath).href)).default;
-} catch (error) {
-  throw new Error(
+function typescriptLoadError(error) {
+  return new Error(
     `the packed smoke needs the typescript devDependency from this repository's install, and it could not be loaded: ${error instanceof Error ? error.message : String(error)}. Run the repository install before this check; it must not be skipped.`,
   );
+}
+
+/** The typescript entry point the scan loaded, under the repository's install. */
+export const typescriptPath = (() => {
+  try {
+    return assertTypescriptUnder(root, resolveTypescriptPath(root));
+  } catch (error) {
+    throw typescriptLoadError(error);
+  }
+})();
+
+let ts;
+try {
+  ts = (await import(pathToFileURL(typescriptPath).href)).default;
+} catch (error) {
+  throw typescriptLoadError(error);
 }
 
 const DEPENDENCY_FIELDS = Object.freeze([
@@ -192,6 +206,7 @@ function scanSource(source, label) {
 
   const found = [];
   const scopes = [new Set()];
+  let functionDepth = 0;
   const allowed = new Set();
   const current = () => scopes[scopes.length - 1];
   const isDeclared = (name) => scopes.some((scope) => scope.has(name));
@@ -202,6 +217,7 @@ function scanSource(source, label) {
 
   const visit = (node) => {
     let pushed = false;
+    let functionScope = false;
     if (isFunctionLike(node)) {
       const scope = new Set();
       for (const parameter of node.parameters)
@@ -210,6 +226,8 @@ function scanSource(source, label) {
         scope.add(node.name.text);
       scopes.push(scope);
       pushed = true;
+      functionScope = true;
+      functionDepth += 1;
     }
     // A block scopes its own let/const/class/function bindings. Pushing a scope
     // that is too small can only cause a false refusal, never a pass, so every
@@ -231,7 +249,21 @@ function scanSource(source, label) {
       current().add(node.name.text);
     if (ts.isClassDeclaration(node) && node.name !== undefined)
       current().add(node.name.text);
-    if (ts.isVariableDeclaration(node)) bindingNames(node.name, current());
+    if (ts.isVariableDeclaration(node)) {
+      const names = new Set();
+      bindingNames(node.name, names);
+      if (
+        names.has("module") &&
+        functionDepth === 0 &&
+        ts.isVariableDeclarationList(node.parent) &&
+        (node.parent.flags & ts.NodeFlags.BlockScoped) === 0
+      )
+        refuse(
+          node,
+          "a var module outside any function aliases the CommonJS wrapper's module, which the scan cannot classify",
+        );
+      for (const name of names) current().add(name);
+    }
     if (ts.isCatchClause(node) && node.variableDeclaration !== undefined)
       bindingNames(node.variableDeclaration.name, current());
     if (ts.isImportDeclaration(node)) importNames(node, current());
@@ -293,6 +325,7 @@ function scanSource(source, label) {
     }
 
     ts.forEachChild(node, visit);
+    if (functionScope) functionDepth -= 1;
     if (pushed) scopes.pop();
   };
   visit(file);

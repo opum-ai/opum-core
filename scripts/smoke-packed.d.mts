@@ -1,6 +1,7 @@
 // Types for the packed-bytes smoke (OCORE-16, AST walk per OCORE-22).
 import type { SpawnSyncReturns } from "node:child_process";
 
+export const typescriptPath: string;
 export function assertNodeRuntime(): void;
 export function parseDiagnosticsOf(
   file: { parseDiagnostics?: readonly { start?: number }[] },
