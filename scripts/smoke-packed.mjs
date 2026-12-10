@@ -3,9 +3,13 @@
 // under the current Node with an empty PATH (so no Bun, npm or shell helper can
 // be found). It also proves the packed tree has no runtime dependency outside
 // Node built-ins: the manifest declares none, and the shipped JavaScript loads
-// only relative files inside the package and Node built-ins. The scan FAILS
-// CLOSED: a `require(` or `import(` it cannot classify as a literal string, and
-// any `createRequire`, `module.require` or `dlopen`, is refused.
+// only relative files inside the package and Node built-ins.
+// OCORE-22: the scan FAILS CLOSED on the static ESM forms too. A `require(` or
+// `import(` it cannot classify as a literal string, a static `from "x"` it
+// cannot classify, any `import` or `from` token outside a classified form
+// (except `import.meta`), and any `createRequire`, `module.require` or
+// `dlopen`, is refused. Comments and string/template contents are masked
+// first, so prose cannot trip the token check.
 // It publishes nothing and runs no lifecycle script (`--ignore-scripts`).
 import { execFile as execFileCallback, spawnSync } from "node:child_process";
 import { isBuiltin } from "node:module";
@@ -45,15 +49,61 @@ export function assertNodeRuntime() {
 }
 
 /**
+ * A same-length mask of `source`: 1 where a character is inside a comment or a
+ * string/template literal, 0 where it is code. Template literals are masked
+ * whole (including `${...}` bodies): no shipped module load may hide in one,
+ * and the specifier regexes below still read the raw source. The mask lets the
+ * token check see code only, so English prose cannot trip it.
+ */
+function codeMask(source) {
+  const mask = new Uint8Array(source.length);
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      const end = source.indexOf("\n", i);
+      const stop = end === -1 ? source.length : end;
+      mask.fill(1, i, stop);
+      i = stop;
+    } else if (ch === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const stop = end === -1 ? source.length : end + 2;
+      mask.fill(1, i, stop);
+      i = stop;
+    } else if (ch === '"' || ch === "'" || ch === "`") {
+      let j = i + 1;
+      while (j < source.length && source[j] !== ch) {
+        j += source[j] === "\\" ? 2 : 1;
+      }
+      const stop = Math.min(j + 1, source.length);
+      mask.fill(1, i, stop);
+      i = stop;
+    } else {
+      i += 1;
+    }
+  }
+  return mask;
+}
+
+/**
  * Every module specifier a JS source loads, or a throw when it cannot tell.
- * Literal `require("x")`, `import("x")`, `from "x"` and bare `import "x"` are
- * returned; any other `require(` / `import(` call, and the escape hatches
- * `createRequire`, `module.require`, `dlopen` and any other `require` reference
- * (an alias) are refused.
+ * Literal `require("x")`, `import("x")`, `from "x"` and a line-start bare
+ * `import "x"` are returned; any other `require(` / `import(` call, any
+ * `import` or `from` token outside a classified form (except `import.meta`),
+ * and the escape hatches `createRequire`, `module.require`, `dlopen` and any
+ * other `require` reference (an alias) are refused. The minified forms
+ * `from"x"`, `import"x"`, a mid-line `import "x"` and a comment spliced between
+ * `import` and `(` are therefore refused rather than passed silently.
  */
 export function specifiersOf(source) {
   const found = [];
+  const mask = codeMask(source);
+  const classify = (start, end) => mask.fill(1, start, end);
+  const isCode = (index) => mask[index] === 0;
+
   for (const match of source.matchAll(/\b(require|import)\s*\(/g)) {
+    if (!isCode(match.index)) continue;
     const rest = source.slice(match.index + match[0].length);
     const literal = /^\s*(["'])([^"'`\\\n]+)\1\s*\)/.exec(rest);
     if (!literal)
@@ -61,11 +111,31 @@ export function specifiersOf(source) {
         `a non-literal ${match[1]}( call, which the scan cannot classify`,
       );
     found.push(literal[2]);
+    classify(match.index, match.index + match[0].length + literal[0].length);
   }
-  for (const match of source.matchAll(/\bfrom\s+(["'])([^"']+)\1/g))
+  // `import <clause> from "x"` marks its `import` token; the `from` matcher
+  // below records the specifier exactly once.
+  for (const match of source.matchAll(/\bimport\b[^;\n]*?\bfrom\s+(["'])/g))
+    if (isCode(match.index)) classify(match.index, match.index + "import".length);
+  for (const match of source.matchAll(/\bfrom\s+(["'])([^"'`\\\n]+)\1/g)) {
+    if (!isCode(match.index)) continue;
     found.push(match[2]);
-  for (const match of source.matchAll(/^\s*import\s+(["'])([^"']+)\1/gm))
+    classify(match.index, match.index + match[0].length);
+  }
+  for (const match of source.matchAll(/^\s*import\s+(["'])([^"'`\\\n]+)\1/gm)) {
+    if (!isCode(match.index)) continue;
     found.push(match[2]);
+    classify(match.index, match.index + match[0].length);
+  }
+  // `import.meta` is a meta property, not a module load.
+  for (const match of source.matchAll(/\bimport\s*\.\s*meta\b/g))
+    classify(match.index, match.index + match[0].length);
+  for (const match of source.matchAll(/\bimport\b/g))
+    if (isCode(match.index))
+      throw new Error("an import reference the scan cannot classify");
+  for (const match of source.matchAll(/\bfrom\b/g))
+    if (isCode(match.index))
+      throw new Error("a from reference the scan cannot classify");
   // An aliased require (`const r = require; r("x")`) never matches the call
   // pattern above, so any `require` token that is not a classified literal call
   // or `require.resolve` is refused.
