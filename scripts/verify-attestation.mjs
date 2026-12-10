@@ -197,6 +197,10 @@ export async function readSpec(spec, fetchJson) {
 export async function verify({ releaseSpec, provenSha, fetchJson = fetchRegistryJson, bindingCheck = checkBinding }) {
   const lines = [];
   const fail = (message) => ({ code: 1, lines: [...lines, `::error::${escapeCommand(message)}`] });
+  // A release approved a moment ago may not be served yet: tell the operator what to do, for a read or
+  // an absent attestation only. A commit, repository or subject refusal is a finding, not a lag.
+  const LAG_HINT = " If this version was just approved, re-dispatch in about 30 minutes.";
+  const hint = (refusal) => (refusal === REFUSAL.READ || refusal === REFUSAL.NO_ATTESTATION ? LAG_HINT : "");
   if (typeof provenSha !== "string" || !SHA1.test(provenSha))
     return { code: 2, lines: [`::error::${escapeCommand(`the proven SHA ${JSON.stringify(provenSha)} is not 40 lowercase hex`)}`] };
   const match = typeof releaseSpec === "string" ? SPEC.exec(releaseSpec) : null;
@@ -205,9 +209,9 @@ export async function verify({ releaseSpec, provenSha, fetchJson = fetchRegistry
 
   // The release, against the releaser and the proven SHA.
   const release = await readSpec(releaseSpec, fetchJson);
-  if (!release.ok) return fail(`${release.problem}; G3 fails a release whose served version carries no readable provenance`);
+  if (!release.ok) return fail(`${release.problem}; G3 fails a release whose served version carries no readable provenance.${hint(release.refusal)}`);
   const bound = bindingCheck({ document: release.document, expectedRepository: RELEASE_REPOSITORY, expectedCommit: provenSha, spec: releaseSpec, expectedIntegrity: release.integrity });
-  if (!bound.ok) return fail(`${releaseSpec} did not bind to ${RELEASE_REPOSITORY}@${provenSha} [${bound.refusal}]: ${bound.problem}`);
+  if (!bound.ok) return fail(`${releaseSpec} did not bind to ${RELEASE_REPOSITORY}@${provenSha} [${bound.refusal}]: ${bound.problem}.${hint(bound.refusal)}`);
   lines.push(`${releaseSpec}: SLSA provenance binds ${RELEASE_REPOSITORY}@${provenSha}`);
 
   // The control, against ITS OWN repository and commit, never the releaser's.
