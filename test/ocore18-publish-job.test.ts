@@ -435,7 +435,7 @@ test("isMain is true through a symlink, false for a different file, an absent ar
 });
 
 test("every script's main guard is the one shared helper, not a private comparison", () => {
-  for (const name of ["assert-npm-stage", "check-package", "pack-first-publication-stubs", "prepare-release-manifest", "prove-run", "release-plan", "smoke-packed"]) {
+  for (const name of ["assert-npm-stage", "check-package", "pack-first-publication-stubs", "prepare-release-manifest", "prove-run", "release-plan", "smoke-packed", "verify-attestation"]) {
     const source = readFileSync(join(root, "scripts", `${name}.mjs`), "utf8");
     expect(source, name).toContain("isMain(import.meta.url)");
     expect(source, name).not.toMatch(/realpathSync\(process\.argv/);
