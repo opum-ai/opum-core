@@ -248,3 +248,25 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
         run: npm stage publish "./dl/opum-ai-core-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "$TAG"
+
+  # Prints the exact post-approval dispatch. A non-credential job after publish: it holds no
+  # environment, secret or id-token, and it is not part of the credential job's step order.
+  next-step:
+    name: print the post-approval dispatch
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Print the verify dispatch
+        shell: bash
+        env:
+          RUN_ID: ${{ github.run_id }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          {
+            echo "Staged $VERSION. Approve it on npmjs.com (2FA), then dispatch G3 from main:"
+            echo
+            echo "    gh workflow run release-verify.yml --ref main -f run_id=$RUN_ID -f version=$VERSION"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -166,6 +166,21 @@ test("the whole run: green with the release and the control, and every red names
   expect(noAtt.code).toBe(1);
   expect(noAtt.lines.join("\n")).toMatch(/names no attestations/);
   expect((await run({ releaseDoc: doc(publishEntry) })).lines.join("\n")).toMatch(/\[predicate-type\]/);
+  // The re-dispatch hint rides on a read failure or an absent attestation, and on no other refusal.
+  const HINT = "re-dispatch in about 30 minutes";
+  expect(noAtt.lines.join("\n")).toContain(HINT);
+  expect((await run({ releaseDoc: doc() })).lines.join("\n")).toContain(HINT); // [no-attestation] from the document
+  expect((await run({ fail: "attestations" })).lines.join("\n")).toContain(HINT); // [read]
+  for (const [name, over] of [
+    ["commit", {}],
+    ["repository", { releaseDoc: doc(entry(statement({ repository: "https://github.com/opum-ai/lore-cli" }))) }],
+    ["subject", { releaseIntegrity: `sha512-${Buffer.alloc(64, 2).toString("base64")}` }],
+    ["predicate-type", { releaseDoc: doc(publishEntry) }],
+  ] as const) {
+    const result = name === "commit" ? await verify({ releaseSpec: SPEC, provenSha: "c".repeat(40), fetchJson: registry().fetchJson }) : await run(over as any);
+    expect(result.code, name).toBe(1);
+    expect(result.lines.join("\n"), name).not.toContain(HINT);
+  }
   expect((await run({ releaseIntegrity: `sha512-${Buffer.alloc(64, 2).toString("base64")}` })).lines.join("\n")).toMatch(/\[subject\]/);
   // An unreadable registry is a refusal, never a pass; so is an unreadable control.
   const unreadable = await run({ fail: "attestations" });
