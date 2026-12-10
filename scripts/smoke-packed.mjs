@@ -10,12 +10,17 @@
 // ImportDeclaration and ExportDeclaration with a StringLiteral module specifier,
 // a call `import("x")` or `require("x")` with exactly one StringLiteral
 // argument, and `import.meta`. Every other Identifier whose decoded text is
-// require, eval, arguments, createRequire, getBuiltinModule, dlopen or _load is
-// refused, as is any `module` reference other than `module.exports` (a locally
-// bound `module` is a plain variable, and an element access on `module` is
-// refused even then). A hashbang other than exactly `#!/usr/bin/env node` is
-// refused. Every specifier is checked with isAllowedSpecifier. Comments and
-// string contents are never identifiers, so prose cannot trip the walk.
+// require, eval, arguments, createRequire, getBuiltinModule, dlopen, _load,
+// Function or mainModule is refused, as is any `module` reference other than
+// `module.exports` (a locally bound `module` is a plain variable, and an element
+// access on `module` is refused even then). An `import x = require("y")`
+// declaration is refused. A hashbang other than exactly `#!/usr/bin/env node`
+// is refused. Every specifier is checked with isAllowedSpecifier, an explicit
+// allowlist of the Node built-ins the shipped dist actually loads. The scan
+// guards against undeclared and accidental loads; it cannot stop a deliberately
+// obfuscated one while child_process is allowed, so code review is the control
+// for that. Comments and string contents are never identifiers, so prose cannot
+// trip the walk.
 //
 // The parser is the `typescript` devDependency. Both jobs that run this script
 // (ci.yml package-content and release.yml's package job) run `bun install`
@@ -24,7 +29,7 @@
 //
 // It publishes nothing and runs no lifecycle script (`--ignore-scripts`).
 import { execFile as execFileCallback, spawnSync } from "node:child_process";
-import { isBuiltin } from "node:module";
+import { createRequire } from "node:module";
 import {
   mkdirSync,
   mkdtempSync,
@@ -35,7 +40,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { isMain } from "./is-main.mjs";
@@ -43,17 +48,33 @@ import { isolateNpmEnv } from "./npm-env.mjs";
 
 import { assertFileList } from "./check-package.mjs";
 
-let ts;
-try {
-  ts = (await import("typescript")).default;
-} catch (error) {
-  throw new Error(
-    `the packed smoke needs the typescript devDependency, and it could not be loaded: ${error instanceof Error ? error.message : String(error)}. Run the repository install before this check; it must not be skipped.`,
-  );
-}
-
 const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
+
+/** The typescript entry point of the repository's own install. */
+export function resolveTypescriptPath(projectRoot = root) {
+  return createRequire(join(projectRoot, "package.json")).resolve("typescript");
+}
+
+/** Refuse a typescript resolved from outside the repository's install. */
+export function assertTypescriptUnder(projectRoot, resolvedPath) {
+  const prefix = join(resolve(projectRoot), "node_modules") + sep;
+  if (!resolve(resolvedPath).startsWith(prefix))
+    throw new Error(
+      `typescript resolved to ${resolvedPath}, outside ${prefix}; the packed smoke must use the repository's own install`,
+    );
+  return resolvedPath;
+}
+
+let ts;
+try {
+  const tsPath = assertTypescriptUnder(root, resolveTypescriptPath(root));
+  ts = (await import(pathToFileURL(tsPath).href)).default;
+} catch (error) {
+  throw new Error(
+    `the packed smoke needs the typescript devDependency from this repository's install, and it could not be loaded: ${error instanceof Error ? error.message : String(error)}. Run the repository install before this check; it must not be skipped.`,
+  );
+}
 
 const DEPENDENCY_FIELDS = Object.freeze([
   "dependencies",
@@ -72,6 +93,20 @@ const DENIED_IDENTIFIERS = Object.freeze([
   "getBuiltinModule",
   "dlopen",
   "_load",
+  "Function",
+  "mainModule",
+]);
+
+/** The Node built-ins the shipped dist actually loads, in both spellings. */
+const ALLOWED_SPECIFIERS = Object.freeze([
+  "node:child_process",
+  "node:fs",
+  "node:os",
+  "node:path",
+  "child_process",
+  "fs",
+  "os",
+  "path",
 ]);
 
 /** The one hashbang the packed bin may carry. */
@@ -115,6 +150,18 @@ function importNames(node, into) {
 }
 
 /**
+ * The parse diagnostics of a parsed file, refusing a typescript that no longer
+ * exposes them rather than treating a missing list as a clean parse.
+ */
+export function parseDiagnosticsOf(file, label) {
+  if (!Array.isArray(file.parseDiagnostics))
+    throw new Error(
+      `${label}: typescript no longer exposes parseDiagnostics; refusing`,
+    );
+  return file.parseDiagnostics;
+}
+
+/**
  * Every module specifier a JS source loads, with its offset, or a throw when
  * the scan cannot classify the file. `label` names the file in errors.
  */
@@ -135,7 +182,7 @@ function scanSource(source, label) {
     true,
     ts.ScriptKind.JS,
   );
-  const diagnostics = file.parseDiagnostics ?? [];
+  const diagnostics = parseDiagnosticsOf(file, label);
   if (diagnostics.length > 0) {
     const position = Math.max(0, diagnostics[0].start ?? 0);
     throw new Error(
@@ -164,6 +211,22 @@ function scanSource(source, label) {
       scopes.push(scope);
       pushed = true;
     }
+    // A block scopes its own let/const/class/function bindings. Pushing a scope
+    // that is too small can only cause a false refusal, never a pass, so every
+    // block-scoping node gets one before its bindings are registered.
+    if (
+      !pushed &&
+      (ts.isBlock(node) ||
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isCatchClause(node) ||
+        ts.isCaseBlock(node) ||
+        ts.isClassLike(node))
+    ) {
+      scopes.push(new Set());
+      pushed = true;
+    }
     if (ts.isFunctionDeclaration(node) && node.name !== undefined)
       current().add(node.name.text);
     if (ts.isClassDeclaration(node) && node.name !== undefined)
@@ -172,6 +235,9 @@ function scanSource(source, label) {
     if (ts.isCatchClause(node) && node.variableDeclaration !== undefined)
       bindingNames(node.variableDeclaration.name, current());
     if (ts.isImportDeclaration(node)) importNames(node, current());
+
+    if (ts.isImportEqualsDeclaration(node))
+      refuse(node, "an import = declaration the scan cannot classify");
 
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       const specifier = node.moduleSpecifier;
@@ -253,17 +319,16 @@ function filesUnder(dir) {
 }
 
 /**
- * A specifier is allowed when it is a Node built-in (never a `bun:` name) or a
- * relative path that resolves inside the package directory.
+ * A specifier is allowed when it is one of the Node built-ins the shipped dist
+ * actually loads (ALLOWED_SPECIFIERS, in both spellings) or a relative path that
+ * resolves inside the package directory.
  */
 export function isAllowedSpecifier(specifier, fromFile, packageDir) {
   if (specifier.startsWith("./") || specifier.startsWith("../")) {
     const target = resolve(dirname(fromFile), specifier);
     return target === packageDir || target.startsWith(packageDir + sep);
   }
-  return !specifier.includes(":") || specifier.startsWith("node:")
-    ? isBuiltin(specifier)
-    : false;
+  return ALLOWED_SPECIFIERS.includes(specifier);
 }
 
 /** Scan one JS file, refusing an unclassified or disallowed specifier. */
@@ -274,7 +339,7 @@ export function scanFile(file, packageDir) {
   for (const { text, pos } of specifiers)
     if (!isAllowedSpecifier(text, file, dir))
       throw new Error(
-        `${label}:${pos}: loads "${text}", which is neither a Node built-in nor a file inside the package`,
+        `${label}:${pos}: loads "${text}", which is neither an allowed Node built-in nor a file inside the package`,
       );
   return specifiers.length;
 }

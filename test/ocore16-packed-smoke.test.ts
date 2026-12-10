@@ -111,7 +111,9 @@ test("specifier classification", () => {
   const dir = join(tmpdir(), "pkg");
   const file = join(dir, "dist", "x.js");
   expect(isAllowedSpecifier("node:fs", file, dir)).toBe(true);
-  expect(isAllowedSpecifier("fs/promises", file, dir)).toBe(true);
+  expect(isAllowedSpecifier("fs", file, dir)).toBe(true);
+  // OCORE-22 round 2: an explicit allowlist refuses every other built-in.
+  expect(isAllowedSpecifier("fs/promises", file, dir)).toBe(false);
   expect(isAllowedSpecifier("./y.js", file, dir)).toBe(true);
   expect(isAllowedSpecifier("../../z.js", file, dir)).toBe(false);
   expect(isAllowedSpecifier("bun:test", file, dir)).toBe(false);
