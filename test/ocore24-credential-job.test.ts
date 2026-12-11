@@ -90,11 +90,11 @@ const planSteps: any[] = doc.jobs.plan.steps;
 test("positive control: the real files scan clean, step 0 is removed (ARMED false), and the credential job has the B shape", () => {
   expect(ARMED).toBe(false);
   expect(workflowProblems(text)).toEqual([]);
-  expect(Object.keys(doc.jobs)).toEqual(["gate", "package", "plan", "publish", "next-step"]);
+  expect(Object.keys(doc.jobs)).toEqual(["gate", "package", "candidate", "plan", "publish", "next-step"]);
   const publish = doc.jobs.publish;
   expect(publish["runs-on"]).toBe("ubuntu-latest");
-  expect(Object.keys(publish)).toEqual(["name", "needs", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"]);
-  expect(publish.needs).toEqual(["package", "plan"]);
+  expect(Object.keys(publish)).toEqual(["name", "needs", "if", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"]);
+  expect(publish.needs).toEqual(["gate", "package", "plan"]);
   expect(publish.permissions).toEqual({ contents: "read", "id-token": "write" });
   expect(Object.keys(publish.env).sort()).toEqual(["ARTIFACT_ID", "PLAN_SHA512", "SHA512", "TAG", "VERSION"]);
   // no checkout, no repository file, no node: the whole job's run text, tokenised — every step,
@@ -242,8 +242,8 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["the skip-check filter softened", inPublish((j) => must(j, "(any(.[]; .version == $v) | not)", "(any(.[]; .version == $v) | not) or true")), /byte for byte/],
     ["the skip-check dropped", inPublish((j) => must(j, " staged.json > /dev/null ||", " staged.json > /dev/null; true ||")), /byte for byte/],
     // needs, permissions, ids, duplicates
-    ["publish needing the gate too", inPublish((j) => must(j, "needs: [package, plan]", "needs: [gate, package, plan]")), /need exactly package and plan/],
-    ["publish not needing the plan job", inPublish((j) => must(j, "needs: [package, plan]", "needs: [package]")), /need exactly package and plan/],
+    ["publish not needing the gate", inPublish((j) => must(j, "needs: [gate, package, plan]", "needs: [package, plan]")), /need exactly gate, package and plan/],
+    ["publish not needing the plan job", inPublish((j) => must(j, "needs: [gate, package, plan]", "needs: [gate, package]")), /need exactly gate, package and plan/],
     ["id-token on the plan job", inPlan((j) => must(j, "      actions: read\n", "      actions: read\n      id-token: write\n")), /id-token|permission/],
     ["id-token missing from publish", inPublish((j) => must(j, "      id-token: write\n", "")), /permissions are not exactly/],
     ["actions: write on publish", inPublish((j) => must(j, "      id-token: write\n", "      id-token: write\n      actions: write\n")), /permission/],
@@ -260,7 +260,7 @@ test("each credential-job rule goes red when its line is mutated", () => {
     ["the package job exporting no artifact id", must(text, "      artifact_id: ${{ steps.upload.outputs.artifact-id }}\n", ""), /artifact_id/],
     // the first live step is scanned for repository code now that the armed refusal is gone: with
     // ARMED=false an inherited first-step exemption would let this through silently.
-    ["a repository invocation planted in the first live step", must(text, "          [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]", "          node scripts/evil.mjs\n          [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]"), /runs node|names the script/],
+    ["a repository invocation planted in the first live step", inPublish((j) => must(j, "          [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]", "          node scripts/evil.mjs\n          [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]")), /runs node|names the script/],
   ];
   for (const [label, mutated, re] of cases) {
     expect(mutated, `${label} did not change the file`).not.toBe(text);

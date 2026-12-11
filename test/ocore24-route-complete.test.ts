@@ -57,7 +57,11 @@ test("preflight: removing the environment-policy preflight is red through the ro
 });
 
 test("plan: softening the PROVEN == GITHUB_SHA proof is red through the route", () => {
-  const mutated = release.replace('test "$PROVEN" = "$GITHUB_SHA"', 'test "$PROVEN" = "$PROVEN"');
+  // The candidate job carries the same two-line HEAD/PROVEN proof, so target the plan job's copy.
+  const planAt = release.indexOf("\n  plan:\n");
+  const publishAt = release.indexOf("\n  publish:\n");
+  const planJob = release.slice(planAt, publishAt);
+  const mutated = release.slice(0, planAt) + planJob.replace('test "$PROVEN" = "$GITHUB_SHA"', 'test "$PROVEN" = "$PROVEN"') + release.slice(publishAt);
   expect(mutated).not.toBe(release);
   expect(route(mutated).join("\n")).toMatch(/plan step 2 run text/);
 });

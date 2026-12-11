@@ -135,16 +135,69 @@ type Step = Record<string, any>;
 const runOf = (step: Step | undefined) => String(step?.run ?? "");
 const isCheckout = (step: Step | undefined) => /actions\/checkout/.test(step?.uses ?? "");
 /** Exact job key sets: nothing else (container, services, outputs on the credential job) may carry a secret or start before the first step. */
-export const PUBLISH_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"];
-export const PLAN_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"];
-export const JOB_NAMES = ["gate", "package", "plan", "publish", "next-step"];
+export const PUBLISH_KEYS = ["name", "needs", "if", "runs-on", "timeout-minutes", "environment", "concurrency", "permissions", "env", "steps"];
+export const PLAN_KEYS = ["name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"];
+/** OCORE-40: the pack-only candidate job's exact key set. No environment, container, services or outputs. */
+export const CANDIDATE_KEYS = ["name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "steps"];
+export const JOB_NAMES = ["gate", "package", "candidate", "plan", "publish", "next-step"];
+/** OCORE-40 (DEC-317 a13): the mode guard that keeps every release-only job off the candidate path. */
+export const RELEASE_ONLY_IF = "needs.gate.outputs.mode == 'release'";
+export const CANDIDATE_IF = "needs.gate.outputs.mode == 'candidate'";
 const PKG_ARTIFACT = "${{ needs.package.outputs.artifact_id }}";
+const VERSION_EXPR = "${{ inputs.version }}";
+const UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
+/** The gate resolver's lines that must be present whole: a removed `mode=` write would leave a green no-op run. */
+export const RESOLVE_LINES = [
+  'if [[ "$REF" != "refs/heads/main" ]]; then',
+  'if [[ "$REF" == refs/tags/* ]]; then',
+  'if [[ "$REF" != refs/heads/* ]]; then',
+  "if ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then",
+  "if ! [[ $VERSION =~ ^1\\.0\\.0-rc\\.[1-9][0-9]*$ ]]; then",
+  'if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then',
+  'echo "mode=$MODE" >> "$GITHUB_OUTPUT"',
+  'echo "proven_sha=$SHA" >> "$GITHUB_OUTPUT"',
+];
+/** OCORE-40: the candidate job's run texts, pinned byte for byte so `|| true` cannot soften a check. */
+export const CANDIDATE_HEAD_RUN = 'test "$(git rev-parse HEAD)" = "$PROVEN"\ntest "$PROVEN" = "$GITHUB_SHA"\n';
+export const CANDIDATE_BUILD_RUN = "bun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test\nbun run build\nnode scripts/check-package.mjs\n";
+export const CANDIDATE_PREPARE_RUN = 'node scripts/prepare-release-manifest.mjs "$VERSION"';
+export const CANDIDATE_CHECK_RUN = 'node scripts/check-package.mjs --release "$VERSION"\nnode scripts/smoke-packed.mjs\n';
+export const CANDIDATE_PACK_RUN = 'mkdir candidate-out\nnpm pack --ignore-scripts --pack-destination candidate-out\ntarball="candidate-out/opum-ai-core-${VERSION}.tgz"\ntest -f "$tarball"\nintegrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"\necho "integrity=$integrity" >> "$GITHUB_OUTPUT"\necho "$tarball $integrity" | tee candidate-out/SHA512.txt\necho "tarball $tarball $integrity at $PROVEN" >> "$GITHUB_STEP_SUMMARY"\n';
+export const CANDIDATE_RECEIPT_RUN = 'mkdir candidate-receipt\nnode scripts/candidate-receipt.mjs \\\n  --repository "$REPOSITORY" \\\n  --workflow "$WORKFLOW" \\\n  --run-id "$RUN_ID" \\\n  --run-attempt "$RUN_ATTEMPT" \\\n  --ref "$REF" \\\n  --sha "$SHA" \\\n  --name "@opum-ai/core" \\\n  --version "$VERSION" \\\n  --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \\\n  --integrity "$INTEGRITY" \\\n  --out candidate-receipt/candidate-receipt.json\ncat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"\n';
+export const CANDIDATE_REPROVE_RUN = 'got="sha512-$(openssl dgst -sha512 -binary "candidate-out/opum-ai-core-${VERSION}.tgz" | openssl base64 -A)"\n[[ "$got" == "$INTEGRITY" ]] || { echo "::error::the candidate tarball changed after its receipt was written (sha512 mismatch); refusing"; exit 1; }\n';
 const SETUP_NODE = PUBLISH_USES[1]!;
 const DOWNLOAD = PUBLISH_USES[2]!;
 const CHECKOUT = PUBLISH_USES[0]!;
+/** OCORE-40: the candidate job's live steps, in order, each pinned whole: its uses/with, or its exact run, env and id. */
+export const CANDIDATE_BODY: Want[] = [
+  { uses: CHECKOUT, with: { ref: PROVEN_EXPR, "persist-credentials": false } },
+  { run: CANDIDATE_HEAD_RUN, env: { PROVEN: PROVEN_EXPR } },
+  { uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", with: { "bun-version-file": ".bun-version" } },
+  { uses: SETUP_NODE, with: { "node-version": 22 } },
+  { run: CANDIDATE_BUILD_RUN },
+  { run: CANDIDATE_PREPARE_RUN, env: { VERSION: VERSION_EXPR } },
+  { run: CANDIDATE_CHECK_RUN, env: { VERSION: VERSION_EXPR } },
+  { id: "pack", run: CANDIDATE_PACK_RUN, env: { VERSION: VERSION_EXPR, PROVEN: PROVEN_EXPR } },
+  {
+    run: CANDIDATE_RECEIPT_RUN,
+    env: {
+      VERSION: VERSION_EXPR,
+      REPOSITORY: "${{ github.repository }}",
+      WORKFLOW: "${{ github.workflow }}",
+      RUN_ID: "${{ github.run_id }}",
+      RUN_ATTEMPT: "${{ github.run_attempt }}",
+      REF: "${{ github.ref }}",
+      SHA: PROVEN_EXPR,
+      INTEGRITY: "${{ steps.pack.outputs.integrity }}",
+    },
+  },
+  { run: CANDIDATE_REPROVE_RUN, env: { VERSION: VERSION_EXPR, INTEGRITY: "${{ steps.pack.outputs.integrity }}" } },
+  { name: "Upload the candidate tarballs", uses: UPLOAD, with: { name: "candidate-tarballs", path: "candidate-out/", "if-no-files-found": "error", "retention-days": 45 } },
+  { name: "Upload the candidate receipt", uses: UPLOAD, with: { name: "candidate-receipt", path: "candidate-receipt/", "if-no-files-found": "error", "retention-days": 45 } },
+];
 const DOWNLOAD_WITH = { "artifact-ids": PKG_ARTIFACT, path: "dl", "merge-multiple": true };
 
-type Want = { uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string>; id?: string };
+type Want = { name?: string; uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string>; id?: string };
 /** The plan job's steps, in order, each pinned whole (secret-free; it runs repository code at the proven SHA). */
 export const PLAN_BODY: Want[] = [
   { uses: CHECKOUT, with: { ref: PROVEN_EXPR, "persist-credentials": false } },
@@ -162,13 +215,22 @@ export const PLAN_OUTPUTS = { version: "${{ steps.verify.outputs.version }}", ta
  * changed default or a loosened `required` is a reviewable change, not a silent one.
  */
 export const RELEASE_INPUTS = {
+  mode: {
+    description:
+      "release runs the staged publish path (from main only); candidate packs a 1.0.0-rc.N candidate from a named branch and reaches no stage, publish, environment or credential step (OCORE-40, DEC-317 a13).",
+    type: "choice",
+    options: ["release", "candidate"],
+    default: "release",
+  },
   version: {
-    description: "The release version: 1.0.0-rc.N (staging) or 1.0.0 (promotion). N is a positive integer with no leading zero.",
+    description:
+      "The release version: 1.0.0-rc.N (a candidate, or release staging) or 1.0.0 (promotion). N is a positive integer with no leading zero.",
     type: "string",
     required: true,
   },
   tag: {
-    description: "The dist-tag: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest.",
+    description:
+      "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode.",
     type: "choice",
     options: ["release-candidate", "latest"],
     default: "release-candidate",
@@ -259,9 +321,10 @@ function pinSteps(label: string, body: Step[], want: Want[]): string[] {
   body.forEach((step, i) => {
     const w = want[i];
     if (w === undefined) return;
-    const wantKeys = w.uses ? ["uses", "with"] : ["name", "shell", "run", ...(w.env ? ["env"] : []), ...(w.id ? ["id"] : [])];
+    const wantKeys = w.uses ? ["uses", "with", ...(w.name !== undefined ? ["name"] : [])] : ["name", "shell", "run", ...(w.env ? ["env"] : []), ...(w.id ? ["id"] : [])];
     if (Object.keys(step).sort().join() !== wantKeys.sort().join()) problems.push(`${label} step ${i + 1} keys [${Object.keys(step)}] are not exactly [${wantKeys}]`);
     if (w.uses !== undefined) {
+      if (w.name !== undefined && step.name !== w.name) problems.push(`${label} step ${i + 1} name is not ${JSON.stringify(w.name)}`);
       if (String(step.uses).split(" ")[0] !== w.uses) problems.push(`${label} step ${i + 1} is not ${w.uses}`);
       if (canon(step.with) !== canon(w.with)) problems.push(`${label} step ${i + 1} (${w.uses.split("@")[0]}) with: is not exactly its pinned keys and values`);
     } else {
@@ -308,6 +371,19 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   else if (canon(dispatch) !== canon({ inputs: RELEASE_INPUTS })) problems.push("the workflow_dispatch inputs are not exactly the pinned version and tag inputs");
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
   if (Object.keys(doc.jobs).join() !== JOB_NAMES.join()) problems.push(`the job names are [${Object.keys(doc.jobs)}], not exactly [${JOB_NAMES}]`);
+
+  // OCORE-40 (DEC-317 a13): the mode gate. Every release-only job carries exactly the release
+  // guard, so a candidate dispatch reaches no package, plan, stage, publish, environment or
+  // credential step. The which-run proof is release-only too: a candidate is tied to its ref and
+  // sha by the receipt, not by the DEC-331 which-run proof.
+  for (const name of ["package", "plan", "publish", "next-step"]) {
+    const job = doc.jobs[name];
+    if (job !== undefined && job.if !== RELEASE_ONLY_IF)
+      problems.push(`job ${name} is not gated on exactly the release mode (if: ${JSON.stringify(job.if)})`);
+  }
+  const proveStep = (doc.jobs.gate?.steps ?? []).find((step: Step) => runOf(step).includes("prove-run.mjs")) as Step | undefined;
+  if (proveStep !== undefined && proveStep.if !== "steps.resolve.outputs.mode == 'release'")
+    problems.push("the which-run proof is not gated on exactly the release mode");
 
   for (const [name, job] of Object.entries(doc.jobs)) {
     const text = JSON.stringify(job);
@@ -376,10 +452,47 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
     }
   }
 
+  // OCORE-40: the pack-only candidate job at the gate's proven SHA. Its twelve steps are pinned
+  // whole (uses/with, or the exact run text, env and id), so a softened command (`|| true`), a
+  // removed re-proof step or a replaced prepare run goes red rather than passing on a substring.
+  const candidateJob = doc.jobs.candidate;
+  if (candidateJob === undefined) problems.push("there is no candidate job");
+  else {
+    const cJobs: Step[] = candidateJob.steps ?? [];
+    if (Object.keys(candidateJob).sort().join() !== CANDIDATE_KEYS.slice().sort().join())
+      problems.push(`the candidate job keys [${Object.keys(candidateJob)}] are not exactly [${CANDIDATE_KEYS}]`);
+    if (candidateJob.if !== CANDIDATE_IF)
+      problems.push(`the candidate job is not gated on exactly the candidate mode (if: ${JSON.stringify(candidateJob.if)})`);
+    if ([candidateJob.needs].flat().slice().sort().join() !== "gate") problems.push("the candidate job does not need exactly the gate");
+    if (canon(candidateJob.permissions) !== canon({ contents: "read" })) problems.push("the candidate job permissions are not exactly contents: read");
+    if (candidateJob["timeout-minutes"] !== 20) problems.push("the candidate job timeout is not exactly 20 minutes");
+    const cRuns = cJobs.map(runOf);
+    // Run texts keep their real newlines; JSON.stringify would turn a line start into `\n`, where
+    // `\b` before the next word fails. Test both, so a call at the start of a line is still seen.
+    const cText = [JSON.stringify(candidateJob), ...cRuns].join("\n");
+    if (/registry\.npmjs\.org|NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN|\bsecrets\b|id-token|environment/i.test(cText))
+      problems.push("the candidate job names a registry, a token, a secret, an id-token or an environment");
+    // Any publisher, not just npm: the job installs bun, so `bun publish` must be caught too.
+    if (/\b(?:npm|bun|yarn|pnpm|npx|bunx)\b[^\n]*\b(?:publish|stage)\b/i.test(cText)) problems.push("the candidate job runs a stage or publish command");
+    if (cJobs.some((step) => step.if !== undefined)) problems.push("a candidate step has an if:");
+    problems.push(...pinSteps("candidate", cJobs, CANDIDATE_BODY));
+    const uploads = cJobs.filter((step) => /actions\/upload-artifact@/.test(String(step.uses ?? "")));
+    if (uploads.length !== 2) problems.push(`the candidate job has ${uploads.length} upload-artifact steps, expected exactly 2`);
+  }
+
   // gate and package (OCORE-17).
   const gate: Step[] = doc.jobs.gate?.steps ?? [];
   const pack: Step[] = doc.jobs.package?.steps ?? [];
-  if (!runOf(gate[0]).includes("refs/heads/main")) problems.push("the main refusal is not the first gate step");
+  const resolveRun = runOf(gate[0]);
+  if (!resolveRun.includes("refs/heads/main")) problems.push("the main refusal is not the first gate step");
+  // OCORE-40: the resolver's rules and its own output writes, each present as a whole line. A deleted
+  // `echo mode=$MODE` would otherwise leave every job skipped and the run green with no candidate.
+  const resolveLines = resolveRun.split("\n").map((line) => line.trim());
+  for (const line of RESOLVE_LINES) if (!resolveLines.includes(line)) problems.push(`the gate's mode/ref/version resolver is missing the line: ${line}`);
+  if (doc.jobs.gate?.outputs?.mode !== "${{ steps.resolve.outputs.mode }}") problems.push("the gate does not export mode from the resolver");
+  if (doc.jobs.gate?.outputs?.proven_sha !== "${{ steps.resolve.outputs.proven_sha }}") problems.push("the gate does not export proven_sha from the resolver");
+  if (doc.jobs.package?.needs !== "gate") problems.push("the package job does not need exactly the gate");
+  if ([doc.jobs["next-step"]?.needs].flat().slice().sort().join() !== "gate,publish") problems.push("the next-step job does not need exactly gate and publish");
   if (!isCheckout(gate[1])) problems.push("gate does not check out directly after the main refusal");
   const prove = gate.map(runOf).find((run) => run.includes("prove-run.mjs")) ?? "";
   if (!prove.includes('--head-sha "$SHA"')) problems.push("the proof is not against --head-sha $SHA");
@@ -417,7 +530,7 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   const job = doc.jobs[PUBLISH];
   if (job === undefined) return [...problems, "there is no publish job"];
   const steps: Step[] = job.steps ?? [];
-  if ([job.needs].flat().slice().sort().join() !== "package,plan") problems.push("the publish job does not need exactly package and plan");
+  if ([job.needs].flat().slice().sort().join() !== "gate,package,plan") problems.push("the publish job does not need exactly gate, package and plan");
   if (canon(job.env) !== canon(PUBLISH_ENV)) problems.push("the publish job env values are not exactly the pinned expressions");
   if (armed && (steps[0]?.uses !== undefined || runOf(steps[0]) !== REFUSAL_RUN || Object.keys(steps[0] ?? {}).sort().join() !== "name,run,shell"))
     problems.push("the fail-closed refusal is not the publish job's first step");

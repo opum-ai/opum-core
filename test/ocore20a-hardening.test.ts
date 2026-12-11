@@ -15,8 +15,6 @@ import { ciWorkflowProblems, workflowProblems, yamlKeyProblems } from "./release
 
 const root = join(__dirname, "..");
 const text = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
-const START = text.indexOf("\n  publish:\n");
-const inPublish = (change: (job: string) => string) => text.slice(0, START) + change(text.slice(START));
 const made: string[] = [];
 afterAll(() => {
   for (const dir of made) rmSync(dir, { recursive: true, force: true });
@@ -30,11 +28,11 @@ test("the scanner refuses a duplicate key and a << merge key; a clean file and a
   expect(yamlKeyProblems("a:\n  run: |\n    x: 1\n    x: 2\n  b: 1\n")).toEqual([]);
   const cases: Array<[string, string, RegExp]> = [
     ["a second publish: job", text + "\n  publish:\n    runs-on: ubuntu-latest\n    steps: []\n", /duplicate key publish/],
-    ["a second steps: key in publish", text.replace("    steps:\n      - name: Refuse", "    steps: []\n    steps:\n      - name: Refuse"), /duplicate key steps/],
+    ["a second steps: key in publish", text.replace("    steps:\n      - name: Re-check the values this job received (presence and grammar)", "    steps: []\n    steps:\n      - name: Re-check the values this job received (presence and grammar)"), /duplicate key steps/],
     ["a second env: key in publish", text.replace("    env:\n      VERSION:", "    env:\n      VERSION: x\n    env:\n      VERSION:"), /duplicate key env/],
     ["a duplicate key inside a step", text.replace("        run: |\n          test \"$(git rev-parse HEAD)\" = \"$PROVEN\"\n", "        run: |\n          test \"$(git rev-parse HEAD)\" = \"$PROVEN\"\n        run: true\n"), /duplicate key run/],
     ["a << merge key", text.replace("    env:\n      VERSION:", "    <<: {x: y}\n    env:\n      VERSION:"), /merge key/],
-    ["an anchor", text.replace("    needs: [package, plan]\n    runs-on: ubuntu-latest\n    timeout-minutes: 20", "    needs: [package, plan]\n    runs-on: &r ubuntu-latest\n    timeout-minutes: 20"), /anchor or alias/],
+    ["an anchor", text.replace("    needs: [gate, package, plan]\n    if: needs.gate.outputs.mode == 'release'\n    runs-on: ubuntu-latest\n    timeout-minutes: 20", "    needs: [gate, package, plan]\n    if: needs.gate.outputs.mode == 'release'\n    runs-on: &r ubuntu-latest\n    timeout-minutes: 20"), /anchor or alias/],
     ["an alias of an anchor", text.replace("    runs-on: ubuntu-latest\n    timeout-minutes: 20", "    runs-on: &r ubuntu-latest\n    timeout-minutes: 20").replace("  next-step:\n    name:", "  next-step:\n    x: *r\n    name:"), /anchor or alias/],
   ];
   for (const [label, source, re] of cases) {

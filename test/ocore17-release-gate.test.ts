@@ -173,7 +173,7 @@ test("the release workflow holds no credential, id-token, environment or publish
     ["a self-hosted runner", text.replace("runs-on: ubuntu-latest", "runs-on: self-hosted"), /self-hosted/],
     ["an unpinned job-level uses", text + "\n  caller:\n    uses: owner/repo/.github/workflows/x.yml@v1\n", /reusable-workflow call/],
     ["a pinned remote reusable-workflow job", text + "\n  caller:\n    uses: owner/repo/.github/workflows/x.yml@" + "a".repeat(40) + "\n", /reusable-workflow call/],
-    ["the gate checkout above the main refusal", text.replace(GATE_CHECKOUT, "").replace("      - name: Refuse a dispatch", GATE_CHECKOUT + "      - name: Refuse a dispatch"), /main refusal is not the first/],
+    ["the gate checkout above the main refusal", text.replace(GATE_CHECKOUT, "").replace("      - name: Resolve the mode", GATE_CHECKOUT + "      - name: Resolve the mode"), /main refusal is not the first/],
     ["HEAD == PROVEN replaced by true", text.replace('run: test "$(git rev-parse HEAD)" = "$PROVEN"', 'run: "true"'), /directly after the package checkout/],
     ["HEAD compared against another value", text.replace('= "$PROVEN"', '= "x"'), /directly after the package checkout/],
     ["the package checkout away from proven_sha", text.replace("ref: ${{ needs.gate.outputs.proven_sha }}", "ref: ${{ github.sha }}"), /not at the gate's proven_sha/],
@@ -208,15 +208,31 @@ test("the package job needs the gate, checks out the proven SHA and runs the G2 
   expect(doc.jobs.gate.steps.some((step: any) => String(step.run ?? "").includes("prove-run.mjs"))).toBe(true);
 });
 
-/** The gate's first step, run for real under bash with a given ref and version. */
-function runGuard(ref: string, version: string) {
+/** The gate's first step, run for real under bash with a given ref, version and mode. */
+function runGuard(ref: string, version: string, mode = "release") {
   const doc = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8")) as any;
   const guard = doc.jobs.gate.steps[0];
+  const dir = tmp();
+  const output = join(dir, "github-output");
+  writeFileSync(output, "");
   return spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", guard.run], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", REF: ref, VERSION: version },
+    env: { PATH: process.env.PATH ?? "", REF: ref, VERSION: version, MODE: mode, SHA, GITHUB_OUTPUT: output },
   });
 }
+
+test("candidate mode admits only a named branch ref and only a 1.0.0-rc.N version", () => {
+  for (const ref of ["refs/heads/release/1.0.0-rc.1", "refs/heads/feat/OCORE-40-pack", "refs/heads/main"])
+    expect(runGuard(ref, "1.0.0-rc.1", "candidate").status, ref).toBe(0);
+  for (const ref of ["refs/tags/v1.0.0-rc.1", "refs/tags/1.0.0-rc.1", "refs/pull/1/merge", "refs/heads", ""])
+    expect(runGuard(ref, "1.0.0-rc.1", "candidate").status, JSON.stringify(ref)).toBe(1);
+  for (const version of ["1.0.0", "1.0.0-rc.0", "1.0.0-rc.01", "1.0.1", ""])
+    expect(runGuard("refs/heads/x", version, "candidate").status, version).toBe(1);
+  // A mode outside the choice refuses, and release mode still admits only main.
+  expect(runGuard("refs/heads/main", "1.0.0", "pack-only").status).toBe(1);
+  expect(runGuard("refs/heads/main", "", "release").status).toBe(1);
+  expect(runGuard("refs/heads/dev", "1.0.0-rc.1", "release").status).toBe(1);
+});
 
 test("the workflow's version guard accepts good versions and refuses a newline-smuggled one", () => {
   const doc = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8")) as any;
