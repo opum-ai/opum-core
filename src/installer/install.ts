@@ -15,6 +15,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { exitCodes } from "../contract/exit-codes.js";
 import {
   detectModulePresence,
   listOpumCommandsOnPath,
@@ -53,15 +54,26 @@ export interface InstallerIo {
   readonly stderr: { write(chunk: string): void };
 }
 
-/** The installer seam, injectable so tests never touch the real machine (AC4). */
+/**
+ * The installer seam, injectable so tests never touch the real machine (AC4).
+ * `versionInfo` reads a package's registry version and its deprecation flag in
+ * one lookup: with no version it is the registry's latest, with one it is that
+ * exact version (OCORE-47, DEC-317 (a12) item 3).
+ */
 export interface InstallerDeps {
   detect(): PackageManager;
   globalRoot(manager: PackageManager): string | null;
   run(manager: PackageManager, args: readonly string[]): ManagerRunResult;
-  latestVersion(manager: PackageManager, packageName: string): string | null;
+  versionInfo(manager: PackageManager, packageName: string, version?: string): VersionInfo | null;
   installedVersion(manager: PackageManager, packageName: string): string | null;
   listOnPath(): readonly ResolvedCommand[];
   detectPresence(id: string): DetectedCommand | null;
+}
+
+/** One published version and whether the registry marks it deprecated. */
+export interface VersionInfo {
+  readonly version: string;
+  readonly deprecated: boolean;
 }
 
 /** The accepted module ids, for the unknown-module message. */
@@ -83,6 +95,49 @@ export function isExactVersion(value: string): boolean {
   return EXACT_VERSION.test(value);
 }
 
+/** The lowest version `opum add` may install (DEC-317 (a12) item 3). */
+export const MINIMUM_INSTALL_VERSION = "1.0.0";
+
+/**
+ * True when `version` sorts below 1.0.0 by semver comparison: every 0.x,
+ * including the 0.0.0 name-reservation stub, and 1.0.0-<prerelease> (which
+ * sorts below its release). Build metadata is ignored, and a 1.x.y above
+ * 1.0.0 is not below the floor.
+ */
+export function isBelowInstallFloor(version: string): boolean {
+  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
+  if (match === null) return false; // only exact versions reach here; isExactVersion refused the rest
+  const major = Number(match[1]);
+  if (major !== 1) return major < 1;
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (minor !== 0 || patch !== 0) return false; // a later 1.x.y is above 1.0.0
+  return match[4] !== undefined; // 1.0.0-<prerelease> sorts below 1.0.0
+}
+
+/**
+ * Parse one `versionInfo` answer. npm and pnpm are asked for `version` and
+ * `deprecated` together and print an object when both exist, a bare string when
+ * only the version does; bun prints the version's manifest. Anything else —
+ * empty output, another shape, an inexact version — is unreadable (null), never
+ * a guess.
+ */
+export function parseVersionInfo(text: string): VersionInfo | null {
+  if (text.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed === "string") return isExactVersion(parsed) ? { version: parsed, deprecated: false } : null;
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as { version?: unknown; deprecated?: unknown };
+  if (typeof record.version !== "string" || !isExactVersion(record.version)) return null;
+  const deprecated = record.deprecated;
+  return { version: record.version, deprecated: typeof deprecated === "string" && deprecated.length > 0 };
+}
+
 /** Strip one trailing newline (LF or CRLF) from a manager's stdout. */
 export function trimTrailingNewline(value: string): string {
   if (value.endsWith("\r\n")) return value.slice(0, -2);
@@ -101,6 +156,22 @@ function refuseVersion(
     `opum: refusing ${source} ${JSON.stringify(value)} for ${packageName}; expected an exact version\n`,
   );
   return 1;
+}
+
+/** Refuse a version below the 1.0.0 floor (DEC-317 (a12) item 3): exit 6, naming the version and the fix. */
+function refuseBelowFloor(io: InstallerIo, packageName: string, version: string): number {
+  io.stderr.write(
+    `opum: refusing to install ${packageName}@${version}: it is below ${MINIMUM_INSTALL_VERSION}, so it is not a release (the 0.0.0 is only the name reservation). Install the pair-mate first so its pair-locked ${MINIMUM_INSTALL_VERSION} version is used, or wait for a ${MINIMUM_INSTALL_VERSION} release. Nothing was installed.\n`,
+  );
+  return exitCodes.validationOrDrift;
+}
+
+/** Refuse a resolved version the registry marks deprecated (DEC-317 (a12) item 3). */
+function refuseDeprecated(io: InstallerIo, packageName: string, version: string): number {
+  io.stderr.write(
+    `opum: refusing to install ${packageName}@${version}: the registry marks it deprecated. Install the pair-mate first so its pair-locked version is used, or wait for a current ${MINIMUM_INSTALL_VERSION}-or-later release. Nothing was installed.\n`,
+  );
+  return exitCodes.validationOrDrift;
 }
 
 /** The install subcommand plus the fixed flags and validated specs. */
@@ -138,6 +209,7 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
 
   const manager = deps.detect();
   let version: string | null = null;
+  let deprecated = false;
   if (ADD_USES_PAIR_MATE_VERSION) {
     const mate = mateOf(module);
     if (mate !== undefined) {
@@ -147,13 +219,23 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
         // silently fall back to the registry latest.
         if (!isExactVersion(mateVersion))
           return refuseVersion(io, mate.packageName, mateVersion, "the installed mate version");
-        version = mateVersion;
+        // The mate's version is a registry version too, so read its metadata:
+        // a pair-locked install must not take a deprecated version either.
+        const info = deps.versionInfo(manager, module.packageName, mateVersion);
+        if (info === null || info.version !== mateVersion) {
+          io.stderr.write(
+            `opum: could not read the registry metadata for ${module.packageName}@${mateVersion} from ${manager}; refusing to install an unverified version\n`,
+          );
+          return 1;
+        }
+        version = info.version;
+        deprecated = info.deprecated;
       }
     }
   }
   if (version === null) {
-    const latest = deps.latestVersion(manager, module.packageName);
-    if (latest === null) {
+    const info = deps.versionInfo(manager, module.packageName);
+    if (info === null) {
       // No unpinned fallback: an install whose version we could not read must
       // refuse, naming the package and the manager (opum-doc review of #10).
       io.stderr.write(
@@ -161,10 +243,17 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
       );
       return 1;
     }
-    if (!isExactVersion(latest))
-      return refuseVersion(io, module.packageName, latest, "the registry version");
-    version = latest;
+    if (!isExactVersion(info.version))
+      return refuseVersion(io, module.packageName, info.version, "the registry version");
+    version = info.version;
+    deprecated = info.deprecated;
   }
+
+  // DEC-317 (a12) item 3, after resolution and BEFORE any install: the 0.0.0
+  // stub (and every 0.x) is never installable, and neither is a deprecated
+  // version. Both are the command contract's validation/drift refusal (6).
+  if (isBelowInstallFloor(version)) return refuseBelowFloor(io, module.packageName, version);
+  if (deprecated) return refuseDeprecated(io, module.packageName, version);
 
   const spec = `${module.packageName}@${version}`;
   return report(deps.run(manager, installArgs(manager, [spec])), io);
@@ -220,7 +309,7 @@ function pairTarget(
     return null;
   }
   const latest = fullPair.map(
-    (module) => [module, deps.latestVersion(manager, module.packageName)] as const,
+    (module) => [module, deps.versionInfo(manager, module.packageName)?.version ?? null] as const,
   );
   for (const [module, version] of latest) {
     if (version !== null && !isExactVersion(version)) {
@@ -335,22 +424,27 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     detect: () => detectManager(env),
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
-    latestVersion: (manager, packageName) => {
+    versionInfo: (manager, packageName, version) => {
       // The lookup must not read a registry from the cwd (opum-doc review of
       // #10): npm and bun take `-g`; pnpm rejects `-g`, so it gets an explicit
       // registry. runManager additionally pins the cwd to packageRoot.
+      const spec = version === undefined ? packageName : `${packageName}@${version}`;
+      // npm and pnpm answer `version` and `deprecated` in one JSON document
+      // (an object when both fields exist, a bare string when only the version
+      // does). bun's `pm view` prints only the first requested field, so it is
+      // asked for the version's manifest instead.
       const args =
-        manager === "npm"
-          ? ["view", "-g", packageName, "version"]
-          : manager === "bun"
-            ? ["pm", "view", "-g", packageName, "version"]
-            : ["view", `--registry=${PUBLIC_REGISTRY}`, packageName, "version"];
+        manager === "bun"
+          ? ["pm", "view", "-g", spec, "--json"]
+          : manager === "npm"
+            ? ["view", "-g", spec, "version", "deprecated", "--json"]
+            : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
       const result = runManager(manager, args, env);
       if (result.status !== 0) return null;
       // Strip only the trailing newline; anything else (spaces, extra text)
-      // stays and is rejected by isExactVersion rather than silently accepted.
-      const version = trimTrailingNewline(result.stdout);
-      return version.length > 0 ? version : null;
+      // stays and fails the JSON parse (or isExactVersion) rather than being
+      // silently accepted.
+      return parseVersionInfo(trimTrailingNewline(result.stdout));
     },
     installedVersion: (manager, packageName) => {
       const root = globalRoot(manager, env);
