@@ -1,15 +1,19 @@
 name: Release
 
 # OCORE-17 and OCORE-18 (slices of OCORE-7; DEC-331, ODOC-664, tag at finalize
-# per opum-ai/opum-doc#2330; OCORE-24, DEC-331 (a7): option B). The GATE, PACKAGE and
-# PLAN jobs hold no credential. The PUBLISH job is the only job with id-token, the
-# npm-release environment and the stage-only token; it has NO checkout and runs NO
-# repository code. OCORE-24 PR 2 removed its fail-closed first step once the
-# route-complete test proved every route leg. Manual dispatch only (from main),
-# so committing or tagging can never start a release.
+# per opum-ai/opum-doc#2330; OCORE-24, DEC-331 (a7): option B; OCORE-40, DEC-317
+# (a13): the pack-only candidate). The GATE, PACKAGE, PLAN and CANDIDATE jobs hold
+# no credential. The PUBLISH job is the only job with id-token, the npm-release
+# environment and the stage-only token; it has NO checkout and runs NO repository
+# code. OCORE-24 PR 2 removed its fail-closed first step once the route-complete
+# test proved every route leg. Manual dispatch only (release from main, a
+# candidate from a named branch ref), so committing or tagging can never start a
+# release.
 #
-# gate:    proves WHICH CI run built the dispatched commit (the which-run proof,
-#          DEC-331 (a4)(i)) and fixes the PROVEN SHA every later job checks out.
+# gate:    resolves the mode and refuses a ref or version that mode does not admit,
+#          then fixes the PROVEN SHA (the dispatched sha) every later job checks
+#          out. In release mode it also proves WHICH CI run built the dispatched
+#          commit (the which-run proof, DEC-331 (a4)(i)).
 # package: builds at the PROVEN SHA, runs the source gates, removes
 #          `"private": true` and sets the release version in ITS OWN CHECKOUT
 #          (dev is never edited), checks that copy in release mode, packs it and
@@ -66,7 +70,6 @@ jobs:
     outputs:
       proven_sha: ${{ steps.resolve.outputs.proven_sha }}
       mode: ${{ steps.resolve.outputs.mode }}
-      run_id: ${{ steps.prove.outputs.run_id }}
     steps:
       - name: Resolve the mode, and refuse a ref or version that mode does not admit
         id: resolve
@@ -94,7 +97,7 @@ jobs:
               ;;
             candidate)
               # A candidate is packed from a NAMED BRANCH ref, never a tag ref
-              # (DEC-317 a13). It reaches no registry: the release-only jobs are
+              # (DEC-317 a13). It reaches no registry write: the release-only jobs are
               # gated on mode == release below.
               if [[ "$REF" == refs/tags/* ]]; then
                 echo "::error::a candidate must be dispatched from a named branch ref, never a tag: $(safe "$REF")"
@@ -127,7 +130,6 @@ jobs:
         with:
           node-version: 22
       - name: Prove which CI run built this commit (release mode only; DEC-331 (a4)(i))
-        id: prove
         if: steps.resolve.outputs.mode == 'release'
         shell: bash
         env:
@@ -138,7 +140,6 @@ jobs:
           gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100" --jq '.workflow_runs' > runs.json
           node scripts/prove-run.mjs --runs-json runs.json --path .github/workflows/ci.yml \
             --event push --head-repository "$REPO" --head-sha "$SHA" | tee proof.txt
-          grep -E '^(run_id|proven_sha)=' proof.txt >> "$GITHUB_OUTPUT"
 
   package:
     name: package (at the proven SHA)
@@ -288,7 +289,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           REPOSITORY: ${{ github.repository }}
-          WORKFLOW: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           REF: ${{ github.ref }}
@@ -298,7 +299,7 @@ jobs:
           mkdir candidate-receipt
           node scripts/candidate-receipt.mjs \
             --repository "$REPOSITORY" \
-            --workflow "$WORKFLOW" \
+            --workflow-ref "$WORKFLOW_REF" \
             --run-id "$RUN_ID" \
             --run-attempt "$RUN_ATTEMPT" \
             --ref "$REF" \

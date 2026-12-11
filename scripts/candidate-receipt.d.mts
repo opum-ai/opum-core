@@ -16,9 +16,11 @@ export interface CandidateReceipt {
 }
 export function sha512Integrity(bytes: Uint8Array | string): string;
 export function candidateFilename(name: string, version: string): string;
+/** The workflow FILE PATH derived from GITHUB_WORKFLOW_REF, or a throw. */
+export function workflowPathFromRef(repository: unknown, workflowRef: unknown): string;
 export function buildCandidateReceipt(input: {
   repository?: unknown;
-  workflow?: unknown;
+  workflowRef?: unknown;
   runId?: unknown;
   runAttempt?: unknown;
   ref?: unknown;

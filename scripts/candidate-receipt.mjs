@@ -11,6 +11,13 @@
 // run_id, run_attempt, ref (github.ref), sha (40 lowercase hex) and tarballs[],
 // each tarball carrying name, version, filename and integrity. Integrity is
 // `sha512-<base64>`, the exact form of npm's dist.integrity.
+//
+// `workflow` is the workflow FILE PATH (`.github/workflows/release.yml`), never a
+// display name (OCORE-42, the ruled N5): a workflow's `name:` is a free-text label
+// that another file can carry, while the path names the one file that ran. It is
+// derived from GITHUB_WORKFLOW_REF (`<owner>/<repo>/<path>@<ref>`) by stripping
+// the repository prefix and the `@refs/...` suffix; a value that does not yield a
+// path matching `^\.github/workflows/[^/]+\.ya?ml$` is a refusal, never a fallback.
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
@@ -26,7 +33,10 @@ const SHA = /^[0-9a-f]{40}$/;
  */
 const BRANCH = /^refs\/heads\/[^\s\x00-\x1f\x7f]+$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const WORKFLOW = /^[A-Za-z0-9 ._\/:-]{1,200}$/;
+/** The workflow file path: one file directly in .github/workflows, never a display name. */
+const WORKFLOW_PATH = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+/** The `@refs/...` suffix of GITHUB_WORKFLOW_REF: a git ref, no whitespace or control characters. */
+const WORKFLOW_REF_SUFFIX = /^@refs\/[^\s\x00-\x1f\x7f]+$/;
 const COUNT = /^[1-9][0-9]{0,17}$/;
 /** The candidate contract's package name is scoped (@opum-ai/core). */
 const NAME = /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
@@ -54,14 +64,36 @@ export function candidateFilename(name, version) {
 }
 
 /**
+ * Derive the workflow FILE PATH from GITHUB_WORKFLOW_REF (`<owner>/<repo>/<path>@<ref>`).
+ * The reference must sit under `repository`, carry an `@refs/...` suffix, and the remainder
+ * must be one file directly in `.github/workflows` with a `.yml` or `.yaml` extension.
+ * Anything else refuses: there is no fallback to `github.workflow` or `GITHUB_WORKFLOW`
+ * (the display name), because a display name does not identify the file that ran.
+ */
+export function workflowPathFromRef(repository, workflowRef) {
+  if (typeof repository !== "string" || !REPOSITORY.test(repository)) fail(`repository ${JSON.stringify(repository)} is not owner/name`);
+  const ref = string(workflowRef, "workflow_ref");
+  const prefix = `${repository}/`;
+  if (!ref.startsWith(prefix))
+    fail(`workflow_ref ${JSON.stringify(ref)} does not start with ${JSON.stringify(prefix)} (GITHUB_WORKFLOW_REF is <owner>/<repo>/<path>@<ref>)`);
+  const rest = ref.slice(prefix.length);
+  const at = rest.indexOf("@refs/");
+  if (at === -1) fail(`workflow_ref ${JSON.stringify(ref)} carries no @refs/... suffix`);
+  const path = rest.slice(0, at);
+  if (!WORKFLOW_REF_SUFFIX.test(rest.slice(at))) fail(`workflow_ref ${JSON.stringify(ref)} has a malformed @refs/... suffix`);
+  if (!WORKFLOW_PATH.test(path))
+    fail(`workflow_ref ${JSON.stringify(ref)} does not name one file in .github/workflows with a .yml or .yaml extension (got ${JSON.stringify(path)})`);
+  return path;
+}
+
+/**
  * Validate every receipt input, recompute the tarball's integrity, and return
  * the receipt object. Throws on any missing, malformed or mismatched value.
  */
 export function buildCandidateReceipt(input) {
   const repository = string(input.repository, "repository");
   if (!REPOSITORY.test(repository)) fail(`repository ${JSON.stringify(repository)} is not owner/name`);
-  const workflow = string(input.workflow, "workflow");
-  if (!WORKFLOW.test(workflow)) fail(`workflow ${JSON.stringify(workflow)} is not a workflow name`);
+  const workflow = workflowPathFromRef(repository, input.workflowRef);
   const runId = string(input.runId, "run_id");
   if (!COUNT.test(runId) || !Number.isSafeInteger(Number(runId))) fail(`run_id ${JSON.stringify(runId)} is not a positive integer`);
   const runAttempt = string(input.runAttempt, "run_attempt");
@@ -111,7 +143,7 @@ function main(argv) {
   try {
     const receipt = buildCandidateReceipt({
       repository: flag("repository"),
-      workflow: flag("workflow"),
+      workflowRef: flag("workflow-ref"),
       runId: flag("run-id"),
       runAttempt: flag("run-attempt"),
       ref: flag("ref"),
@@ -122,7 +154,7 @@ function main(argv) {
       integrity: flag("integrity"),
     });
     if (out === undefined || out === "") {
-      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow <name> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --out <file>");
+      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --out <file>");
       return 2;
     }
     writeFileSync(out, `${JSON.stringify(receipt, null, 2)}\n`);
