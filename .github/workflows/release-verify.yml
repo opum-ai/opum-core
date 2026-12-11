@@ -77,7 +77,8 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
         run: |
           gh api "repos/$REPO/actions/runs/$RUN_ID" > run.json
-          env -u GH_TOKEN node scripts/prove-staging-run.mjs --run-json run.json --run-id "$RUN_ID" --repo "$REPO" | tee proof.txt
+          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json
+          env -u GH_TOKEN node scripts/prove-staging-run.mjs --run-json run.json --jobs-json jobs.json --run-id "$RUN_ID" --repo "$REPO" | tee proof.txt
           grep -E '^proven_sha=' proof.txt >> "$GITHUB_OUTPUT"
       - name: G3 - bind the served attestation to opum-ai/opum-core at the proven SHA (read-only)
         shell: bash

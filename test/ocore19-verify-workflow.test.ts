@@ -130,7 +130,16 @@ const run = (over: Record<string, unknown> = {}) => ({
   head_repository: { full_name: "opum-ai/opum-core" },
   ...over,
 });
-const expectations = { runId: "4242", repository: "opum-ai/opum-core" };
+/** OCORE-45: the jobs list the proof reads; a staging run has exactly one, successful, publish job. */
+const jobs = (over: Record<string, unknown> = {}) => ({
+  total_count: 2,
+  jobs: [
+    { name: "gate (which-run proof)", conclusion: "success" },
+    { name: "publish (npm stage, DEC-331 a7 - no checkout, no repository code)", conclusion: "success" },
+  ],
+  ...over,
+});
+const expectations = { runId: "4242", repository: "opum-ai/opum-core", jobs: jobs() };
 
 test("the staging-run proof accepts this repository's release.yml run on main and refuses every other run", () => {
   expect(stagingRunProblems(run(), expectations)).toEqual([]);
@@ -166,17 +175,22 @@ test("the proof CLI prints the SHA from the record, refuses with one escaped lin
     return join(dir, name);
   };
   const cli = (...args: string[]) => spawnSync("node", [join(root, "scripts/prove-staging-run.mjs"), ...args], { encoding: "utf8" });
-  const ok = cli("--run-json", write("ok.json", run()), "--run-id", "4242", "--repo", "opum-ai/opum-core");
+  const good = () => ["--run-json", write("ok.json", run()), "--jobs-json", write("jobs.json", jobs()), "--run-id", "4242", "--repo", "opum-ai/opum-core"];
+  const ok = cli(...good());
   expect(ok.status).toBe(0);
   expect(ok.stdout).toContain(`proven_sha=${SHA}`);
-  const bad = cli("--run-json", write("bad.json", run({ event: "push\n::error::forged" })), "--run-id", "4242", "--repo", "opum-ai/opum-core");
+  const bad = cli("--run-json", write("bad.json", run({ event: "push\n::error::forged" })), "--jobs-json", write("jobs2.json", jobs()), "--run-id", "4242", "--repo", "opum-ai/opum-core");
   expect(bad.status).toBe(1);
   expect(bad.stdout).toBe("");
   expect(bad.stderr.trim().split("\n").every((line) => line.startsWith("::error::"))).toBe(true);
-  expect(cli("--run-json", write("junk.json", "not json"), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(1);
-  expect(cli("--run-json", join(dir, "absent.json"), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(1);
-  expect(cli("--run-json", write("ok2.json", run()), "--run-id", "4242").status).toBe(2);
-  expect(cli("--run-json", write("ok3.json", run()), "--run-id", "4242", "--repo", "opum-ai/opum-core", "--force", "1").status).toBe(2);
+  expect(cli("--run-json", write("junk.json", "not json"), "--jobs-json", write("jobs3.json", jobs()), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(1);
+  expect(cli("--run-json", join(dir, "absent.json"), "--jobs-json", write("jobs4.json", jobs()), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(1);
+  // OCORE-45: an unreadable jobs list refuses too, and the flag is required.
+  expect(cli("--run-json", write("ok4.json", run()), "--jobs-json", write("jobs-junk.json", "not json"), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(1);
+  expect(cli("--run-json", write("ok5.json", run()), "--jobs-json", join(dir, "absent-jobs.json"), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(1);
+  expect(cli("--run-json", write("ok6.json", run()), "--run-id", "4242", "--repo", "opum-ai/opum-core").status).toBe(2);
+  expect(cli("--run-json", write("ok7.json", run()), "--run-id", "4242").status).toBe(2);
+  expect(cli(...good(), "--force", "1").status).toBe(2);
   expect(cli().status).toBe(2);
 });
 
@@ -207,15 +221,17 @@ test("the proof step hands the token to gh alone: node runs without it, and a fa
   symlinkSync(join(root, "scripts"), join(dir, "scripts"));
   const bin = join(dir, "bin");
   mkdirSync(bin);
-  const record = JSON.stringify(run());
-  writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "gh sees: \${GH_TOKEN:-unset}" > gh-saw\ncat <<'EOF'\n${record}\nEOF\n`);
-  chmodSync(join(bin, "gh"), 0o755);
   // A node shim that records its environment, then runs the real script.
   const realNode = spawnSync("which", ["node"], { encoding: "utf8" }).stdout.trim();
   writeFileSync(join(bin, "node"), `#!/bin/sh\necho "node sees: \${GH_TOKEN:-unset}" > node-saw\nexec ${realNode} "$@"\n`);
   chmodSync(join(bin, "node"), 0o755);
-  const exec = (record: string) => {
-    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "gh sees: \${GH_TOKEN:-unset}" > gh-saw\ncat <<'EOF'\n${record}\nEOF\n`);
+  /** The two reads the proof makes: the run record, and the jobs list (by its /jobs suffix). */
+  const exec = (record: string, jobList: unknown = jobs()) => {
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/bin/sh\necho "gh sees: \${GH_TOKEN:-unset}" > gh-saw\ncase "$2" in\n  */jobs*) cat <<'JOBS'\n${JSON.stringify(jobList)}\nJOBS\n  ;;\n  *) cat <<'EOF'\n${record}\nEOF\n  ;;\nesac\n`,
+    );
+    chmodSync(join(bin, "gh"), 0o755);
     return spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", steps[3].run], {
       encoding: "utf8",
       cwd: dir,
@@ -228,9 +244,13 @@ test("the proof step hands the token to gh alone: node runs without it, and a fa
   expect(readFileSync(join(dir, "node-saw"), "utf8")).toBe("node sees: unset\n");
   expect(readFileSync(join(dir, "out"), "utf8")).toBe(`proven_sha=${SHA}\n`);
   expect(ok.stdout + ok.stderr).not.toContain("dummyTokenValue");
-  // A refused proof stops the step (pipefail), and exports nothing.
+  // A refused proof stops the step (pipefail), and exports nothing: a failed run, and (OCORE-45)
+  // a green run whose publish job never ran, both refuse.
   rmSync(join(dir, "out"));
   const bad = exec(JSON.stringify(run({ conclusion: "failure" })));
   expect(bad.status).not.toBe(0);
+  expect(() => readFileSync(join(dir, "out"), "utf8")).toThrow();
+  const skipped = exec(JSON.stringify(run()), jobs({ jobs: [{ name: "publish (npm stage, DEC-331 a7 - no checkout, no repository code)", conclusion: "skipped" }] }));
+  expect(skipped.status).not.toBe(0);
   expect(() => readFileSync(join(dir, "out"), "utf8")).toThrow();
 });
