@@ -17,16 +17,31 @@ name: Release
 # plan:    checks out the proven SHA, re-proves it is the dispatched SHA, re-verifies
 #          the tarball by the producer's artifact id, runs the registry plan and the
 #          environment preflight, and outputs the validated values (no secret).
+# candidate: OCORE-40 (DEC-317 Q11, (a13)) - the pack-only mode. Dispatched with
+#          mode: candidate from a NAMED BRANCH ref and no tag, it builds and packs a
+#          1.0.0-rc.N tarball at the dispatched SHA, writes candidate-receipt.json by
+#          hashing the bytes it uploads (a mismatch refuses), and uploads
+#          candidate-tarballs and candidate-receipt (45-day retention). It holds no
+#          secret, environment or id-token, and package/plan/publish/next-step are
+#          gated on mode == release, so no stage, publish or registry WRITE is
+#          reachable from it.
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "release runs the staged publish path (from main only); candidate packs a 1.0.0-rc.N candidate from a named branch and reaches no stage, publish, environment or credential step (OCORE-40, DEC-317 a13)."
+        type: choice
+        options:
+          - release
+          - candidate
+        default: release
       version:
-        description: "The release version: 1.0.0-rc.N (staging) or 1.0.0 (promotion). N is a positive integer with no leading zero."
+        description: "The release version: 1.0.0-rc.N (a candidate, or release staging) or 1.0.0 (promotion). N is a positive integer with no leading zero."
         type: string
         required: true
       tag:
-        description: "The dist-tag: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest."
+        description: "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode."
         type: choice
         options:
           - release-candidate
@@ -49,34 +64,71 @@ jobs:
       contents: read
       actions: read
     outputs:
-      proven_sha: ${{ steps.prove.outputs.proven_sha }}
+      proven_sha: ${{ steps.resolve.outputs.proven_sha }}
+      mode: ${{ steps.resolve.outputs.mode }}
       run_id: ${{ steps.prove.outputs.run_id }}
     steps:
-      - name: Refuse a dispatch that is not from main, and a malformed version
+      - name: Resolve the mode, and refuse a ref or version that mode does not admit
+        id: resolve
         shell: bash
         env:
           REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ inputs.mode }}
           VERSION: ${{ inputs.version }}
         run: |
           # An untrusted value is escaped before it reaches a workflow command:
           # %q makes it one line, and a literal % would start an escape sequence.
           safe() { local q; q="$(printf '%q' "$1")"; printf '%s' "${q//%/%25}"; }
-          if [[ "$REF" != "refs/heads/main" ]]; then
-            echo "::error::release.yml must be dispatched from main, not $(safe "$REF")"
+          case "$MODE" in
+            release)
+              # The staged publish path is main only (DEC-331 a7).
+              if [[ "$REF" != "refs/heads/main" ]]; then
+                echo "::error::release.yml must be dispatched from main, not $(safe "$REF")"
+                exit 1
+              fi
+              if ! [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]]; then
+                echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"
+                exit 1
+              fi
+              ;;
+            candidate)
+              # A candidate is packed from a NAMED BRANCH ref, never a tag ref
+              # (DEC-317 a13). It reaches no registry: the release-only jobs are
+              # gated on mode == release below.
+              if [[ "$REF" == refs/tags/* ]]; then
+                echo "::error::a candidate must be dispatched from a named branch ref, never a tag: $(safe "$REF")"
+                exit 1
+              fi
+              if [[ "$REF" != refs/heads/* ]]; then
+                echo "::error::a candidate must be dispatched from a named branch ref (refs/heads/<name>), not $(safe "$REF")"
+                exit 1
+              fi
+              if ! [[ $VERSION =~ ^1\.0\.0-rc\.[1-9][0-9]*$ ]]; then
+                echo "::error::a candidate version $(safe "$VERSION") is not 1.0.0-rc.N (N a positive integer, no leading zero)"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::mode $(safe "$MODE") is not release or candidate"
+              exit 1
+              ;;
+          esac
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the dispatched sha $(safe "$SHA") is not 40 lowercase hex characters"
             exit 1
           fi
-          if ! [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]]; then
-            echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"
-            exit 1
-          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "proven_sha=$SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-      - name: Prove which CI run built this commit (DEC-331 (a4)(i))
+      - name: Prove which CI run built this commit (release mode only; DEC-331 (a4)(i))
         id: prove
+        if: steps.resolve.outputs.mode == 'release'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,6 +143,7 @@ jobs:
   package:
     name: package (at the proven SHA)
     needs: gate
+    if: needs.gate.outputs.mode == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -163,6 +216,122 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # OCORE-40 (DEC-317 Q11 and (a13)): the pack-only candidate. It runs only when the dispatch
+  # says mode: candidate, and it holds NO secret, NO environment and NO id-token. It builds and
+  # packs the 1.0.0-rc.N tarball at the dispatched SHA, writes the candidate receipt from the
+  # BYTES IT UPLOADS, and uploads two artifacts: candidate-tarballs and candidate-receipt (with
+  # candidate-receipt.json), both retained 45 days. No stage, publish or registry WRITE exists in
+  # this job; the release-only jobs below are gated on mode == release.
+  candidate:
+    name: candidate (pack only)
+    needs: gate
+    if: needs.gate.outputs.mode == 'candidate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.gate.outputs.proven_sha }}
+          persist-credentials: false
+      - name: Check out the proven SHA, not a moved ref
+        shell: bash
+        env:
+          PROVEN: ${{ needs.gate.outputs.proven_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PROVEN"
+          test "$PROVEN" = "$GITHUB_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+      - name: Install, typecheck, test and build on the committed manifest
+        shell: bash
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun test
+          bun run build
+          node scripts/check-package.mjs
+      - name: Prepare the candidate copy (remove private, set the rc version)
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node scripts/prepare-release-manifest.mjs "$VERSION"
+      - name: Check the candidate copy and smoke the packed bytes
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/check-package.mjs --release "$VERSION"
+          node scripts/smoke-packed.mjs
+      - name: Pack the candidate tarball and compute its integrity
+        id: pack
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          PROVEN: ${{ needs.gate.outputs.proven_sha }}
+        run: |
+          mkdir candidate-out
+          npm pack --ignore-scripts --pack-destination candidate-out
+          tarball="candidate-out/opum-ai-core-${VERSION}.tgz"
+          test -f "$tarball"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+          echo "$tarball $integrity" | tee candidate-out/SHA512.txt
+          echo "tarball $tarball $integrity at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
+      - name: Write the candidate receipt, recomputing the tarball's integrity
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REF: ${{ github.ref }}
+          SHA: ${{ needs.gate.outputs.proven_sha }}
+          INTEGRITY: ${{ steps.pack.outputs.integrity }}
+        run: |
+          mkdir candidate-receipt
+          node scripts/candidate-receipt.mjs \
+            --repository "$REPOSITORY" \
+            --workflow "$WORKFLOW" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --name "@opum-ai/core" \
+            --version "$VERSION" \
+            --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \
+            --integrity "$INTEGRITY" \
+            --out candidate-receipt/candidate-receipt.json
+          cat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Re-prove the uploaded bytes are the receipt's bytes
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          INTEGRITY: ${{ steps.pack.outputs.integrity }}
+        run: |
+          got="sha512-$(openssl dgst -sha512 -binary "candidate-out/opum-ai-core-${VERSION}.tgz" | openssl base64 -A)"
+          [[ "$got" == "$INTEGRITY" ]] || { echo "::error::the candidate tarball changed after its receipt was written (sha512 mismatch); refusing"; exit 1; }
+      - name: Upload the candidate tarballs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-tarballs
+          path: candidate-out/
+          if-no-files-found: error
+          retention-days: 45
+      - name: Upload the candidate receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-receipt
+          path: candidate-receipt/
+          if-no-files-found: error
+          retention-days: 45
+
   # The secret-free job that does every repository-code decision the credential job used to do. It
   # checks out the proven SHA, re-proves PROVEN == GITHUB_SHA, re-verifies the tarball bytes it
   # downloads BY THE PRODUCER'S ARTIFACT ID, runs the registry plan and the environment preflight, and
@@ -170,6 +339,7 @@ jobs:
   plan:
     name: plan (inputs, registry plan, environment preflight; no secret)
     needs: [gate, package]
+    if: needs.gate.outputs.mode == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -255,7 +425,8 @@ jobs:
   # branch restriction is the operator's repository setting (checked by the plan job's preflight).
   publish:
     name: publish (npm stage, DEC-331 a7 - no checkout, no repository code)
-    needs: [package, plan]
+    needs: [gate, package, plan]
+    if: needs.gate.outputs.mode == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: npm-release
@@ -620,7 +791,8 @@ jobs:
   # environment, secret or id-token, and it is not part of the credential job's step order.
   next-step:
     name: print the post-approval dispatch
-    needs: publish
+    needs: [gate, publish]
+    if: needs.gate.outputs.mode == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

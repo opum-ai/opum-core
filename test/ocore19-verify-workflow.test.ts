@@ -184,7 +184,7 @@ test("release.yml prints the exact dispatch after staging, from a non-credential
   const release = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
   expect(workflowProblems(release)).toEqual([]);
   const next = (Bun.YAML.parse(release) as any).jobs["next-step"];
-  expect(next.needs).toBe("publish");
+  expect(next.needs).toEqual(["gate", "publish"]);
   expect(next.environment).toBeUndefined();
   const dir = tmp();
   const summary = join(dir, "summary.md");
