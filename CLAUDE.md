@@ -63,9 +63,11 @@ when the scaffold lands.
 - `opum remove` ships after launch, not in 1.0.0 (ADR section 2).
 - Registry publication, including the 18 December 0.0.0 reservation, is tier 3
   and the operator's alone (DEC-325 option A).
-- No rulesets are configured on `dev` or `main` as read on 2026-12-09; required
-  checks land at the 18 December sitting (ADR section 12). Say "no checks
-  configured" for a `dev` PR until then.
+- The `dev` and `main` rulesets each carry six required status checks as read
+  on 2026-12-11. `dev` requires source gates, node smoke (ubuntu, macos,
+  windows), package content, Tracker integrity and caret-range consumer import;
+  `main` requires the same without caret-range. Do not say "no checks
+  configured" for a `dev` PR.
 - Every PR touching package dependencies, lockfiles, CI workflows, install or
   build hooks, or a release or publish path needs an Opus security review before
   merge (DEC-327; DEC-182 (2)).
