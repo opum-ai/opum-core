@@ -43,7 +43,7 @@ function goodInput(over: Record<string, unknown> = {}) {
   const { file, integrity } = tarball();
   return {
     repository: "opum-ai/opum-core",
-    workflow: "Release",
+    workflowRef: "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
     runId: "4242",
     runAttempt: "1",
     ref: "refs/heads/release/1.0.0-rc.1",
@@ -67,7 +67,7 @@ test("the receipt has exactly the contract's keys and carries the recomputed int
   const receipt = buildCandidateReceipt(input);
   expect(Object.keys(receipt)).toEqual(["repository", "workflow", "run_id", "run_attempt", "ref", "sha", "tarballs"]);
   expect(receipt.repository).toBe("opum-ai/opum-core");
-  expect(receipt.workflow).toBe("Release");
+  expect(receipt.workflow).toBe(".github/workflows/release.yml");
   expect(receipt.run_id).toBe(4242);
   expect(receipt.run_attempt).toBe(1);
   expect(receipt.ref).toBe("refs/heads/release/1.0.0-rc.1");
@@ -81,8 +81,9 @@ test("every malformed receipt input refuses, beside the clean case", () => {
   expect(() => buildCandidateReceipt(goodInput())).not.toThrow();
   const bad: Array<[string, Record<string, unknown>, RegExp]> = [
     ["repository", { repository: "opum-core" }, /owner\/name/],
-    ["workflow empty", { workflow: "" }, /workflow/],
-    ["workflow control character", { workflow: "Release\nx" }, /workflow/],
+    ["workflow_ref empty", { workflowRef: "" }, /workflow_ref/],
+    ["workflow_ref a display name", { workflowRef: "Release" }, /workflow_ref/],
+    ["workflow_ref control character", { workflowRef: "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/dev\nx" }, /workflow_ref/],
     ["run_id zero", { runId: "0" }, /run_id/],
     ["run_id leading zero", { runId: "01" }, /run_id/],
     ["run_id text", { runId: "x" }, /run_id/],
@@ -120,7 +121,8 @@ test("the CLI writes the receipt, and refuses a digest mismatch without writing 
   const { file, integrity } = tarball();
   const out = join(dir, "candidate-receipt.json");
   const args = [
-    "--repository", "opum-ai/opum-core", "--workflow", "Release",
+    "--repository", "opum-ai/opum-core",
+    "--workflow-ref", "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
     "--run-id", "4242", "--run-attempt", "1",
     "--ref", "refs/heads/release/1.0.0-rc.1", "--sha", SHA,
     "--name", NAME, "--version", VERSION, "--tarball", file,
@@ -207,8 +209,8 @@ test("each candidate rule goes red when its line is mutated", () => {
     ["the second HEAD proof line removed", inJob("candidate", "plan", (job) => job.replace('          test "$PROVEN" = "$GITHUB_SHA"\n', "")), /byte for byte/],
     ["the re-prove step removed", inJob("candidate", "plan", (job) => job.replace(/      - name: Re-prove[\s\S]*?\n      - name: Upload the candidate tarballs/, "\n      - name: Upload the candidate tarballs")), /live steps|byte for byte/],
     ["the run summary softened to an echo", inJob("candidate", "plan", (job) => job.replace('          cat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"\n', '          echo "wrote candidate-receipt/candidate-receipt.json" >> "$GITHUB_STEP_SUMMARY"\n')), /byte for byte/],
-    ["the resolver's mode write removed", release.replace('          echo "mode=$MODE" >> "$GITHUB_OUTPUT"\n', ""), /resolver is missing the line/],
-    ["the resolver's sha check removed", release.replace('          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then\n', ""), /resolver is missing the line/],
+    ["the resolver's mode write removed", release.replace('          echo "mode=$MODE" >> "$GITHUB_OUTPUT"\n', ""), /byte for byte/],
+    ["the resolver's sha check removed", release.replace('          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then\n', ""), /byte for byte/],
     // uses/with pins
     ["the candidate checkout moved off the proven SHA", inJob("candidate", "plan", (job) => job.replace("          ref: ${{ needs.gate.outputs.proven_sha }}\n", "          ref: ${{ github.sha }}\n")), /with: is not exactly/],
     ["the tarballs artifact renamed", inJob("candidate", "plan", (job) => job.replace("          name: candidate-tarballs\n", "          name: opum-core-release-tarball\n")), /with: is not exactly/],
