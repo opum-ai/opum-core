@@ -147,22 +147,34 @@ const PKG_ARTIFACT = "${{ needs.package.outputs.artifact_id }}";
 const VERSION_EXPR = "${{ inputs.version }}";
 const UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
 /** OCORE-42: the gate resolver's whole run text, pinned byte for byte (N1 of the OCORE-40 review). */
-export const RESOLVE_RUN = "# An untrusted value is escaped before it reaches a workflow command:\n# %q makes it one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\ncase \"$MODE\" in\n  release)\n    # The staged publish path is main only (DEC-331 a7).\n    if [[ \"$REF\" != \"refs/heads/main\" ]]; then\n      echo \"::error::release.yml must be dispatched from main, not $(safe \"$REF\")\"\n      exit 1\n    fi\n    if ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n      echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n      exit 1\n    fi\n    ;;\n  candidate)\n    # A candidate is packed from a NAMED BRANCH ref, never a tag ref\n    # (DEC-317 a13). It reaches no registry write: the release-only jobs are\n    # gated on mode == release below.\n    if [[ \"$REF\" == refs/tags/* ]]; then\n      echo \"::error::a candidate must be dispatched from a named branch ref, never a tag: $(safe \"$REF\")\"\n      exit 1\n    fi\n    if [[ \"$REF\" != refs/heads/* ]]; then\n      echo \"::error::a candidate must be dispatched from a named branch ref (refs/heads/<name>), not $(safe \"$REF\")\"\n      exit 1\n    fi\n    if ! [[ $VERSION =~ ^1\\.0\\.0-rc\\.[1-9][0-9]*$ ]]; then\n      echo \"::error::a candidate version $(safe \"$VERSION\") is not 1.0.0-rc.N (N a positive integer, no leading zero)\"\n      exit 1\n    fi\n    ;;\n  *)\n    echo \"::error::mode $(safe \"$MODE\") is not release or candidate\"\n    exit 1\n    ;;\nesac\nif ! [[ \"$SHA\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo \"::error::the dispatched sha $(safe \"$SHA\") is not 40 lowercase hex characters\"\n  exit 1\nfi\necho \"mode=$MODE\" >> \"$GITHUB_OUTPUT\"\necho \"proven_sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n";
-/** The resolve step's exact env: the mode, ref, sha and version the resolver reads, and nothing else. */
+export const RESOLVE_RUN = "# An untrusted value is escaped before it reaches a workflow command:\n# %q makes it one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\ncase \"$MODE\" in\n  release)\n    # The staged publish path is main only (DEC-331 a7).\n    if [[ \"$REF\" != \"refs/heads/main\" ]]; then\n      echo \"::error::release.yml must be dispatched from main, not $(safe \"$REF\")\"\n      exit 1\n    fi\n    if ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n      echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n      exit 1\n    fi\n    ;;\n  candidate)\n    # A candidate is packed from a NAMED BRANCH ref, never a tag ref\n    # (DEC-317 a13). It reaches no registry write: the release-only jobs are\n    # gated on mode == release below.\n    if [[ \"$REF\" == refs/tags/* ]]; then\n      echo \"::error::a candidate must be dispatched from a named branch ref, never a tag: $(safe \"$REF\")\"\n      exit 1\n    fi\n    if [[ \"$REF\" != refs/heads/* ]]; then\n      echo \"::error::a candidate must be dispatched from a named branch ref (refs/heads/<name>), not $(safe \"$REF\")\"\n      exit 1\n    fi\n    if ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n      echo \"::error::a candidate version $(safe \"$VERSION\") is not 1.0.0 (the qualifying release version) or 1.0.0-rc.N (plumbing only)\"\n      exit 1\n    fi\n    ;;\n  *)\n    echo \"::error::mode $(safe \"$MODE\") is not release or candidate\"\n    exit 1\n    ;;\nesac\nif [ -n \"$CANDIDATE_RUN_ID\" ] && ! [[ $CANDIDATE_RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then\n  echo \"::error::candidate_run_id $(safe \"$CANDIDATE_RUN_ID\") is not a plain positive integer\"\n  exit 1\nfi\nif [ -n \"$CANDIDATE_RUN_ID\" ] && [ \"$MODE\" != release ]; then\n  echo \"::error::candidate_run_id is release-mode only; a candidate dispatch packs and attests its own bytes\"\n  exit 1\nfi\nif [ -n \"$N\" ] && ! [[ $N =~ ^[1-9][0-9]*$ ]]; then\n  echo \"::error::candidate_n $(safe \"$N\") is not a positive integer\"\n  exit 1\nfi\nif ! [[ \"$SHA\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo \"::error::the dispatched sha $(safe \"$SHA\") is not 40 lowercase hex characters\"\n  exit 1\nfi\necho \"mode=$MODE\" >> \"$GITHUB_OUTPUT\"\necho \"proven_sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n";
+/** The resolve step's exact env: the mode, ref, sha, version and the two candidate inputs it validates, and nothing else. */
 export const RESOLVE_ENV = {
   REF: "${{ github.ref }}",
   SHA: "${{ github.sha }}",
   MODE: "${{ inputs.mode }}",
   VERSION: "${{ inputs.version }}",
+  CANDIDATE_RUN_ID: "${{ inputs.candidate_run_id }}",
+  N: "${{ inputs.candidate_n }}",
 };
+/**
+ * OCORE-43 (N1 of the OCORE-42 review): the release which-run proof step's run text, byte for
+ * byte. Removing the dead GITHUB_OUTPUT grep also removed the incidental failure that made an
+ * empty proof fail the step, so the proof could be softened with `|| true` or by dropping
+ * pipefail and stay green. Pinned here, with both mutants red in the tests.
+ */
+export const PROOF_RUN = "gh api \"repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100\" --jq '.workflow_runs' > runs.json\nnode scripts/prove-run.mjs --runs-json runs.json --path .github/workflows/ci.yml \\\n  --event push --head-repository \"$REPO\" --head-sha \"$SHA\" | tee proof.txt\n";
+export const PROOF_ENV = { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", SHA: "${{ github.sha }}" };
 /** OCORE-40: the candidate job's run texts, pinned byte for byte so `|| true` cannot soften a check. */
 export const CANDIDATE_HEAD_RUN = 'test "$(git rev-parse HEAD)" = "$PROVEN"\ntest "$PROVEN" = "$GITHUB_SHA"\n';
 export const CANDIDATE_BUILD_RUN = "bun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test\nbun run build\nnode scripts/check-package.mjs\n";
 export const CANDIDATE_PREPARE_RUN = 'node scripts/prepare-release-manifest.mjs "$VERSION"';
 export const CANDIDATE_CHECK_RUN = 'node scripts/check-package.mjs --release "$VERSION"\nnode scripts/smoke-packed.mjs\n';
-export const CANDIDATE_PACK_RUN = 'mkdir candidate-out\nnpm pack --ignore-scripts --pack-destination candidate-out\ntarball="candidate-out/opum-ai-core-${VERSION}.tgz"\ntest -f "$tarball"\nintegrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"\necho "integrity=$integrity" >> "$GITHUB_OUTPUT"\necho "$tarball $integrity" | tee candidate-out/SHA512.txt\necho "tarball $tarball $integrity at $PROVEN" >> "$GITHUB_STEP_SUMMARY"\n';
-export const CANDIDATE_RECEIPT_RUN = 'mkdir candidate-receipt\nnode scripts/candidate-receipt.mjs \\\n  --repository "$REPOSITORY" \\\n  --workflow-ref "$WORKFLOW_REF" \\\n  --run-id "$RUN_ID" \\\n  --run-attempt "$RUN_ATTEMPT" \\\n  --ref "$REF" \\\n  --sha "$SHA" \\\n  --name "@opum-ai/core" \\\n  --version "$VERSION" \\\n  --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \\\n  --integrity "$INTEGRITY" \\\n  --out candidate-receipt/candidate-receipt.json\ncat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"\n';
+export const CANDIDATE_PACK_RUN = 'mkdir candidate-out\nnpm pack --ignore-scripts --pack-destination candidate-out\ntarball="candidate-out/opum-ai-core-${VERSION}.tgz"\ntest -f "$tarball"\nintegrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"\necho "integrity=$integrity" >> "$GITHUB_OUTPUT"\necho "tarball $tarball $integrity at $PROVEN" >> "$GITHUB_STEP_SUMMARY"\n';
+export const CANDIDATE_RECEIPT_RUN = 'mkdir candidate-receipt\nnode scripts/candidate-receipt.mjs \\\n  --repository "$REPOSITORY" \\\n  --workflow-ref "$WORKFLOW_REF" \\\n  --run-id "$RUN_ID" \\\n  --run-attempt "$RUN_ATTEMPT" \\\n  --ref "$REF" \\\n  --sha "$SHA" \\\n  --name "@opum-ai/core" \\\n  --version "$VERSION" \\\n  --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \\\n  --integrity "$INTEGRITY" \\\n  --attestation-id "$ATTESTATION_ID" \\\n  --out candidate-receipt/candidate-receipt.json\necho "candidate n=${N:-unlabelled}; run $RUN_ID; attestation $ATTESTATION_ID" >> "$GITHUB_STEP_SUMMARY"\nprintf \'\\n```json\\n\' >> "$GITHUB_STEP_SUMMARY"\ncat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"\nprintf \'```\\n\' >> "$GITHUB_STEP_SUMMARY"\n';
 export const CANDIDATE_REPROVE_RUN = 'got="sha512-$(openssl dgst -sha512 -binary "candidate-out/opum-ai-core-${VERSION}.tgz" | openssl base64 -A)"\n[[ "$got" == "$INTEGRITY" ]] || { echo "::error::the candidate tarball changed after its receipt was written (sha512 mismatch); refusing"; exit 1; }\n';
+/** OCORE-43 (DEC-317 (a13) Q1 A, Q2 A): the candidate's own signed build attestation. */
+export const ATTEST_USES = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8";
 const SETUP_NODE = PUBLISH_USES[1]!;
 const DOWNLOAD = PUBLISH_USES[2]!;
 const CHECKOUT = PUBLISH_USES[0]!;
@@ -172,10 +184,14 @@ export const CANDIDATE_BODY: Want[] = [
   { run: CANDIDATE_HEAD_RUN, env: { PROVEN: PROVEN_EXPR } },
   { uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", with: { "bun-version-file": ".bun-version" } },
   { uses: SETUP_NODE, with: { "node-version": 22 } },
+  // OCORE-43: the candidate packs with the SAME npm release mode uses, so rc and release bytes
+  // come from one toolchain (the rc.1 candidate used the runner's bundled npm).
+  { run: "npm install -g npm@12.2.3 --ignore-scripts" },
   { run: CANDIDATE_BUILD_RUN },
   { run: CANDIDATE_PREPARE_RUN, env: { VERSION: VERSION_EXPR } },
   { run: CANDIDATE_CHECK_RUN, env: { VERSION: VERSION_EXPR } },
   { id: "pack", run: CANDIDATE_PACK_RUN, env: { VERSION: VERSION_EXPR, PROVEN: PROVEN_EXPR } },
+  { id: "attest", name: "Attest the packed bytes (signed build provenance at this run's SHA)", uses: ATTEST_USES, with: { "subject-path": "candidate-out/" } },
   {
     run: CANDIDATE_RECEIPT_RUN,
     env: {
@@ -187,15 +203,79 @@ export const CANDIDATE_BODY: Want[] = [
       REF: "${{ github.ref }}",
       SHA: PROVEN_EXPR,
       INTEGRITY: "${{ steps.pack.outputs.integrity }}",
+      ATTESTATION_ID: "${{ steps.attest.outputs.attestation-id }}",
+      N: "${{ inputs.candidate_n }}",
     },
   },
   { run: CANDIDATE_REPROVE_RUN, env: { VERSION: VERSION_EXPR, INTEGRITY: "${{ steps.pack.outputs.integrity }}" } },
   { name: "Upload the candidate tarballs", uses: UPLOAD, with: { name: "candidate-tarballs", path: "candidate-out/", "if-no-files-found": "error", "retention-days": 45 } },
   { name: "Upload the candidate receipt", uses: UPLOAD, with: { name: "candidate-receipt", path: "candidate-receipt/", "if-no-files-found": "error", "retention-days": 45 } },
 ];
+
+/**
+ * OCORE-43 (DEC-317 (a13) Q2 A): the package job has two mutually exclusive paths. Without
+ * candidate_run_id it builds and packs at the proven SHA, as before. With it, every build step is
+ * skipped and the job stages the STORED candidate's bytes: it downloads the candidate run's
+ * artifacts, verifies the receipt, the attestation and the commit's reachability from main, and
+ * re-uploads the same bytes under the package job's own artifact, so plan and publish are
+ * unchanged. Every step is pinned whole, including its exact guard.
+ */
+const GUARD_PACK = "inputs.candidate_run_id == ''";
+const GUARD_CANDIDATE = "inputs.candidate_run_id != ''";
+export const PACKAGE_HEAD_RUN = 'test "$(git rev-parse HEAD)" = "$PROVEN"';
+export const PACKAGE_NPM_PIN_RUN = "npm install -g npm@12.2.3 --ignore-scripts";
+export const PACKAGE_BUILD_RUN = "bun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test\nbun run build\nnode scripts/check-package.mjs\n";
+export const PACKAGE_CHECK_RUN = 'node scripts/check-package.mjs --release "$VERSION"\nnode scripts/smoke-packed.mjs\n';
+export const PACKAGE_PACK_RUN = 'mkdir release-out\nnpm pack --ignore-scripts --pack-destination release-out\ntest -f "release-out/opum-ai-core-${VERSION}.tgz"\n';
+export const PACKAGE_STAGE_RUN = "git fetch --no-tags origin \"+refs/heads/main:refs/remotes/origin/main\" || { echo \"::error::could not read main; a candidate's commit cannot be proven reachable from it\"; exit 1; }\nnode scripts/verify-candidate.mjs \\\n  --receipt candidate-receipt-dl/candidate-receipt.json \\\n  --tarball \"candidate-dl/opum-ai-core-${VERSION}.tgz\" \\\n  --repository \"$REPOSITORY\" \\\n  --run-id \"$CANDIDATE_RUN_ID\" \\\n  --sha \"$PROVEN\" \\\n  --version \"$VERSION\" \\\n  --reachable-from origin/main \\\n  --out release-out\n";
+export const PACKAGE_ATTEST_VERIFY_RUN = "receipt=\"candidate-receipt-dl/candidate-receipt.json\"\ntarball=\"candidate-dl/opum-ai-core-${VERSION}.tgz\"\nsource_ref=\"$(/usr/bin/jq -r '.ref' \"$receipt\")\"\nsource_sha=\"$(/usr/bin/jq -r '.sha' \"$receipt\")\"\n/usr/bin/gh attestation verify \"$tarball\" --repo \"$REPOSITORY\" \\\n  --signer-workflow \"$REPOSITORY/.github/workflows/release.yml\" \\\n  --source-ref \"$source_ref\" --source-digest \"$source_sha\" --deny-self-hosted-runners\n";
+export const PACKAGE_RECORD_RUN = "tarball=\"release-out/opum-ai-core-${VERSION}.tgz\"\n[ \"$(find release-out -mindepth 1)\" = \"$tarball\" ] || { echo \"::error::release-out must hold exactly opum-ai-core-${VERSION}.tgz; refusing to upload extra or missing files\"; exit 1; }\nsha512=\"sha512-$(openssl dgst -sha512 -binary \"$tarball\" | openssl base64 -A)\"\necho \"tarball_sha512=$sha512\" >> \"$GITHUB_OUTPUT\"\necho \"tarball $tarball $sha512 at $PROVEN\" >> \"$GITHUB_STEP_SUMMARY\"\n";
+const PROVEN_PKG = "${{ needs.gate.outputs.proven_sha }}";
+export const PACKAGE_BODY: Want[] = [
+  { uses: CHECKOUT, with: { ref: PROVEN_EXPR, "persist-credentials": false, "fetch-depth": 0 } },
+  { run: PACKAGE_HEAD_RUN, env: { PROVEN: PROVEN_EXPR } },
+  { uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", if: GUARD_PACK, with: { "bun-version-file": ".bun-version" } },
+  { uses: SETUP_NODE, if: GUARD_PACK, with: { "node-version": 22 } },
+  { run: PACKAGE_NPM_PIN_RUN, if: GUARD_PACK },
+  { run: "node scripts/assert-npm-stage.mjs", if: GUARD_PACK },
+  { run: PACKAGE_BUILD_RUN, if: GUARD_PACK },
+  { run: CANDIDATE_PREPARE_RUN, if: GUARD_PACK, env: { VERSION: VERSION_EXPR } },
+  { run: PACKAGE_CHECK_RUN, if: GUARD_PACK, env: { VERSION: VERSION_EXPR } },
+  { run: PACKAGE_PACK_RUN, if: GUARD_PACK, env: { VERSION: VERSION_EXPR } },
+  {
+    name: "Download the candidate run's stored tarballs",
+    uses: DOWNLOAD,
+    if: GUARD_CANDIDATE,
+    with: { name: "candidate-tarballs", path: "candidate-dl", "run-id": "${{ inputs.candidate_run_id }}", "github-token": "${{ github.token }}" },
+  },
+  {
+    name: "Download the candidate run's receipt",
+    uses: DOWNLOAD,
+    if: GUARD_CANDIDATE,
+    with: { name: "candidate-receipt", path: "candidate-receipt-dl", "run-id": "${{ inputs.candidate_run_id }}", "github-token": "${{ github.token }}" },
+  },
+  {
+    run: PACKAGE_STAGE_RUN,
+    if: GUARD_CANDIDATE,
+    env: { VERSION: VERSION_EXPR, PROVEN: PROVEN_PKG, CANDIDATE_RUN_ID: "${{ inputs.candidate_run_id }}", REPOSITORY: "${{ github.repository }}" },
+  },
+  {
+    run: PACKAGE_ATTEST_VERIFY_RUN,
+    if: GUARD_CANDIDATE,
+    env: { GH_TOKEN: "${{ github.token }}", VERSION: VERSION_EXPR, REPOSITORY: "${{ github.repository }}" },
+  },
+  {
+    name: "Upload the stored candidate's receipt for the post-approval verify run",
+    uses: UPLOAD,
+    if: GUARD_CANDIDATE,
+    with: { name: "release-candidate-receipt", path: "candidate-receipt-dl/", "if-no-files-found": "error", "retention-days": 7 },
+  },
+  { id: "pack", run: PACKAGE_RECORD_RUN, env: { VERSION: VERSION_EXPR, PROVEN: PROVEN_PKG } },
+  { id: "upload", uses: UPLOAD, with: { name: "opum-core-release-tarball", path: "release-out/", "if-no-files-found": "error", "retention-days": 7 } },
+];
 const DOWNLOAD_WITH = { "artifact-ids": PKG_ARTIFACT, path: "dl", "merge-multiple": true };
 
-type Want = { name?: string; uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string>; id?: string };
+type Want = { name?: string; uses?: string; with?: Record<string, unknown>; run?: string; env?: Record<string, string>; id?: string; if?: string };
 /** The plan job's steps, in order, each pinned whole (secret-free; it runs repository code at the proven SHA). */
 export const PLAN_BODY: Want[] = [
   { uses: CHECKOUT, with: { ref: PROVEN_EXPR, "persist-credentials": false } },
@@ -215,23 +295,35 @@ export const PLAN_OUTPUTS = { version: "${{ steps.verify.outputs.version }}", ta
 export const RELEASE_INPUTS = {
   mode: {
     description:
-      "release runs the staged publish path (from main only); candidate packs a 1.0.0-rc.N candidate from a named branch and reaches no stage, publish, environment or credential step (OCORE-40, DEC-317 a13).",
+      "release stages a stored candidate (candidate_run_id) or packs at main; candidate packs and attests a tarball from a named branch at the exact release version (or 1.0.0-rc.N for plumbing) and reaches no stage, publish, registry write, environment or secret step (OCORE-40 and OCORE-43, DEC-317 a13).",
     type: "choice",
     options: ["release", "candidate"],
     default: "release",
   },
   version: {
     description:
-      "The release version: 1.0.0-rc.N (a candidate, or release staging) or 1.0.0 (promotion). N is a positive integer with no leading zero.",
+      "The release version: 1.0.0 (the qualifying candidate, or promotion) or 1.0.0-rc.N (release staging of an rc, or a plumbing candidate). N is a positive integer with no leading zero, never written into a package.",
     type: "string",
     required: true,
   },
   tag: {
     description:
-      "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode.",
+      "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N or the candidate's 1.0.0; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode.",
     type: "choice",
     options: ["release-candidate", "latest"],
     default: "release-candidate",
+  },
+  candidate_run_id: {
+    description:
+      "Release mode only: the id of the candidate run whose stored tarball is staged instead of re-packing. Empty packs at the dispatched main commit as before.",
+    type: "string",
+    default: "",
+  },
+  candidate_n: {
+    description:
+      "Candidate mode only: the candidate's label, a positive integer recorded in the run summary. It never enters the package or the receipt; the run id and the integrity set identify the candidate.",
+    type: "string",
+    default: "",
   },
 };
 /**
@@ -319,8 +411,11 @@ function pinSteps(label: string, body: Step[], want: Want[]): string[] {
   body.forEach((step, i) => {
     const w = want[i];
     if (w === undefined) return;
-    const wantKeys = w.uses ? ["uses", "with", ...(w.name !== undefined ? ["name"] : [])] : ["name", "shell", "run", ...(w.env ? ["env"] : []), ...(w.id ? ["id"] : [])];
+    const wantKeys = w.uses
+      ? ["uses", "with", ...(w.name !== undefined ? ["name"] : []), ...(w.id !== undefined ? ["id"] : []), ...(w.if !== undefined ? ["if"] : [])]
+      : ["name", "shell", "run", ...(w.env ? ["env"] : []), ...(w.id ? ["id"] : []), ...(w.if !== undefined ? ["if"] : [])];
     if (Object.keys(step).sort().join() !== wantKeys.sort().join()) problems.push(`${label} step ${i + 1} keys [${Object.keys(step)}] are not exactly [${wantKeys}]`);
+    if (w.if !== undefined && step.if !== w.if) problems.push(`${label} step ${i + 1} if: is ${JSON.stringify(step.if)}, not exactly ${JSON.stringify(w.if)}`);
     if (w.uses !== undefined) {
       if (w.name !== undefined && step.name !== w.name) problems.push(`${label} step ${i + 1} name is not ${JSON.stringify(w.name)}`);
       if (String(step.uses).split(" ")[0] !== w.uses) problems.push(`${label} step ${i + 1} is not ${w.uses}`);
@@ -345,9 +440,10 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   };
   const whole = JSON.stringify(doc);
   if (/\bnpm publish\b/.test(whole)) problems.push("a bare npm publish appears");
-  // Everything but the publish job (workflow-level env and defaults, gate, package, plan) holds
-  // no secret, no id-token and no npm token variable.
-  const { [PUBLISH]: _publish, ...otherJobs } = doc.jobs;
+  // Everything but the publish and candidate jobs (workflow-level env and defaults, gate, package, plan)
+  // holds no secret, no id-token and no npm token variable. The candidate holds id-token and
+  // attestations write for its own signed attestation only, checked exactly below.
+  const { [PUBLISH]: _publish, candidate: _candidate, ...otherJobs } = doc.jobs;
   const outside = JSON.stringify({ ...doc, jobs: otherJobs });
   if (/secrets/i.test(outside)) problems.push("a secret is read outside the publish job");
   if (/id-token/i.test(outside)) problems.push("id-token appears outside the publish job");
@@ -361,12 +457,14 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
     problems.push("BASH_ENV, ENV, NODE_OPTIONS, GITHUB_ENV or GITHUB_PATH appears in the workflow (quote-split spellings included)");
   if ((doc as any).env !== undefined) problems.push("the workflow has a workflow-level env");
   if ((doc as any).defaults !== undefined) problems.push("the workflow has workflow-level defaults");
-  if (/self-hosted/.test(whole)) problems.push("a self-hosted runner");
+  // The attestation step's own `--deny-self-hosted-runners` flag is not a runner label; it is a
+  // refusal, so it is stripped before the self-hosted check.
+  if (/self-hosted/.test(whole.replace(/--deny-self-hosted-runners/g, ""))) problems.push("a self-hosted runner");
   if (Object.keys(doc.on).join() !== "workflow_dispatch") problems.push("trigger is not workflow_dispatch only");
   // Fleet finding 4: pin the dispatch block whole, so no extra or defaulted input can appear.
   const dispatch = (doc as any).on?.workflow_dispatch;
   if (typeof dispatch !== "object" || dispatch === null || Array.isArray(dispatch)) problems.push("workflow_dispatch is not a mapping");
-  else if (canon(dispatch) !== canon({ inputs: RELEASE_INPUTS })) problems.push("the workflow_dispatch inputs are not exactly the pinned mode, version and tag inputs");
+  else if (canon(dispatch) !== canon({ inputs: RELEASE_INPUTS })) problems.push("the workflow_dispatch inputs are not exactly the pinned mode, version, tag, candidate_run_id and candidate_n inputs");
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
   if (Object.keys(doc.jobs).join() !== JOB_NAMES.join()) problems.push(`the job names are [${Object.keys(doc.jobs)}], not exactly [${JOB_NAMES}]`);
 
@@ -386,17 +484,24 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   for (const [name, job] of Object.entries(doc.jobs)) {
     const text = JSON.stringify(job);
     const credentialed = name === PUBLISH;
+    const attested = name === "candidate";
     if (job["runs-on"] !== "ubuntu-latest") problems.push(`job ${name} runs-on is ${JSON.stringify(job["runs-on"])}, not exactly "ubuntu-latest"`);
-    // Permissions: a mapping of scope -> level (never a scalar), read everywhere, id-token: write ONLY on the publish job.
+    // Permissions: a mapping of scope -> level (never a scalar), read everywhere; id-token: write on
+    // the publish job and on the candidate (which signs its own attestation), attestations: write on
+    // the candidate alone.
     const permissions = job.permissions;
     if (permissions !== undefined && (typeof permissions !== "object" || permissions === null || Array.isArray(permissions))) {
       problems.push(`job ${name}: permissions is ${JSON.stringify(permissions)}, not a mapping of scope to level`);
     } else {
-      for (const [perm, level] of Object.entries(permissions ?? {}))
-        if (typeof level !== "string" || (!(credentialed && perm === "id-token" && level === "write") && level !== "read"))
+      for (const [perm, level] of Object.entries(permissions ?? {})) {
+        const allowedWrite =
+          (credentialed && perm === "id-token" && level === "write") ||
+          (attested && (perm === "id-token" || perm === "attestations") && level === "write");
+        if (typeof level !== "string" || (!allowedWrite && level !== "read"))
           problems.push(`job ${name}: permission ${perm} is ${JSON.stringify(level)}`);
+      }
     }
-    if (!credentialed && /id-token/i.test(text)) problems.push(`job ${name} mentions id-token`);
+    if (!credentialed && !attested && /id-token/i.test(text)) problems.push(`job ${name} mentions id-token`);
     if (/working-directory/.test(text)) problems.push(`job ${name} sets a working-directory`);
     // The environment, the secret and the publish command belong to the publish job alone.
     if (credentialed) {
@@ -462,14 +567,15 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
     if (candidateJob.if !== CANDIDATE_IF)
       problems.push(`the candidate job is not gated on exactly the candidate mode (if: ${JSON.stringify(candidateJob.if)})`);
     if ([candidateJob.needs].flat().slice().sort().join() !== "gate") problems.push("the candidate job does not need exactly the gate");
-    if (canon(candidateJob.permissions) !== canon({ contents: "read" })) problems.push("the candidate job permissions are not exactly contents: read");
+    if (canon(candidateJob.permissions) !== canon({ contents: "read", "id-token": "write", attestations: "write" }))
+      problems.push("the candidate job permissions are not exactly contents: read, id-token: write and attestations: write");
     if (candidateJob["timeout-minutes"] !== 20) problems.push("the candidate job timeout is not exactly 20 minutes");
     const cRuns = cJobs.map(runOf);
     // Run texts keep their real newlines; JSON.stringify would turn a line start into `\n`, where
     // `\b` before the next word fails. Test both, so a call at the start of a line is still seen.
     const cText = [JSON.stringify(candidateJob), ...cRuns].join("\n");
-    if (/registry\.npmjs\.org|NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN|\bsecrets\b|id-token|environment/i.test(cText))
-      problems.push("the candidate job names a registry, a token, a secret, an id-token or an environment");
+    if (/registry\.npmjs\.org|NODE_AUTH_TOKEN|NPM_TOKEN|NPM_STAGE_TOKEN|\bsecrets\b|environment/i.test(cText))
+      problems.push("the candidate job names a registry, a token, a secret or an environment");
     // Any publisher, not just npm: the job installs bun, so `bun publish` must be caught too.
     if (/\b(?:npm|bun|yarn|pnpm|npx|bunx)\b[^\n]*\b(?:publish|stage)\b/i.test(cText)) problems.push("the candidate job runs a stage or publish command");
     if (cJobs.some((step) => step.if !== undefined)) problems.push("a candidate step has an if:");
@@ -496,9 +602,15 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   if (doc.jobs.package?.needs !== "gate") problems.push("the package job does not need exactly the gate");
   if ([doc.jobs["next-step"]?.needs].flat().slice().sort().join() !== "gate,publish") problems.push("the next-step job does not need exactly gate and publish");
   if (!isCheckout(gate[1])) problems.push("gate does not check out directly after the main refusal");
-  const prove = gate.map(runOf).find((run) => run.includes("prove-run.mjs")) ?? "";
-  if (!prove.includes('--head-sha "$SHA"')) problems.push("the proof is not against --head-sha $SHA");
-  if (!/--event push\b/.test(prove) || /--event (?!push\b)/.test(prove)) problems.push("the proof's event list is not exactly push");
+  // OCORE-43 (N1): the which-run proof step is pinned whole, gate, env and text. With the dead
+  // GITHUB_OUTPUT grep gone, an empty proof would otherwise leave the step green.
+  if (gate.length !== 4) problems.push(`the gate job has ${gate.length} steps, expected exactly 4`);
+  const whichRunProof = gate[3];
+  if (Object.keys(whichRunProof ?? {}).sort().join() !== ["env", "if", "name", "run", "shell"].join())
+    problems.push(`the which-run proof step keys [${Object.keys(whichRunProof ?? {})}] are not exactly [name, if, shell, env, run]`);
+  if (whichRunProof?.if !== "steps.resolve.outputs.mode == 'release'") problems.push("the which-run proof is not gated on exactly the release mode");
+  if (canon(whichRunProof?.env) !== canon(PROOF_ENV)) problems.push("the which-run proof step env is not exactly GH_TOKEN, REPO and SHA");
+  if (runOf(whichRunProof) !== PROOF_RUN) problems.push("the which-run proof step is not byte for byte its pinned text (an empty proof must fail the step: no || true, no dropped pipefail)");
   const checkoutAt = pack.findIndex(isCheckout);
   if (checkoutAt !== 0) problems.push("the package job does not start with the checkout");
   const headStep = pack[checkoutAt + 1];
@@ -513,6 +625,8 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
     if (!(idx(needle) > prepared && prepared > -1)) problems.push(`${needle} does not come after prepare`);
   if (!(idx("assert-npm-stage.mjs") > -1 && idx("assert-npm-stage.mjs") < idx("bun run build")))
     problems.push("npm stage is not asserted before the build");
+  // OCORE-43: the whole job, every step pinned with its exact candidate guard.
+  problems.push(...pinSteps("package", pack, PACKAGE_BODY));
   if (!doc.jobs.package?.outputs?.tarball_sha512) problems.push("the package job exports no tarball_sha512");
   if (doc.jobs.package?.outputs?.artifact_id !== "${{ steps.upload.outputs.artifact-id }}") problems.push("the package job does not export artifact_id from the upload step");
   if (!pack.some((step) => step.id === "upload" && /actions\/upload-artifact@/.test(step.uses ?? ""))) problems.push("the package job's upload-artifact step has no id: upload");

@@ -8,11 +8,12 @@ name: Release verify
 # and G3 fails closed, so "not yet approved" can never read as a pass.
 #
 # The `verify` job holds NO credential, NO environment and NO id-token, by construction: it reads
-# public registry data and one run record. `finalize` (OCORE-20b1) needs `verify`, is the only job
-# with `contents: write`, creates the tag at the proven SHA read ONLY from the verified run record
-# (needs.verify.outputs.proven_sha, never an input and never a ref) and asserts the tag it reads
-# back from the remote peels to that SHA; so the tag exists only after G3. Manual dispatch from
-# main only, refused in the job itself.
+# public registry data, one run record and (when the staging run carries one) its stored candidate
+# receipt. `finalize` (OCORE-20b1) needs `verify`, is the only job with `contents: write`, creates
+# the tag at needs.verify.outputs.tag_sha -- the candidate's own commit S when the staging run has
+# a stored candidate, else the verified run record's SHA M -- never an input and never a ref, and
+# asserts the tag it reads back from the remote peels to that SHA; so the tag exists only after G3.
+# Manual dispatch from main only, refused in the job itself.
 
 on:
   workflow_dispatch:
@@ -40,6 +41,7 @@ jobs:
       actions: read
     outputs:
       proven_sha: ${{ steps.prove.outputs.proven_sha }}
+      tag_sha: ${{ steps.receipt.outputs.tag_sha }}
     steps:
       - name: Refuse any ref but main and any malformed input
         shell: bash
@@ -85,33 +87,56 @@ jobs:
           VERSION: ${{ inputs.version }}
           PROVEN: ${{ steps.prove.outputs.proven_sha }}
         run: node scripts/verify-attestation.mjs --spec "@opum-ai/core@$VERSION" --proven-sha "$PROVEN"
+      - name: Bind the tag's commit to the published bytes (the candidate's S, or the staging run's SHA)
+        id: receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          PROVEN: ${{ steps.prove.outputs.proven_sha }}
+        run: |
+          artifacts="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')"
+          if printf '%s\n' "$artifacts" | grep -qx 'release-candidate-receipt'; then
+            artifact_id="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "release-candidate-receipt") | .id')"
+            mkdir -p release-receipt
+            gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > release-receipt.zip
+            unzip -q release-receipt.zip -d release-receipt
+            tag_sha="$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec "@opum-ai/core@$VERSION" | grep -E '^tag_sha=' | cut -d= -f2)"
+            echo "tag_sha=$tag_sha" >> "$GITHUB_OUTPUT"
+            echo "the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "tag_sha=$PROVEN" >> "$GITHUB_OUTPUT"
+            echo "the tag is at the staging run's commit $PROVEN (the run carries no stored candidate)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   finalize:
-    name: finalize (create the tag at the proven SHA and assert its peel)
+    name: finalize (create the tag at the candidate's commit and assert its peel)
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # The ONLY job with contents: write. It runs no repository script: only git, at the proven SHA.
+    # The ONLY job with contents: write. It runs no repository script: only git, at the tag's SHA.
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ needs.verify.outputs.proven_sha }}
+          ref: ${{ needs.verify.outputs.tag_sha }}
           persist-credentials: false
-      - name: Check out the proven SHA, not a moved ref
+      - name: Check out the tag's SHA, not a moved ref
         shell: bash
         env:
-          PROVEN: ${{ needs.verify.outputs.proven_sha }}
+          PROVEN: ${{ needs.verify.outputs.tag_sha }}
         run: |
-          [[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the verified run's proven_sha is empty or not 40 hex characters"; exit 1; }
+          [[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the verified run's tag_sha is empty or not 40 hex characters"; exit 1; }
           test "$(git rev-parse HEAD)" = "$PROVEN"
-      - name: Create the tag at the proven SHA and assert the remote tag peels to it
+      - name: Create the tag at the bound commit and assert the remote tag peels to it
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-          PROVEN: ${{ needs.verify.outputs.proven_sha }}
+          PROVEN: ${{ needs.verify.outputs.tag_sha }}
         run: |
           [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version is not 1.0.0 or 1.0.0-rc.N"; exit 1; }
           git tag "v$VERSION" "$PROVEN"
@@ -120,5 +145,5 @@ jobs:
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin "refs/tags/v$VERSION"
           git tag -d "v$VERSION"
           git fetch --no-tags origin "+refs/tags/v$VERSION:refs/tags/v$VERSION"
-          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || { echo "::error::the remote tag v$VERSION does not peel to the proven SHA"; exit 1; }
-          echo "tag v$VERSION peels to the proven SHA"
+          test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || { echo "::error::the remote tag v$VERSION does not peel to the bound commit"; exit 1; }
+          echo "tag v$VERSION peels to the bound commit"

@@ -9,8 +9,14 @@
 //
 // The receipt's keys are fixed by the candidate contract: repository, workflow,
 // run_id, run_attempt, ref (github.ref), sha (40 lowercase hex) and tarballs[],
-// each tarball carrying name, version, filename and integrity. Integrity is
-// `sha512-<base64>`, the exact form of npm's dist.integrity.
+// each tarball carrying name, version, filename, integrity and attestation_id.
+// Integrity is `sha512-<base64>`, the exact form of npm's dist.integrity;
+// attestation_id is the id of the signed build-provenance attestation the
+// candidate run created for the bytes it uploaded (DEC-317 (a13), OCORE-43).
+//
+// The qualifying candidate is packed at the EXACT release version (1.0.0), so its
+// bytes are the bytes that ship; an rc version is plumbing only and can never
+// qualify. N is not part of the version (DEC-317 (a13) Q1 A).
 //
 // `workflow` is the workflow FILE PATH (`.github/workflows/release.yml`), never a
 // display name (OCORE-42, the ruled N5): a workflow's `name:` is a free-text label
@@ -40,10 +46,15 @@ const WORKFLOW_REF_SUFFIX = /^@refs\/[^\s\x00-\x1f\x7f]+$/;
 const COUNT = /^[1-9][0-9]{0,17}$/;
 /** The candidate contract's package name is scoped (@opum-ai/core). */
 const NAME = /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
-/** A candidate is a 1.0.0-rc.N: a stable 1.0.0 is a promotion, not a candidate. */
-const CANDIDATE_VERSION = /^1\.0\.0-rc\.[1-9][0-9]*$/;
+/**
+ * The candidate version: the exact release version (the qualifying candidate, whose bytes are
+ * the bytes that ship) or a 1.0.0-rc.N for a plumbing run, which can never qualify.
+ */
+const CANDIDATE_VERSION = /^1\.0\.0(-rc\.[1-9][0-9]*)?$/;
 /** The exact form of npm's dist.integrity for a sha512 digest. */
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
+/** A GitHub attestation id, recorded as an opaque string (numeric today, never parsed). */
+const ATTESTATION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 
 /** `sha512-<base64>` exactly as npm writes dist.integrity. */
 export function sha512Integrity(bytes) {
@@ -106,13 +117,16 @@ export function buildCandidateReceipt(input) {
   const name = string(input.name, "name");
   if (!NAME.test(name)) fail(`name ${JSON.stringify(name)} is not a scoped package name`);
   const version = string(input.version, "version");
-  if (!CANDIDATE_VERSION.test(version)) fail(`version ${JSON.stringify(version)} is not 1.0.0-rc.N (N a positive integer, no leading zero)`);
+  if (!CANDIDATE_VERSION.test(version))
+    fail(`version ${JSON.stringify(version)} is not 1.0.0 (the exact release version a qualifying candidate packs) or 1.0.0-rc.N (plumbing only)`);
   const tarball = string(input.tarball, "tarball");
   const filename = basename(tarball);
   const expected = candidateFilename(name, version);
   if (filename !== expected) fail(`tarball ${JSON.stringify(filename)} is not ${JSON.stringify(expected)} for ${name}@${version}`);
   const integrity = string(input.integrity, "integrity");
   if (!INTEGRITY.test(integrity)) fail(`integrity ${JSON.stringify(integrity)} is not sha512-<base64>`);
+  const attestationId = string(input.attestationId, "attestation_id");
+  if (!ATTESTATION_ID.test(attestationId)) fail(`attestation_id ${JSON.stringify(attestationId)} is not a GitHub attestation id`);
   let bytes;
   try {
     bytes = readFileSync(tarball);
@@ -130,7 +144,7 @@ export function buildCandidateReceipt(input) {
     run_attempt: Number(runAttempt),
     ref,
     sha,
-    tarballs: [{ name, version, filename, integrity: computed }],
+    tarballs: [{ name, version, filename, integrity: computed, attestation_id: attestationId }],
   };
 }
 
@@ -152,13 +166,14 @@ function main(argv) {
       version: flag("version"),
       tarball: flag("tarball"),
       integrity: flag("integrity"),
+      attestationId: flag("attestation-id"),
     });
     if (out === undefined || out === "") {
-      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --out <file>");
+      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0|1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --attestation-id <id> --out <file>");
       return 2;
     }
     writeFileSync(out, `${JSON.stringify(receipt, null, 2)}\n`);
-    console.log(`candidate receipt: ${receipt.tarballs[0].name}@${receipt.tarballs[0].version} ${receipt.tarballs[0].integrity} at ${receipt.ref} ${receipt.sha}`);
+    console.log(`candidate receipt: ${receipt.tarballs[0].name}@${receipt.tarballs[0].version} ${receipt.tarballs[0].integrity} attestation ${receipt.tarballs[0].attestation_id} at ${receipt.ref} ${receipt.sha}`);
     return 0;
   } catch (error) {
     console.error(`::error::${escapeCommand(error instanceof Error ? error.message : error)}`);

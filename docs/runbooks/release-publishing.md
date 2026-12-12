@@ -48,6 +48,16 @@ dispatch was removed by OCORE-24 PR 2, in the same change that added the
 route-complete test proving every route leg (G3, finalize, preflight, plan and
 the guards) present and red when removed or softened (OCORE-24 AC 9).
 
+The **candidate** mode (OCORE-40, OCORE-43; DEC-317 (a13)) packs and attests a
+tarball from a named branch without any registry step. Its qualifying form packs
+the **exact release version, `1.0.0`**, so its bytes are the bytes that ship; a
+`1.0.0-rc.N` candidate is plumbing only and can never qualify. The candidate run
+signs a build-provenance attestation for the bytes it uploads, and its
+`candidate-receipt.json` records the ref, SHA, filename, sha512 and attestation
+id. **Release-from-candidate** (`mode: release` with `candidate_run_id`) then
+stages those stored bytes after checking the receipt, the attestation and the
+candidate commit's reachability from `main`; it does not re-pack.
+
 The guards, the preflight and the finalize push authentication fail closed, and
 only a real runner proves them: the first staging run after launch is that
 proof. A refusal there is the guard doing its job; stop and report the run
@@ -102,6 +112,48 @@ The jobs run in order:
 Staging publishes **nothing live**. The run ends with the version staged and the
 exact next command in the job summary.
 
+To stage a **stored candidate** instead of packing, pass the candidate run's id:
+
+```
+gh workflow run release.yml --ref main \
+  -f version=1.0.0 -f tag=release-candidate -f candidate_run_id=<candidate run id>
+```
+
+The package job then downloads that run's `candidate-tarballs` and
+`candidate-receipt`, and refuses unless all of these hold before anything is
+staged:
+
+- the receipt names this repository, this workflow file, that run id, a named
+  branch ref, and exactly one `@opum-ai/core` tarball at version `1.0.0`;
+- the stored tarball's recomputed sha512 equals the receipt's integrity, and the
+  candidate directory holds that tarball alone;
+- the candidate's commit is an ancestor of `main`, or `main`'s head;
+- `gh attestation verify` accepts the stored tarball's signed attestation, signed
+  by this repository's `release.yml` at that commit and ref.
+
+It stages the stored bytes and re-uploads them as the package job's own
+artifact, so plan and publish run unchanged. An rc receipt is refused: only the
+qualifying `1.0.0` candidate can be staged from storage.
+
+### 1a. Pack and attest a candidate (`release.yml`, `mode: candidate`)
+
+Dispatch **Release** from the branch (a named branch ref, never a tag) with
+`mode: candidate`, the exact release version `1.0.0` (or `1.0.0-rc.N` for
+plumbing that can never qualify), and optionally a label:
+
+```
+gh workflow run release.yml --ref <branch> \
+  -f mode=candidate -f version=1.0.0 -f candidate_n=<label>
+```
+
+The candidate job builds, packs with the same pinned `npm@12.2.3` the release
+job uses, signs a build-provenance attestation for the packed bytes, and writes
+`candidate-receipt.json`. It uploads `candidate-tarballs` (the tarball alone) and
+`candidate-receipt`, both retained 45 days. It holds no secret, no environment,
+no registry write and no opportunity to stage or publish: the release-only jobs
+are gated on `mode == release`. The label is recorded in the run summary only;
+the run id and the integrity set identify the candidate.
+
 ### 2. Approve the staged version (operator, tier 3)
 
 On npmjs.com, with two-factor authentication, review the staged
@@ -120,8 +172,8 @@ gh workflow run release-verify.yml --ref main -f run_id=<staging run id> -f vers
 
 | job | what it does | refuses |
 | --- | --- | --- |
-| verify | holds no credential, environment or id-token. Reads the staging run's record (it, not an input, names the SHA), then G3: binds the served attestation to `opum-ai/opum-core` at that SHA | a release that is absent or not yet approved (no attestation is served), an attestation for another repository or commit, a run that was not this workflow's `release.yml` staging run |
-| finalize | the only job with `contents: write`; needs `verify`; creates `v<version>` at the proven SHA and asserts the **remote** tag peels to it | a malformed SHA or version, a tag that already exists at another commit (the push is rejected, nothing moves), a remote tag that does not peel to the proven SHA |
+| verify | holds no credential, environment or id-token. Reads the staging run's record (it, not an input, names the published bytes' run) and its jobs (the publish job must have succeeded), then G3: binds the served attestation to `opum-ai/opum-core` at that run's SHA. When the staging run carries a stored candidate's receipt, it also binds that receipt's sha512 to the registry's served integrity and outputs the candidate's own commit S as `tag_sha` | a release that is absent or not yet approved (no attestation is served), an attestation for another repository or commit, a run that was not this workflow's `release.yml` staging run, a staging run whose publish job did not run |
+| finalize | the only job with `contents: write`; needs `verify`; creates `v<version>` at `tag_sha` — the candidate's own commit S for release-from-candidate, else the staging run's SHA M — and asserts the **remote** tag peels to it | a malformed SHA or version, a tag that already exists at another commit (the push is rejected, nothing moves), a remote tag that does not peel to the bound commit |
 
 An unapproved release failing here is correct: approve it first (step 2), then
 dispatch again. Dispatching again is safe: a tag already at the proven SHA is
@@ -134,8 +186,9 @@ npm view @opum-ai/core dist-tags --registry=https://registry.npmjs.org/ --@opum-
 git ls-remote https://github.com/opum-ai/opum-core refs/tags/v<version>
 ```
 
-The version is on its intended dist-tag, and the tag resolves to the `proven_sha`
-the verify job's proof step printed. Record both on OCORE-7.
+The version is on its intended dist-tag, and the tag resolves to the `tag_sha`
+the verify run printed: the candidate's own commit S for release-from-candidate,
+or the staging run's SHA otherwise. Record both on OCORE-7.
 
 ### 5. Promote
 
@@ -150,6 +203,10 @@ When an rc is accepted, repeat steps 1 to 4 with `version=1.0.0` and
 | plan: preflight refuses | the environment is missing, unreadable, or its policy is not main-only | the operator fixes the environment (setup step 2); agents do not |
 | publish: "the staged list is unreadable or already holds this version" | the version is already staged and unapproved, or the stage list cannot be read with the token in effect | if it is staged, approve or reject it on npmjs.com, because staging again is not a resume. Otherwise check that `NPM_STAGE_TOKEN` is the stage-only token for `@opum-ai/core`, then stop and report |
 | plan: "not the package job's bytes" | the downloaded tarball is not the producer's artifact | stop; report the run; do not repack by hand |
+| package: "release-out must hold exactly" the release tarball | the staged directory holds an extra or a missing file | stop; report the run. The artifact holds the tarball alone |
+| package: "is not reachable from origin/main" | the candidate commit is not in `main`'s history | stop; the candidate must be packed at a commit that is (or becomes) `main`'s history. Do not rewrite history to force it |
+| package: "is not the receipt's integrity" or "attestation verify" refuses | the stored bytes are not the candidate's, or their attestation is not this repository's `release.yml` at that commit | stop; report the run; do not repack by hand |
+| verify: the tag's commit is an rc candidate | an rc receipt can never qualify | use the `1.0.0` candidate |
 | publish: guard refuses | the runner carried a code-running variable or foreign npm config | stop; report the run, do not retry blindly |
 | verify: no attestation | the version is not approved and live | approve it (step 2), then dispatch again |
 | finalize: peel refused | the remote tag is not at the proven SHA | stop; report. Do not move or delete the tag by hand without a decision |
@@ -159,6 +216,8 @@ When an rc is accepted, repeat steps 1 to 4 with `version=1.0.0` and
 - It does not publish from a developer machine, a tag push or a `dev` push.
 - It does not change the dist-tags by hand; promotion goes through the same route.
 - It does not make a release without the operator's approval on npmjs.com.
+- Candidate mode does not stage, publish or write the registry: it packs and
+  attests, and the attestation names the candidate's own commit.
 - It does not replace the
   [first-publication runbook](first-publication-stubs-for-the-opum-core-npm-name.md),
   which reserves the name once.

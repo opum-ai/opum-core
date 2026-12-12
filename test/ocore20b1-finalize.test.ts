@@ -8,7 +8,7 @@ import { verifyWorkflowProblems } from "./release-verify-scan";
 
 /**
  * OCORE-20b1: finalize in release-verify.yml. It needs verify, is the sole contents: write job, tags
- * ONLY at needs.verify.outputs.proven_sha and asserts the REMOTE tag peels to it. The scanner pins
+ * ONLY at needs.verify.outputs.tag_sha and asserts the REMOTE tag peels to it. The scanner pins
  * every key, env value and run text (each mutated red below, the real file as the clean control);
  * and the real run text is executed against real git remotes, red and green in the same run.
  */
@@ -29,7 +29,7 @@ test("positive control: the real workflow scans clean with exactly verify and fi
   expect(JSON.stringify(doc.jobs.verify)).not.toContain("write");
 });
 
-const CHECKOUT = "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: ${{ needs.verify.outputs.proven_sha }}\n";
+const CHECKOUT = "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: ${{ needs.verify.outputs.tag_sha }}\n";
 const FIN = text.indexOf("\n  finalize:\n");
 const inFinalize = (change: (job: string) => string) => text.slice(0, FIN) + change(text.slice(FIN));
 
@@ -40,23 +40,23 @@ test("each finalize rule goes red when its line is mutated", () => {
     ["a second permission", (j) => j.replace("      contents: write\n", "      contents: write\n      packages: write\n"), /non-read permission|permissions are not exactly/],
     ["id-token on finalize", (j) => j.replace("      contents: write\n", "      contents: write\n      id-token: write\n"), /id-token/],
     ["an environment on finalize", (j) => j.replace("    runs-on: ubuntu-latest\n", "    runs-on: ubuntu-latest\n    environment: npm-release\n"), /environment|job keys|allowlist/],
-    ["a tag ref from github.sha", (j) => j.replace("ref: ${{ needs.verify.outputs.proven_sha }}", "ref: ${{ github.sha }}"), /checkout `with`|github\.sha/],
-    ["a tag ref from an input", (j) => j.replace("ref: ${{ needs.verify.outputs.proven_sha }}", "ref: ${{ inputs.version }}"), /checkout `with`|input/],
+    ["a tag ref from github.sha", (j) => j.replace("ref: ${{ needs.verify.outputs.tag_sha }}", "ref: ${{ github.sha }}"), /checkout `with`|github\.sha/],
+    ["a tag ref from an input", (j) => j.replace("ref: ${{ needs.verify.outputs.tag_sha }}", "ref: ${{ inputs.version }}"), /checkout `with`|input/],
     ["a checkout that persists credentials", (j) => j.replace("persist-credentials: false", "persist-credentials: true"), /checkout `with`/],
-    ["PROVEN from a step output", (j) => j.replace("          PROVEN: ${{ needs.verify.outputs.proven_sha }}\n        run: |\n          [[", "          PROVEN: ${{ steps.prove.outputs.proven_sha }}\n        run: |\n          [["), /HEAD check env|step output|appears in finalize/],
-    ["PROVEN from an input in the tag step", (j) => j.replace("          VERSION: ${{ inputs.version }}\n          PROVEN: ${{ needs.verify.outputs.proven_sha }}", "          VERSION: ${{ inputs.version }}\n          PROVEN: ${{ inputs.version }}"), /tag step env|input/],
+    ["PROVEN from a step output", (j) => j.replace("          PROVEN: ${{ needs.verify.outputs.tag_sha }}\n        run: |\n          [[", "          PROVEN: ${{ steps.prove.outputs.proven_sha }}\n        run: |\n          [["), /HEAD check env|step output|appears in finalize/],
+    ["PROVEN from an input in the tag step", (j) => j.replace("          VERSION: ${{ inputs.version }}\n          PROVEN: ${{ needs.verify.outputs.tag_sha }}", "          VERSION: ${{ inputs.version }}\n          PROVEN: ${{ inputs.version }}"), /tag step env|input/],
     ["a second input read", (j) => j.replace("          VERSION: ${{ inputs.version }}\n          PROVEN:", "          VERSION: ${{ inputs.run_id }}\n          PROVEN:"), /tag step env|input/],
     ["a secret in the tag step", (j) => j.replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}"), /secret/],
     ["the peel softened to a substring", (j) => j.replace('test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" ||', 'git rev-parse "refs/tags/v$VERSION^{commit}" | grep -q "$PROVEN" ||'), /tag step is not byte for byte/],
-    ["the peel removed", (j) => j.replace('test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || { echo "::error::the remote tag v$VERSION does not peel to the proven SHA"; exit 1; }\n', ""), /tag step is not byte for byte/],
+    ["the peel removed", (j) => j.replace('test "$(git rev-parse "refs/tags/v$VERSION^{commit}")" = "$PROVEN" || { echo "::error::the remote tag v$VERSION does not peel to the bound commit"; exit 1; }\n', ""), /tag step is not byte for byte/],
     ["a forced tag push", (j) => j.replace('push origin "refs/tags/', 'push --force origin "refs/tags/'), /tag step is not byte for byte/],
     ["the HEAD check weakened", (j) => j.replace('test "$(git rev-parse HEAD)" = "$PROVEN"', 'true'), /HEAD check is not byte for byte/],
-    ["the grammar check dropped", (j) => j.replace("[[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo \"::error::the verified run's proven_sha is empty or not 40 hex characters\"; exit 1; }\n          test", "test"), /HEAD check is not byte for byte/],
+    ["the grammar check dropped", (j) => j.replace("[[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo \"::error::the verified run's tag_sha is empty or not 40 hex characters\"; exit 1; }\n          test", "test"), /HEAD check is not byte for byte/],
     ["an extra step", (j) => j + "      - name: x\n        shell: bash\n        run: true\n", /expected exactly 3/],
-    ["an if on the tag step", (j) => j.replace("      - name: Create the tag at the proven SHA and assert the remote tag peels to it\n", "      - name: Create the tag at the proven SHA and assert the remote tag peels to it\n        if: always()\n"), /an if:|status-function|keys/],
+    ["an if on the tag step", (j) => j.replace("      - name: Create the tag at the bound commit and assert the remote tag peels to it\n", "      - name: Create the tag at the bound commit and assert the remote tag peels to it\n        if: always()\n"), /an if:|status-function|keys/],
     ["env on the checkout", (j) => j.replace(CHECKOUT, CHECKOUT.replace("        with:", "        env:\n          GIT_CONFIG_COUNT: \"1\"\n        with:")), /finalize step 0 has keys/],
-    ["a working-directory on the tag step", (j) => j.replace("      - name: Create the tag at the proven SHA and assert the remote tag peels to it\n        shell: bash\n", "      - name: Create the tag at the proven SHA and assert the remote tag peels to it\n        shell: bash\n        working-directory: /tmp\n"), /finalize step 2 has keys/],
-    ["a repo script run in finalize", (j) => j.replace("          echo \"tag v$VERSION peels to the proven SHA\"\n", "          echo \"tag v$VERSION peels to the proven SHA\"\n          node scripts/verify-attestation.mjs\n"), /tag step is not byte for byte/],
+    ["a working-directory on the tag step", (j) => j.replace("      - name: Create the tag at the bound commit and assert the remote tag peels to it\n        shell: bash\n", "      - name: Create the tag at the bound commit and assert the remote tag peels to it\n        shell: bash\n        working-directory: /tmp\n"), /finalize step 2 has keys/],
+    ["a repo script run in finalize", (j) => j.replace("          echo \"tag v$VERSION peels to the bound commit\"\n", "          echo \"tag v$VERSION peels to the bound commit\"\n          node scripts/verify-attestation.mjs\n"), /tag step is not byte for byte/],
   ];
   for (const [label, change, re] of cases) {
     const mutated = inFinalize(change);
@@ -68,8 +68,8 @@ test("each finalize rule goes red when its line is mutated", () => {
 });
 
 test("an extra env key on finalize's steps hits the exact-env rule alone; an if: hits the if rule; a duplicate key hits the key scan", () => {
-  const HEAD_ENV = "        env:\n          PROVEN: ${{ needs.verify.outputs.proven_sha }}\n        run: |\n          [[";
-  const TAG_ENV = "          PROVEN: ${{ needs.verify.outputs.proven_sha }}\n        run: |\n          [[ $VERSION";
+  const HEAD_ENV = "        env:\n          PROVEN: ${{ needs.verify.outputs.tag_sha }}\n        run: |\n          [[";
+  const TAG_ENV = "          PROVEN: ${{ needs.verify.outputs.tag_sha }}\n        run: |\n          [[ $VERSION";
   expect(text).toContain(HEAD_ENV);
   expect(text).toContain(TAG_ENV);
   for (const [name, key, value] of [["GIT_CONFIG_COUNT", "GIT_CONFIG_COUNT", '"1"'], ["LD_PRELOAD", "LD_PRELOAD", "./x.so"]] as const) {
@@ -78,13 +78,13 @@ test("an extra env key on finalize's steps hits the exact-env rule alone; an if:
     expect(step1, name).not.toBe(text);
     expect(step2, name).not.toBe(text);
     // the key sets still equal [env, name, run, shell], so ONLY the env rule can fire
-    expect(verifyWorkflowProblems(step1), `${name} step 1`).toEqual(["the finalize HEAD check env is not exactly PROVEN from needs.verify.outputs.proven_sha"]);
+    expect(verifyWorkflowProblems(step1), `${name} step 1`).toEqual(["the finalize HEAD check env is not exactly PROVEN from needs.verify.outputs.tag_sha"]);
     expect(verifyWorkflowProblems(step2), `${name} step 2`).toEqual([expect.stringContaining("the finalize tag step env is not exactly github.token, inputs.version and PROVEN")]);
   }
   for (const [label, anchor] of [
-    ["the checkout", "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: ${{ needs.verify.outputs.proven_sha }}"],
-    ["the HEAD check", "      - name: Check out the proven SHA, not a moved ref\n        shell: bash\n"],
-    ["the tag step", "      - name: Create the tag at the proven SHA and assert the remote tag peels to it\n        shell: bash\n"],
+    ["the checkout", "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: ${{ needs.verify.outputs.tag_sha }}"],
+    ["the HEAD check", "      - name: Check out the tag's SHA, not a moved ref\n        shell: bash\n"],
+    ["the tag step", "      - name: Create the tag at the bound commit and assert the remote tag peels to it\n        shell: bash\n"],
   ] as const) {
     const mutated = inFinalize((j) => j.replace(anchor, anchor.replace(/\n( +(with|shell):)/, "\n        if: github.ref == 'refs/heads/main'\n$1")));
     expect(mutated, label).not.toBe(text);
@@ -165,7 +165,7 @@ test("the tag step creates the tag at the proven SHA and asserts the remote tag 
   // green, and again (idempotent): the remote tag is the proven commit.
   const first = runStep(TAG_RUN, f.work, env);
   expect(first.status, first.stderr).toBe(0);
-  expect(first.stdout).toContain("peels to the proven SHA");
+  expect(first.stdout).toContain("peels to the bound commit");
   expect(git(f.dir, "--git-dir", f.remote, "rev-parse", `v${VERSION}^{commit}`)).toBe(f.c1);
   // a rerun on a fresh runner (a fresh clone without tags, as actions/checkout makes, at the proven SHA) finds the tag already there at the same commit.
   const rerun = join(f.dir, "rerun");
@@ -192,7 +192,7 @@ test("the tag step creates the tag at the proven SHA and asserts the remote tag 
   git(h.work, "config", "remote.origin.url", other);
   const peel = runStep(TAG_RUN, h.work, { PROVEN: h.c1, VERSION });
   expect(peel.status).not.toBe(0);
-  expect(peel.stdout).toContain("does not peel to the proven SHA");
+  expect(peel.stdout).toContain("does not peel to the bound commit");
 
   // red: a malformed version is refused before any tag exists.
   const k = fixture();

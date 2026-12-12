@@ -44,6 +44,7 @@ function goodInput(over: Record<string, unknown> = {}) {
   return {
     repository: "opum-ai/opum-core",
     workflowRef: "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
+    attestationId: "1234567",
     runId: "4242",
     runAttempt: "1",
     ref: "refs/heads/release/1.0.0-rc.1",
@@ -72,7 +73,7 @@ test("the receipt has exactly the contract's keys and carries the recomputed int
   expect(receipt.run_attempt).toBe(1);
   expect(receipt.ref).toBe("refs/heads/release/1.0.0-rc.1");
   expect(receipt.sha).toBe(SHA);
-  expect(receipt.tarballs).toEqual([{ name: NAME, version: VERSION, filename: "opum-ai-core-1.0.0-rc.1.tgz", integrity: input.integrity }]);
+  expect(receipt.tarballs).toEqual([{ name: NAME, version: VERSION, filename: "opum-ai-core-1.0.0-rc.1.tgz", integrity: input.integrity, attestation_id: "1234567" }]);
   // A JSON round trip keeps the shape a consumer reads.
   expect(JSON.parse(JSON.stringify(receipt))).toEqual(receipt);
 });
@@ -96,12 +97,14 @@ test("every malformed receipt input refuses, beside the clean case", () => {
     ["a short sha", { sha: "a".repeat(39) }, /40 lowercase hex/],
     ["an unscoped name", { name: "@opum-ai" }, /scoped package name/],
     ["an uppercase name", { name: "@Opum-AI/core" }, /scoped package name/],
-    ["a stable version", { version: "1.0.0" }, /1\.0\.0-rc\.N/],
     ["rc.0", { version: "1.0.0-rc.0" }, /1\.0\.0-rc\.N/],
     ["rc.01", { version: "1.0.0-rc.01" }, /1\.0\.0-rc\.N/],
+    ["a version below the release", { version: "0.9.9" }, /1\.0\.0/],
     ["a wrong filename", { version: "1.0.0-rc.2" }, /is not .* for/],
     ["a malformed integrity", { integrity: "sha512-short" }, /sha512-<base64>/],
     ["an empty integrity", { integrity: "" }, /integrity/],
+    ["an empty attestation id", { attestationId: "" }, /attestation_id/],
+    ["a malformed attestation id", { attestationId: "a b" }, /attestation_id/],
   ];
   for (const [label, change, re] of bad) {
     expect(() => buildCandidateReceipt(goodInput(change)), label).toThrow(re);
@@ -125,7 +128,7 @@ test("the CLI writes the receipt, and refuses a digest mismatch without writing 
     "--workflow-ref", "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
     "--run-id", "4242", "--run-attempt", "1",
     "--ref", "refs/heads/release/1.0.0-rc.1", "--sha", SHA,
-    "--name", NAME, "--version", VERSION, "--tarball", file,
+    "--name", NAME, "--version", VERSION, "--tarball", file, "--attestation-id", "1234567",
   ];
   const run = (...extra: string[]) =>
     spawnSync(process.execPath, [join(root, "scripts/candidate-receipt.mjs"), ...args, ...extra], { encoding: "utf8" });
@@ -161,14 +164,14 @@ test("the clean release workflow passes the scanner", () => {
   expect(workflowProblems(release)).toEqual([]);
 });
 
-test("the candidate job is pack-only and holds no environment, secret or id-token", () => {
+test("the candidate job packs and attests, and holds no environment, secret or registry", () => {
   const doc = Bun.YAML.parse(release) as any;
   const job = doc.jobs.candidate;
   expect(job.if).toBe(CANDIDATE_IF);
-  expect(job.permissions).toEqual({ contents: "read" });
+  // OCORE-43: id-token and attestations, write, for the signed build attestation only.
+  expect(job.permissions).toEqual({ contents: "read", "id-token": "write", attestations: "write" });
   expect(job.environment).toBeUndefined();
-  expect(JSON.stringify(job)).not.toMatch(/secrets\.|id-token|NODE_AUTH_TOKEN|NPM_TOKEN/i);
-  expect(JSON.stringify(job)).not.toMatch(/registry\.npmjs\.org|npm stage|npm publish/i);
+  expect(JSON.stringify(job)).not.toMatch(/secrets\.|NODE_AUTH_TOKEN|NPM_TOKEN|registry\.npmjs\.org|npm stage|npm publish/i);
 });
 
 test("every release-only job, and the which-run proof, is gated on exactly the release mode", () => {
@@ -189,8 +192,9 @@ test("each candidate rule goes red when its line is mutated", () => {
     ["the next-step gate removed", inJob("next-step", "", (job) => job.replace(`    if: ${RELEASE_ONLY_IF}\n`, "")), /not gated on exactly the release mode/],
     ["the which-run proof ungated", release.replace("        if: steps.resolve.outputs.mode == 'release'\n", ""), /which-run proof is not gated/],
     // the candidate's job shape and credential posture
-    ["an id-token on the candidate", inJob("candidate", "plan", (job) => job.replace("    permissions:\n      contents: read\n", "    permissions:\n      contents: read\n      id-token: write\n")), /permissions|id-token/],
-    ["an extra read scope on the candidate", inJob("candidate", "plan", (job) => job.replace("    permissions:\n      contents: read\n", "    permissions:\n      contents: read\n      actions: read\n")), /permissions are not exactly contents: read/],
+    ["a wider write on the candidate", inJob("candidate", "plan", (job) => job.replace("      attestations: write\n", "      attestations: write\n      packages: write\n")), /permissions|permission packages/],
+    ["an extra read scope on the candidate", inJob("candidate", "plan", (job) => job.replace("      attestations: write\n", "      attestations: write\n      actions: read\n")), /permissions are not exactly contents: read/],
+    ["id-token on the package job", inJob("package", "candidate", (job) => job.replace("      actions: read\n", "      actions: read\n      id-token: write\n")), /permission id-token|mentions id-token/],
     ["an environment on the candidate", inJob("candidate", "plan", (job) => job.replace("    timeout-minutes: 20\n", "    timeout-minutes: 20\n    environment: npm-release\n")), /environment|keys/],
     ["the candidate timeout lowered", inJob("candidate", "plan", (job) => job.replace("    timeout-minutes: 20\n", "    timeout-minutes: 1\n")), /timeout is not exactly 20/],
     ["the candidate not needing the gate", inJob("candidate", "plan", (job) => job.replace("    needs: gate\n", "    needs: []\n")), /candidate job does not need exactly the gate/],
@@ -227,8 +231,8 @@ test("each candidate rule goes red when its line is mutated", () => {
   }
 });
 
-test("the gate resolver admits a candidate only from a named branch and only a 1.0.0-rc.N", () => {
+test("the gate resolver admits a candidate only from a named branch, at 1.0.0 or a 1.0.0-rc.N plumbing version", () => {
   const doc = Bun.YAML.parse(release) as any;
   const run = String(doc.jobs.gate.steps[0].run ?? "");
-  for (const needle of ["refs/tags/*", "refs/heads/*", "refs/heads/main", "1\\.0\\.0-rc\\."]) expect(run, needle).toContain(needle);
+  for (const needle of ["refs/tags/*", "refs/heads/*", "refs/heads/main", "^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$"]) expect(run, needle).toContain(needle);
 });

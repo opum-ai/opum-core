@@ -4,6 +4,7 @@ export interface CandidateTarball {
   version: string;
   filename: string;
   integrity: string;
+  attestation_id: string;
 }
 export interface CandidateReceipt {
   repository: string;
@@ -29,4 +30,5 @@ export function buildCandidateReceipt(input: {
   version?: unknown;
   tarball?: unknown;
   integrity?: unknown;
+  attestationId?: unknown;
 }): CandidateReceipt;
