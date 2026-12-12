@@ -50,6 +50,7 @@ import { isMain } from "./is-main.mjs";
 import { isolateNpmEnv } from "./npm-env.mjs";
 
 import { assertFileList } from "./check-package.mjs";
+import { readCandidateTarball } from "./candidate-tarball.mjs";
 
 const execFile = promisify(execFileCallback);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -434,6 +435,29 @@ export function verifyPackedBin(packageDir, version) {
     );
 }
 
+/**
+ * OCORE-56 AC1: the strict candidate-tarball reader must accept the tarball
+ * `npm pack` produced from the REAL built tree, and see exactly the files `tar`
+ * extracted from it. A pax, directory or long-name shape in real output, or a
+ * reader/npm disagreement about a path, refuses here — per PR, before candidate
+ * time — rather than only over a synthesised `dist/` fixture.
+ */
+export function verifyPackedTarball(tarball, packageDir) {
+  const { manifest, entries } = readCandidateTarball(readFileSync(tarball));
+  const extracted = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
+  if (manifest.name !== extracted.name || manifest.version !== extracted.version)
+    throw new Error(
+      `the strict reader read ${manifest.name}@${manifest.version} from the packed tarball, but the extracted manifest is ${extracted.name}@${extracted.version}`,
+    );
+  const readerPaths = entries.map((entry) => entry.name).sort();
+  const extractedPaths = filesUnder(packageDir)
+    .map((file) => `package/${relative(packageDir, file).split(sep).join("/")}`)
+    .sort();
+  if (readerPaths.length !== extractedPaths.length || readerPaths.some((path, index) => path !== extractedPaths[index]))
+    throw new Error(`the strict reader sees [${readerPaths}], but tar extracted [${extractedPaths}]`);
+  return entries.length;
+}
+
 async function main() {
   assertNodeRuntime();
   const work = mkdtempSync(join(tmpdir(), "opum-core-smoke-"));
@@ -450,16 +474,21 @@ async function main() {
     const parsed = JSON.parse(stdout);
     const [entry] = Array.isArray(parsed) ? parsed : Object.values(parsed ?? {});
     if (!entry?.filename) throw new Error("npm pack reported no tarball");
+    const { stdout: npmOut } = await execFile("npm", ["--version"], { env: isolateNpmEnv() });
+    const npmVersion = npmOut.trim();
     await execFile("tar", ["-xzf", join(out, entry.filename), "-C", extracted]);
     const packageDir = join(extracted, "package");
 
+    // OCORE-56 AC1: the strict reader runs on the tarball packed from the REAL built
+    // dist (not the synthesised fixture bun test covers), and must see what tar extracted.
+    const readerEntries = verifyPackedTarball(join(out, entry.filename), packageDir);
     const jsFiles = assertNodeOnlyTree(packageDir);
     const { version } = JSON.parse(
       readFileSync(join(packageDir, "package.json"), "utf8"),
     );
     verifyPackedBin(packageDir, version);
     process.stdout.write(
-      `packed smoke OK: ${entry.filename}, ${jsFiles} JS files, node ${process.version}, bin printed ${version}\n`,
+      `packed smoke OK: ${entry.filename}, ${jsFiles} JS files, ${readerEntries} reader entries, node ${process.version}, npm ${npmVersion}, bin printed ${version}\n`,
     );
     return 0;
   } finally {
