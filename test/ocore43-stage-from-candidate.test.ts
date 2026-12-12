@@ -10,6 +10,7 @@ import { releaseReceiptProblems, verifyReleaseReceipt, RELEASE_WORKFLOW_PATH } f
 import { CANDIDATE_STAGE_STEP_NAME, PACKAGE_JOB_NAME, declarationProblems } from "../scripts/check-candidate-declaration.mjs";
 import { PACKAGE_BODY, PROOF_RUN, workflowProblems } from "./release-workflow-scan";
 import { verifyWorkflowProblems } from "./release-verify-scan";
+import { candidateTarball } from "./tar-fixtures";
 
 /**
  * OCORE-43 (DEC-317 (a13) Q2 A, and Q1 A): release-from-candidate stages the STORED candidate
@@ -37,7 +38,7 @@ const NAME = "@opum-ai/core";
 const FILENAME = "opum-ai-core-1.0.0.tgz";
 
 /** A staged candidate directory: exactly the tarball, and a receipt whose integrity is its digest. */
-function staged(bytes = "candidate bytes") {
+function staged(bytes: Buffer | string = candidateTarball({ name: NAME, version: VERSION })) {
   const dir = tmp();
   const tarball = join(dir, FILENAME);
   writeFileSync(tarball, bytes);
@@ -284,7 +285,7 @@ test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate'
   const candidateDir = join(dir, "candidate-dl");
   mkdirSync(candidateDir);
   const tarball = join(candidateDir, FILENAME);
-  writeFileSync(tarball, "bytes");
+  writeFileSync(tarball, candidateTarball({ name: NAME, version: VERSION }));
   const receiptFile = join(dir, "candidate-receipt.json");
   const r = buildCandidateReceipt({
     repository: "opum-ai/opum-core",
@@ -323,7 +324,7 @@ test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate'
   const ok = run();
   expect(ok.status, ok.stderr).toBe(0);
   expect(String(ok.stdout)).toContain(`tarball_sha512=${r.tarballs[0]!.integrity}`);
-  expect(readFileSync(join(out, FILENAME), "utf8")).toBe("bytes");
+  expect(readFileSync(join(out, FILENAME)).equals(readFileSync(tarball))).toBe(true);
   // A second file beside the tarball refuses before anything is staged.
   writeFileSync(join(candidateDir, "SHA512.txt"), "x");
   const out2 = join(dir, "release-out-2");

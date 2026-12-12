@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { buildCandidateReceipt, sha512Integrity, workflowPathFromRef } from "../scripts/candidate-receipt.mjs";
 import { RESOLVE_RUN, workflowProblems } from "./release-workflow-scan";
+import { candidateTarball } from "./tar-fixtures";
 
 /**
  * OCORE-42: two findings from the OCORE-40 review.
@@ -125,7 +126,7 @@ test("a display name, another repository, a nested path or a missing ref suffix 
 test("the receipt carries the file path, and the candidate step reads github.workflow_ref", () => {
   const dir = tmp();
   const file = join(dir, "opum-ai-core-1.0.0-rc.1.tgz");
-  writeFileSync(file, "candidate bytes");
+  writeFileSync(file, candidateTarball({ name: "@opum-ai/core", version: "1.0.0-rc.1" }));
   const receipt = buildCandidateReceipt({
     repository: REPO,
     workflowRef: REAL_REF,
