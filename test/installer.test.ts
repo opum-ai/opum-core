@@ -100,6 +100,13 @@ const VALID_VERSIONS = [
   "1.0.0-rc.1",
   "1.0.0+build.5",
   "2.3.4-beta.2+build",
+  // Pre-release/build grammar kept valid by the tightening (OCORE-52 N-2):
+  // a numeric identifier may be 0, hyphenated alphanumerics are identifiers, and
+  // a build identifier may carry leading zeros (§10).
+  "1.0.0-0",
+  "1.0.0-alpha-1",
+  "1.0.0-0.3.7",
+  "1.0.0+build.001",
 ];
 
 const INVALID_VERSIONS = [
@@ -115,10 +122,17 @@ const INVALID_VERSIONS = [
   "v1.0.0",
   "1.0",
   "1.0.0 ",
-  // Leading zeros are not strict semver (semver 2.0.0 §9); npm rejects them.
+  // The X.Y.Z core disallows leading zeros (semver 2.0.0 §2); npm rejects them.
   "01.2.3",
   "1.00.0",
   "1.0.00",
+  // A pre-release numeric identifier has no leading zeros and no identifier is
+  // empty (§9); build identifiers are non-empty dot-separated (§10). The loose
+  // character class these replace admitted all of them (OCORE-52 N-2).
+  "1.0.0-rc.01",
+  "1.0.0-rc..1",
+  "1.0.0-.",
+  "1.0.0+a..b",
 ];
 
 test("isExactVersion accepts exact and prerelease versions", () => {
@@ -129,6 +143,20 @@ test("isExactVersion accepts exact and prerelease versions", () => {
 
 test("isExactVersion rejects tags, ranges, URLs and metacharacters", () => {
   for (const version of INVALID_VERSIONS) {
+    expect({ version, ok: isExactVersion(version) }).toEqual({ version, ok: false });
+  }
+});
+
+test("pre-release and build identifiers obey semver §9/§10 strictly (OCORE-52 N-2)", () => {
+  // Both ways in one place: exact semver forms are accepted, and each form the
+  // old loose class wrongly admitted (leading-zero numeric pre-release
+  // identifier, empty identifier, empty build identifier) is now refused.
+  const accepted = ["1.0.0-0", "1.0.0-rc.1", "1.0.0-alpha-1", "1.0.0-0.3.7", "1.0.0-x.7.z.92", "1.0.0+build.001"];
+  for (const version of accepted) {
+    expect({ version, ok: isExactVersion(version) }).toEqual({ version, ok: true });
+  }
+  const refused = ["1.0.0-rc.01", "1.0.0-01", "1.0.0-rc..1", "1.0.0-.", "1.0.0-", "1.0.0+a..b"];
+  for (const version of refused) {
     expect({ version, ok: isExactVersion(version) }).toEqual({ version, ok: false });
   }
 });
