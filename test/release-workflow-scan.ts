@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { verifyWorkflowProblems } from "./release-verify-scan";
+import { PUBLISH_JOB_NAME } from "../scripts/prove-staging-run.mjs";
 import { PUBLISH_USES, canon, yamlKeyProblems } from "./workflow-scan-common";
 export { PUBLISH_USES, yamlKeyProblems } from "./workflow-scan-common";
 
@@ -645,6 +646,10 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   // publish (OCORE-18, OCORE-24 option B).
   const job = doc.jobs[PUBLISH];
   if (job === undefined) return [...problems, "there is no publish job"];
+  // OCORE-45: the staging proof identifies the publish job by this exact display name, so a
+  // rename here must be a red scan, not a silently unprovable staging run.
+  if (job.name !== PUBLISH_JOB_NAME)
+    problems.push(`the publish job's name is ${JSON.stringify(job.name)}, not the staging proof's pinned ${JSON.stringify(PUBLISH_JOB_NAME)}`);
   const steps: Step[] = job.steps ?? [];
   if ([job.needs].flat().slice().sort().join() !== "gate,package,plan") problems.push("the publish job does not need exactly gate, package and plan");
   if (canon(job.env) !== canon(PUBLISH_ENV)) problems.push("the publish job env values are not exactly the pinned expressions");
