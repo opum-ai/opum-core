@@ -250,7 +250,7 @@ test("the proof step hands the token to gh alone: node runs without it, and a fa
   const bad = exec(JSON.stringify(run({ conclusion: "failure" })));
   expect(bad.status).not.toBe(0);
   expect(() => readFileSync(join(dir, "out"), "utf8")).toThrow();
-  const skipped = exec(JSON.stringify(run()), jobs({ jobs: [{ name: "publish (npm stage, DEC-331 a7 - no checkout, no repository code)", conclusion: "skipped" }] }));
+  const skipped = exec(JSON.stringify(run()), jobs({ total_count: 1, jobs: [{ name: "publish (npm stage, DEC-331 a7 - no checkout, no repository code)", conclusion: "skipped" }] }));
   expect(skipped.status).not.toBe(0);
   expect(() => readFileSync(join(dir, "out"), "utf8")).toThrow();
 });

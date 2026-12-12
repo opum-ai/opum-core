@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { PUBLISH_JOB_NAME, publishJobProblems, stagingRunProblems } from "../scripts/prove-staging-run.mjs";
+import { workflowProblems } from "./release-workflow-scan";
 
 /**
  * OCORE-45 (N2 of the OCORE-40 review): a candidate dispatch from main is a green
@@ -96,6 +97,10 @@ test("the workflow's publish job carries the name the proof pins, and the proof 
   const release = readFileSync(join(root, ".github/workflows/release.yml"), "utf8");
   const publishJob = (Bun.YAML.parse(release) as any).jobs.publish;
   expect(publishJob.name).toBe(PUBLISH_JOB_NAME);
+  // The rename check is not vacuous: a renamed publish job is a red scan (N2 of the #58 review).
+  const renamed = release.replace(`    name: ${PUBLISH_JOB_NAME}\n`, "    name: publish\n");
+  expect(renamed).not.toBe(release);
+  expect(workflowProblems(renamed).join("\n")).toMatch(/publish job's name is/);
   const verify = readFileSync(join(root, ".github/workflows/release-verify.yml"), "utf8");
   const proof = (Bun.YAML.parse(verify) as any).jobs.verify.steps.find((step: any) => String(step.run ?? "").includes("prove-staging-run.mjs"));
   expect(String(proof.run)).toContain('gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" > jobs.json');

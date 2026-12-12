@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      # `gh api` reads the staging run record.
+      # `gh api` reads the staging run record and its jobs list.
       actions: read
     outputs:
       proven_sha: ${{ steps.prove.outputs.proven_sha }}
