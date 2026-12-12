@@ -22,6 +22,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "
 import { basename, dirname, join } from "node:path";
 
 import { candidateFilename } from "./candidate-receipt.mjs";
+import { bindCandidateManifest, readCandidateTarball } from "./candidate-tarball.mjs";
 import { isMain } from "./is-main.mjs";
 import { escapeCommand } from "./release-plan.mjs";
 
@@ -105,7 +106,18 @@ export function candidateStagingProblems(receipt, { tarball, repository, runId, 
     return [`the stored tarball is unreadable: ${error instanceof Error ? error.message : String(error)}`];
   }
   const computed = sha512Integrity(bytes);
-  if (computed !== entry.integrity) problems.push(`the stored tarball's ${computed} is not the receipt's integrity (${entry.integrity}); refusing`);
+  if (computed !== entry.integrity) {
+    problems.push(`the stored tarball's ${computed} is not the receipt's integrity (${entry.integrity}); refusing`);
+  } else {
+    // OCORE-55: a receipt written before the strict reader existed must not stage either. Re-read
+    // the stored bytes and bind the manifest the tarball actually carries to the receipt's identity.
+    try {
+      const { manifest } = readCandidateTarball(bytes);
+      bindCandidateManifest(manifest, { name: entry.name, version: entry.version, filename: expected });
+    } catch (error) {
+      problems.push(`the stored tarball does not bind to the receipt's manifest: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   return problems;
 }
 

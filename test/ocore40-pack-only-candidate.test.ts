@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 
 import { buildCandidateReceipt, candidateFilename, sha512Integrity } from "../scripts/candidate-receipt.mjs";
 import { CANDIDATE_IF, RELEASE_ONLY_IF, workflowProblems } from "./release-workflow-scan";
+import { candidateTarball } from "./tar-fixtures";
 
 /**
  * OCORE-40: the pack-only candidate (DEC-317 Q11 and (a13)). The receipt is proved both ways -
@@ -31,11 +32,11 @@ const SHA512 = `sha512-${"A".repeat(86)}==`;
 const VERSION = "1.0.0-rc.1";
 const NAME = "@opum-ai/core";
 
-/** A fixture tarball named as `npm pack` names it; the script hashes bytes, it does not read a tar. */
-function tarball(version = VERSION, name = NAME, bytes = "candidate bytes") {
+/** A fixture tarball named as `npm pack` names it; OCORE-55 makes the receipt read its manifest. */
+function tarball(version = VERSION, name = NAME) {
   const dir = tmp();
   const file = join(dir, candidateFilename(name, version));
-  writeFileSync(file, bytes);
+  writeFileSync(file, candidateTarball({ name, version }));
   return { file, integrity: sha512Integrity(readFileSync(file)) };
 }
 
