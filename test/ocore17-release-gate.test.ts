@@ -180,8 +180,8 @@ test("the release workflow holds no credential, id-token, environment or publish
     ["G2 after the build", text.replace("node scripts/assert-npm-stage.mjs", "true").replace("bun run build\n", "bun run build\n          node scripts/assert-npm-stage.mjs\n"), /before the build/],
     ["smoke-packed before prepare", text.replace("          node scripts/smoke-packed.mjs\n", "").replace("bun run build\n", "bun run build\n          node scripts/smoke-packed.mjs\n"), /smoke-packed.mjs does not come after prepare/],
     ["a missing shell", text.replace("        shell: bash\n        env:\n          VERSION: ${{ inputs.version }}\n        run: node scripts/prepare", "        env:\n          VERSION: ${{ inputs.version }}\n        run: node scripts/prepare"), /shell: bash/],
-    ["the proof against another sha", text.replace('--head-sha "$SHA"', '--head-sha "$GITHUB_SHA"'), /--head-sha/],
-    ["workflow_dispatch in the event list", text.replace("--event push --head-repository", "--event push --event workflow_dispatch --head-repository"), /event list/],
+    ["the proof against another sha", text.replace('--head-sha "$SHA"', '--head-sha "$GITHUB_SHA"'), /which-run proof step is not byte for byte|--head-sha/],
+    ["workflow_dispatch in the event list", text.replace("--event push --head-repository", "--event push --event workflow_dispatch --head-repository"), /which-run proof step is not byte for byte|event list/],
     ["npm pack without --ignore-scripts", text.replace("npm pack --ignore-scripts", "npm pack"), /ignore-scripts/],
     ["the release check before prepare", text.replace("node scripts/prepare-release-manifest.mjs", "node scripts/check-package.mjs --release x\n          node scripts/prepare-release-manifest.mjs"), /after prepare/],
     ["a push trigger", text.replace("on:\n  workflow_dispatch:", "on:\n  push:\n  workflow_dispatch:"), /trigger/],
@@ -209,7 +209,7 @@ test("the package job needs the gate, checks out the proven SHA and runs the G2 
 });
 
 /** The gate's first step, run for real under bash with a given ref, version and mode. */
-function runGuard(ref: string, version: string, mode = "release") {
+function runGuard(ref: string, version: string, mode = "release", n = "1") {
   const doc = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8")) as any;
   const guard = doc.jobs.gate.steps[0];
   const dir = tmp();
@@ -217,16 +217,22 @@ function runGuard(ref: string, version: string, mode = "release") {
   writeFileSync(output, "");
   return spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", guard.run], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", REF: ref, VERSION: version, MODE: mode, SHA, GITHUB_OUTPUT: output },
+    env: { PATH: process.env.PATH ?? "", REF: ref, VERSION: version, MODE: mode, SHA, N: n, CANDIDATE_RUN_ID: "", GITHUB_OUTPUT: output },
   });
 }
 
-test("candidate mode admits only a named branch ref and only a 1.0.0-rc.N version", () => {
+test("candidate mode admits only a named branch ref, at 1.0.0 or a 1.0.0-rc.N plumbing version", () => {
   for (const ref of ["refs/heads/release/1.0.0-rc.1", "refs/heads/feat/OCORE-40-pack", "refs/heads/main"])
     expect(runGuard(ref, "1.0.0-rc.1", "candidate").status, ref).toBe(0);
   for (const ref of ["refs/tags/v1.0.0-rc.1", "refs/tags/1.0.0-rc.1", "refs/pull/1/merge", "refs/heads", ""])
     expect(runGuard(ref, "1.0.0-rc.1", "candidate").status, JSON.stringify(ref)).toBe(1);
-  for (const version of ["1.0.0", "1.0.0-rc.0", "1.0.0-rc.01", "1.0.1", ""])
+  // OCORE-43 (Q1 A): the qualifying candidate packs at exactly 1.0.0; an rc is plumbing.
+  expect(runGuard("refs/heads/x", "1.0.0", "candidate").status).toBe(0);
+  // B2: a candidate dispatch carries its label N; without it the guard refuses.
+  expect(runGuard("refs/heads/x", "1.0.0", "candidate", "").status).toBe(1);
+  expect(runGuard("refs/heads/x", "1.0.0", "candidate", "0").status).toBe(1);
+  expect(runGuard("refs/heads/x", "1.0.0", "candidate", "x").status).toBe(1);
+  for (const version of ["1.0.0-rc.0", "1.0.0-rc.01", "1.0.1", ""])
     expect(runGuard("refs/heads/x", version, "candidate").status, version).toBe(1);
   // A mode outside the choice refuses, and release mode still admits only main.
   expect(runGuard("refs/heads/main", "1.0.0", "pack-only").status).toBe(1);

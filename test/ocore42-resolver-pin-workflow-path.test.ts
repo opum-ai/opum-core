@@ -37,7 +37,7 @@ test("the clean workflow scans clean and the resolver is pinned to the shipped t
   expect(resolve.id).toBe("resolve");
   expect(resolve.run).toBe(RESOLVE_RUN);
   // The pins in the constant are the rules themselves: the contract the mutants below remove.
-  for (const needle of ['"refs/heads/main"', "refs/tags/*", "refs/heads/*", "^1\\.0\\.0-rc\\.", '"$SHA" =~ ^[0-9a-f]{40}$', 'echo "mode=$MODE"', 'echo "proven_sha=$SHA"'])
+  for (const needle of ['"refs/heads/main"', "refs/tags/*", "refs/heads/*", "^1\\.0\\.0(-rc\\.", '"$SHA" =~ ^[0-9a-f]{40}$', 'echo "mode=$MODE"', 'echo "proven_sha=$SHA"'])
     expect(RESOLVE_RUN).toContain(needle);
 });
 
@@ -52,7 +52,7 @@ function swapLabels(text: string): string {
 const EXIT_MAIN = '                echo "::error::release.yml must be dispatched from main, not $(safe "$REF")"\n                exit 1\n';
 const EXIT_TAG = '                echo "::error::a candidate must be dispatched from a named branch ref, never a tag: $(safe "$REF")"\n                exit 1\n';
 const EXIT_RELEASE_VERSION = '                echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"\n                exit 1\n';
-const EXIT_CANDIDATE_VERSION = '                echo "::error::a candidate version $(safe "$VERSION") is not 1.0.0-rc.N (N a positive integer, no leading zero)"\n                exit 1\n';
+const EXIT_CANDIDATE_VERSION = '                echo "::error::a candidate version $(safe "$VERSION") is not 1.0.0 (the qualifying release version) or 1.0.0-rc.N (plumbing only)"\n                exit 1\n';
 const APPEND_MODE = '          echo "proven_sha=$SHA" >> "$GITHUB_OUTPUT"\n';
 
 test("every resolver hole the presence check missed is now a red mutant", () => {
@@ -137,6 +137,8 @@ test("the receipt carries the file path, and the candidate step reads github.wor
     version: "1.0.0-rc.1",
     tarball: file,
     integrity: sha512Integrity(readFileSync(file)),
+    attestationId: "12345",
+    rc: "1",
   });
   expect(receipt.workflow).toBe(".github/workflows/release.yml");
   // "Release" is the display name: it is refused, never recorded.
@@ -152,6 +154,8 @@ test("the receipt carries the file path, and the candidate step reads github.wor
       version: "1.0.0-rc.1",
       tarball: file,
       integrity: sha512Integrity(readFileSync(file)),
+      attestationId: "12345",
+      rc: "1",
     }),
   ).toThrow(/workflow_ref/);
 

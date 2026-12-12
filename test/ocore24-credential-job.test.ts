@@ -109,8 +109,9 @@ test("positive control: the real files scan clean, step 0 is removed (ARMED fals
   expect(nodetarStep).toBeDefined();
   expect(NODETAR_RUN.startsWith(GUARD_RUN)).toBe(true);
   expect(NODETAR_RUN.includes(NODETAR_NODE_CALL)).toBe(true);
-  // id-token: write sits on the credential job only
-  expect(JSON.stringify({ ...doc, jobs: { ...doc.jobs, publish: undefined } })).not.toMatch(/id-token/);
+  // id-token: write sits on the credential job and on the candidate (which signs its own
+  // attestation), and nowhere else.
+  expect(JSON.stringify({ ...doc, jobs: { ...doc.jobs, publish: undefined, candidate: undefined } })).not.toMatch(/id-token/);
   // the plan job is secret-free, holds the preflight and the PROVEN == GITHUB_SHA proof, and feeds the credential job
   expect(doc.jobs.plan.environment).toBeUndefined();
   expect(JSON.stringify(doc.jobs.plan)).not.toMatch(/secrets\.|id-token/);

@@ -1,14 +1,15 @@
 name: Release
 
 # OCORE-17 and OCORE-18 (slices of OCORE-7; DEC-331, ODOC-664, tag at finalize
-# per opum-ai/opum-doc#2330; OCORE-24, DEC-331 (a7): option B; OCORE-40, DEC-317
-# (a13): the pack-only candidate). The GATE, PACKAGE, PLAN and CANDIDATE jobs hold
-# no credential. The PUBLISH job is the only job with id-token, the npm-release
-# environment and the stage-only token; it has NO checkout and runs NO repository
-# code. OCORE-24 PR 2 removed its fail-closed first step once the route-complete
-# test proved every route leg. Manual dispatch only (release from main, a
-# candidate from a named branch ref), so committing or tagging can never start a
-# release.
+# per opum-ai/opum-doc#2330; OCORE-24, DEC-331 (a7): option B; OCORE-40 and
+# OCORE-43, DEC-317 (a13): the pack-only candidate and release-from-candidate).
+# Only the PUBLISH job holds a secret and the npm-release environment, and it has
+# NO checkout and runs NO repository code. The candidate job holds id-token and
+# attestations, write, used ONLY by the pinned attest-build-provenance step, and
+# no secret, environment or registry write. OCORE-24 PR 2 removed the publish
+# job's fail-closed first step once the route-complete test proved every route
+# leg. Manual dispatch only (release from main, a candidate from a named branch
+# ref), so committing or tagging can never start a release.
 #
 # gate:    resolves the mode and refuses a ref or version that mode does not admit,
 #          then fixes the PROVEN SHA (the dispatched sha) every later job checks
@@ -17,40 +18,54 @@ name: Release
 # package: builds at the PROVEN SHA, runs the source gates, removes
 #          `"private": true` and sets the release version in ITS OWN CHECKOUT
 #          (dev is never edited), checks that copy in release mode, packs it and
-#          uploads the tarball with its sha512 and exports the artifact id.
+#          uploads the tarball with its sha512 and exports the artifact id. With
+#          candidate_run_id set it does NOT pack: it downloads the candidate run's
+#          stored tarball and receipt, verifies the sha512, the attestation and
+#          the candidate commit's reachability from main, and stages those exact
+#          bytes (OCORE-43, DEC-317 (a13) Q2 A).
 # plan:    checks out the proven SHA, re-proves it is the dispatched SHA, re-verifies
 #          the tarball by the producer's artifact id, runs the registry plan and the
 #          environment preflight, and outputs the validated values (no secret).
 # candidate: OCORE-40 (DEC-317 Q11, (a13)) - the pack-only mode. Dispatched with
-#          mode: candidate from a NAMED BRANCH ref and no tag, it builds and packs a
-#          1.0.0-rc.N tarball at the dispatched SHA, writes candidate-receipt.json by
-#          hashing the bytes it uploads (a mismatch refuses), and uploads
-#          candidate-tarballs and candidate-receipt (45-day retention). It holds no
-#          secret, environment or id-token, and package/plan/publish/next-step are
-#          gated on mode == release, so no stage, publish or registry WRITE is
-#          reachable from it.
+#          mode: candidate from a NAMED BRANCH ref and no tag, it builds and packs
+#          the tarball at the dispatched SHA at the EXACT release version (1.0.0)
+#          for a qualifying candidate, or 1.0.0-rc.N for plumbing that can never
+#          qualify. It attests the packed bytes (attest-build-provenance), writes
+#          candidate-receipt.json by hashing the bytes it uploads (a mismatch
+#          refuses), and uploads candidate-tarballs and candidate-receipt (45-day
+#          retention). package/plan/publish/next-step are gated on mode == release,
+#          so no stage, publish, registry WRITE, environment or secret is reachable
+#          from it.
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "release runs the staged publish path (from main only); candidate packs a 1.0.0-rc.N candidate from a named branch and reaches no stage, publish, environment or credential step (OCORE-40, DEC-317 a13)."
+        description: "release stages a stored candidate (candidate_run_id) or packs at main; candidate packs and attests a tarball from a named branch at the exact release version (or 1.0.0-rc.N for plumbing) and reaches no stage, publish, registry write, environment or secret step (OCORE-40 and OCORE-43, DEC-317 a13)."
         type: choice
         options:
           - release
           - candidate
         default: release
       version:
-        description: "The release version: 1.0.0-rc.N (a candidate, or release staging) or 1.0.0 (promotion). N is a positive integer with no leading zero."
+        description: "The release version: 1.0.0 (the qualifying candidate, or promotion) or 1.0.0-rc.N (release staging of an rc, or a plumbing candidate). N is a positive integer with no leading zero, never written into a package."
         type: string
         required: true
       tag:
-        description: "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode."
+        description: "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N or the candidate's 1.0.0; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode."
         type: choice
         options:
           - release-candidate
           - latest
         default: release-candidate
+      candidate_run_id:
+        description: "Release mode only: the id of the candidate run whose stored tarball is staged instead of re-packing. Empty packs at the dispatched main commit as before."
+        type: string
+        default: ""
+      candidate_n:
+        description: "Candidate mode only: the candidate's label, a positive integer recorded in the run summary. It never enters the package or the receipt; the run id and the integrity set identify the candidate."
+        type: string
+        default: ""
 
 # Read-only by default. The gate and plan jobs add `actions: read`. Only
 # the publish job has `id-token: write`, an `environment:` and a secret, and the
@@ -79,6 +94,8 @@ jobs:
           SHA: ${{ github.sha }}
           MODE: ${{ inputs.mode }}
           VERSION: ${{ inputs.version }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          N: ${{ inputs.candidate_n }}
         run: |
           # An untrusted value is escaped before it reaches a workflow command:
           # %q makes it one line, and a literal % would start an escape sequence.
@@ -107,8 +124,12 @@ jobs:
                 echo "::error::a candidate must be dispatched from a named branch ref (refs/heads/<name>), not $(safe "$REF")"
                 exit 1
               fi
-              if ! [[ $VERSION =~ ^1\.0\.0-rc\.[1-9][0-9]*$ ]]; then
-                echo "::error::a candidate version $(safe "$VERSION") is not 1.0.0-rc.N (N a positive integer, no leading zero)"
+              if ! [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]]; then
+                echo "::error::a candidate version $(safe "$VERSION") is not 1.0.0 (the qualifying release version) or 1.0.0-rc.N (plumbing only)"
+                exit 1
+              fi
+              if [ -z "$N" ]; then
+                echo "::error::a candidate dispatch needs candidate_n, the candidate label N its receipt carries"
                 exit 1
               fi
               ;;
@@ -117,6 +138,18 @@ jobs:
               exit 1
               ;;
           esac
+          if [ -n "$CANDIDATE_RUN_ID" ] && ! [[ $CANDIDATE_RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::candidate_run_id $(safe "$CANDIDATE_RUN_ID") is not a plain positive integer"
+            exit 1
+          fi
+          if [ -n "$CANDIDATE_RUN_ID" ] && [ "$MODE" != release ]; then
+            echo "::error::candidate_run_id is release-mode only; a candidate dispatch packs and attests its own bytes"
+            exit 1
+          fi
+          if [ -n "$N" ] && ! [[ $N =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::candidate_n $(safe "$N") is not a positive integer"
+            exit 1
+          fi
           if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::the dispatched sha $(safe "$SHA") is not 40 lowercase hex characters"
             exit 1
@@ -149,6 +182,10 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      # With candidate_run_id set, the job downloads another run's artifacts and
+      # reads its attestations; nothing here holds a secret or an id-token.
+      actions: read
+      attestations: read
     outputs:
       tarball_sha512: ${{ steps.pack.outputs.tarball_sha512 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -157,24 +194,32 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.proven_sha }}
           persist-credentials: false
+          # Full history: release-from-candidate proves the candidate's commit is
+          # reachable from main (git merge-base --is-ancestor), which a shallow clone cannot.
+          fetch-depth: 0
       - name: Check out the proven SHA, not a moved ref
         shell: bash
         env:
           PROVEN: ${{ needs.gate.outputs.proven_sha }}
         run: test "$(git rev-parse HEAD)" = "$PROVEN"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: inputs.candidate_run_id == ''
         with:
           bun-version-file: .bun-version
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        if: inputs.candidate_run_id == ''
         with:
           node-version: 22
       - name: Install the exact npm pin that carries `npm stage` (DEC-331, G2)
+        if: inputs.candidate_run_id == ''
         shell: bash
         run: npm install -g npm@12.2.3 --ignore-scripts
       - name: Assert `npm stage` is present, by presence and not by version (G2)
+        if: inputs.candidate_run_id == ''
         shell: bash
         run: node scripts/assert-npm-stage.mjs
       - name: Install, typecheck, test and build on dev's own manifest
+        if: inputs.candidate_run_id == ''
         shell: bash
         run: |
           bun install --frozen-lockfile --ignore-scripts
@@ -183,32 +228,108 @@ jobs:
           bun run build
           node scripts/check-package.mjs
       - name: Prepare the release copy (remove private, set the version)
+        if: inputs.candidate_run_id == ''
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
         run: node scripts/prepare-release-manifest.mjs "$VERSION"
       - name: Check the release copy and smoke the packed bytes
+        if: inputs.candidate_run_id == ''
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
         run: |
           node scripts/check-package.mjs --release "$VERSION"
           node scripts/smoke-packed.mjs
-      - name: Pack and record the sha512
+      - name: Pack the release tarball (its digest is recorded after staging)
+        if: inputs.candidate_run_id == ''
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir release-out
+          npm pack --ignore-scripts --pack-destination release-out
+          test -f "release-out/opum-ai-core-${VERSION}.tgz"
+      - name: Download the candidate run's stored tarballs
+        if: inputs.candidate_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate-tarballs
+          path: candidate-dl
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+      - name: Download the candidate run's receipt
+        if: inputs.candidate_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate-receipt
+          path: candidate-receipt-dl
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the stored candidate against its receipt and stage those bytes (no re-pack)
+        if: inputs.candidate_run_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PROVEN: ${{ needs.gate.outputs.proven_sha }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main" || { echo "::error::could not read main; the staging head cannot be proven on main"; exit 1; }
+          gh api "repos/$REPOSITORY/actions/runs/$CANDIDATE_RUN_ID" > candidate-run.json || { echo "::error::could not read the candidate run record; refusing"; exit 1; }
+          node scripts/verify-candidate.mjs \
+            --receipt candidate-receipt-dl/candidate-receipt.json \
+            --run-json candidate-run.json \
+            --tarball "candidate-dl/opum-ai-core-${VERSION}.tgz" \
+            --repository "$REPOSITORY" \
+            --run-id "$CANDIDATE_RUN_ID" \
+            --sha "$PROVEN" \
+            --version "$VERSION" \
+            --reachable-from "$PROVEN" \
+            --head-reachable-from origin/main \
+            --out release-out
+      - name: Verify the stored bytes' signed attestation (signed by a run that ran at the candidate's SHA)
+        if: inputs.candidate_run_id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          receipt="candidate-receipt-dl/candidate-receipt.json"
+          tarball="candidate-dl/opum-ai-core-${VERSION}.tgz"
+          source_ref="$(/usr/bin/jq -r '.ref' "$receipt")"
+          source_sha="$(/usr/bin/jq -r '.sha' "$receipt")"
+          run_attempt="$(/usr/bin/jq -r '.run_attempt' "$receipt")"
+          /usr/bin/gh attestation verify "$tarball" --repo "$REPOSITORY" \
+            --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$source_ref" --source-digest "$source_sha" --deny-self-hosted-runners --format json > attestation.json
+          # gh emits the certificate's parsed summary, whose runInvocationURI names the run and
+          # attempt; an exact comparison over every result proves the attestation is THIS run's.
+          expected="https://github.com/$REPOSITORY/actions/runs/$CANDIDATE_RUN_ID/attempts/$run_attempt"
+          /usr/bin/jq -e --arg u "$expected" 'length >= 1 and any(.[]; .verificationResult.signature.certificate.runInvocationURI == $u)' attestation.json > /dev/null || { echo "::error::the attestation's certificate does not name the candidate run $CANDIDATE_RUN_ID attempt $run_attempt; refusing"; exit 1; }
+      - name: Upload the stored candidate's receipt for the post-approval verify run
+        if: inputs.candidate_run_id != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-candidate-receipt
+          path: candidate-receipt-dl/
+          if-no-files-found: error
+          retention-days: 45
+      - name: Record the sha512 of the tarball that will be uploaded
         id: pack
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
           PROVEN: ${{ needs.gate.outputs.proven_sha }}
         run: |
-          mkdir release-out
-          npm pack --ignore-scripts --pack-destination release-out
           tarball="release-out/opum-ai-core-${VERSION}.tgz"
-          test -f "$tarball"
-          sha512="$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-          echo "tarball_sha512=sha512-$sha512" >> "$GITHUB_OUTPUT"
-          echo "$tarball sha512-$sha512" | tee release-out/SHA512.txt
-          echo "tarball $tarball sha512-$sha512 at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
+          [ "$(find release-out -mindepth 1)" = "$tarball" ] || { echo "::error::release-out must hold exactly opum-ai-core-${VERSION}.tgz; refusing to upload extra or missing files"; exit 1; }
+          sha512="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          echo "tarball_sha512=$sha512" >> "$GITHUB_OUTPUT"
+          echo "tarball $tarball $sha512 at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -231,6 +352,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # The signed build attestation is created IN this run, at S (DEC-317 (a13) Q2 A).
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -249,6 +373,12 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
+      - name: Install the exact npm pin the release packer uses (DEC-331, G2)
+        shell: bash
+        run: npm install -g npm@12.2.3 --ignore-scripts
+      - name: Assert the pinned npm is the installed toolchain (G2)
+        shell: bash
+        run: node scripts/assert-npm-stage.mjs
       - name: Install, typecheck, test and build on the committed manifest
         shell: bash
         run: |
@@ -257,7 +387,7 @@ jobs:
           bun test
           bun run build
           node scripts/check-package.mjs
-      - name: Prepare the candidate copy (remove private, set the rc version)
+      - name: Prepare the candidate copy (remove private, set the candidate version)
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -282,8 +412,12 @@ jobs:
           test -f "$tarball"
           integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
           echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
-          echo "$tarball $integrity" | tee candidate-out/SHA512.txt
           echo "tarball $tarball $integrity at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
+      - name: Attest the packed bytes (signed build provenance at this run's SHA)
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: candidate-out/*.tgz
       - name: Write the candidate receipt, recomputing the tarball's integrity
         shell: bash
         env:
@@ -295,6 +429,8 @@ jobs:
           REF: ${{ github.ref }}
           SHA: ${{ needs.gate.outputs.proven_sha }}
           INTEGRITY: ${{ steps.pack.outputs.integrity }}
+          ATTESTATION_ID: ${{ steps.attest.outputs.attestation-id }}
+          N: ${{ inputs.candidate_n }}
         run: |
           mkdir candidate-receipt
           node scripts/candidate-receipt.mjs \
@@ -308,8 +444,13 @@ jobs:
             --version "$VERSION" \
             --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \
             --integrity "$INTEGRITY" \
+            --attestation-id "$ATTESTATION_ID" \
+            --rc "$N" \
             --out candidate-receipt/candidate-receipt.json
+          echo "candidate n=${N:-unlabelled}; run $RUN_ID; attestation $ATTESTATION_ID" >> "$GITHUB_STEP_SUMMARY"
+          printf '\n```json\n' >> "$GITHUB_STEP_SUMMARY"
           cat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
       - name: Re-prove the uploaded bytes are the receipt's bytes
         shell: bash
         env:
@@ -804,9 +945,12 @@ jobs:
         env:
           RUN_ID: ${{ github.run_id }}
           VERSION: ${{ inputs.version }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
         run: |
+          candidate=""
+          if [ -n "$CANDIDATE_RUN_ID" ]; then candidate=" -f candidate_run_id=$CANDIDATE_RUN_ID"; fi
           {
             echo "Staged $VERSION. Approve it on npmjs.com (2FA), then dispatch G3 from main:"
             echo
-            echo "    gh workflow run release-verify.yml --ref main -f run_id=$RUN_ID -f version=$VERSION"
+            echo "    gh workflow run release-verify.yml --ref main -f run_id=$RUN_ID -f version=$VERSION$candidate"
           } | tee -a "$GITHUB_STEP_SUMMARY"
