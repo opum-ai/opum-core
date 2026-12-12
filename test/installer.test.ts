@@ -42,6 +42,8 @@ interface FakeConfig {
   manager?: PackageManager;
   installed?: Record<string, string>;
   latest?: Record<string, string>;
+  deprecated?: Record<string, true>;
+  unpublished?: string[];
   onPath?: ResolvedCommand[];
   legacy?: Record<string, DetectedCommand | null>;
   runStatus?: number;
@@ -59,19 +61,28 @@ function fakeDeps(
       runs.push({ manager, args });
       return { status: config.runStatus ?? 0, stdout: "", stderr: "" };
     },
-    latestVersion: (_manager: PackageManager, pkg: string) => config.latest?.[pkg] ?? null,
+    // OCORE-47: the seam reads the version and its deprecation in one lookup.
+    versionInfo: (_manager: PackageManager, pkg: string, version?: string) => {
+      if (version !== undefined) {
+        if (config.unpublished?.includes(`${pkg}@${version}`)) return null;
+        return { version, deprecated: config.deprecated?.[`${pkg}@${version}`] === true };
+      }
+      const latest = config.latest?.[pkg];
+      if (latest === undefined) return null;
+      return { version: latest, deprecated: config.deprecated?.[`${pkg}@${latest}`] === true };
+    },
     installedVersion: (_manager: PackageManager, pkg: string) => config.installed?.[pkg] ?? null,
     listOnPath: () => config.onPath ?? [],
     detectPresence: (id: string) => config.legacy?.[id] ?? null,
   };
 }
 
-/** Write a fake manager executable that records its argv and cwd to `out` and prints a version. */
+/** Write a fake manager executable that records its argv and cwd to `out` and prints a version's metadata. */
 function writeFakeManager(dir: string, name: string, out: string): void {
   const content = `#!/usr/bin/env node
 const fs = require("node:fs");
 fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }));
-process.stdout.write("1.2.3\\n");
+process.stdout.write(JSON.stringify({ version: "1.2.3" }) + "\\n");
 `;
   const path = join(dir, name);
   writeFileSync(path, content);
@@ -181,18 +192,18 @@ test("opum add installs the registry latest with --ignore-scripts when no mate i
 
 test("opum add refuses a null registry answer and never installs an unpinned spec", () => {
   const io = memoryIo();
-  const deps = fakeDeps(); // latestVersion returns null
+  const deps = fakeDeps(); // versionInfo returns null
   expect(addModule("tasks", io, deps)).toBe(1);
   expect(deps.runs).toEqual([]);
   expect(io.err).toContain("could not read a registry version");
   expect(io.err).toContain("refusing to install an unpinned spec");
 });
 
-test("version lookup passes -g (npm/bun) or --registry (pnpm) and pins cwd to packageRoot", () => {
+test("version lookup passes -g (npm/bun) or --registry (pnpm), pins cwd, and reads version and deprecation together", () => {
   const cases: [PackageManager, string[]][] = [
-    ["npm", ["view", "-g", "@opum-ai/tasks", "version"]],
-    ["bun", ["pm", "view", "-g", "@opum-ai/tasks", "version"]],
-    ["pnpm", ["view", `--registry=${PUBLIC_REGISTRY}`, "@opum-ai/tasks", "version"]],
+    ["npm", ["view", "-g", "@opum-ai/tasks", "version", "deprecated", "--json"]],
+    ["bun", ["pm", "view", "-g", "@opum-ai/tasks", "--json"]],
+    ["pnpm", ["view", `--registry=${PUBLIC_REGISTRY}`, "@opum-ai/tasks", "version", "deprecated", "--json"]],
   ];
   for (const [manager, expected] of cases) {
     const dir = mkdtempSync(join(tmpdir(), "opum-pm-"));
@@ -200,9 +211,9 @@ test("version lookup passes -g (npm/bun) or --registry (pnpm) and pins cwd to pa
     const out = join(dir, "out.json");
     writeFakeManager(dir, manager, out);
     const deps = realInstallerDeps({ packageRoot, path: dir, platform: process.platform });
-    expect({ manager, version: deps.latestVersion(manager, "@opum-ai/tasks") }).toEqual({
+    expect({ manager, info: deps.versionInfo(manager, "@opum-ai/tasks") }).toEqual({
       manager,
-      version: "1.2.3",
+      info: { version: "1.2.3", deprecated: false },
     });
     const recorded = JSON.parse(readFileSync(out, "utf8")) as {
       argv: string[];
