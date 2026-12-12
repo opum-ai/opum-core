@@ -84,11 +84,13 @@ export function acceptedSet(): string {
 /**
  * A strict exact version: `x.y.z` with optional `-prerelease` and `+build`, and
  * nothing else — no leading `v`, tag, range, URL, whitespace or metacharacter.
+ * Numeric identifiers disallow leading zeros (semver 2.0.0 §9): `01.2.3` and
+ * `1.00.0` are not strict semver and are rejected by npm, so they are not exact.
  * Only this form may enter an install spec (a version is untrusted input:
  * `npm view` stdout, or a version read from an installed manifest which, on
  * Windows, would otherwise reach the cmd.exe fallback).
  */
-const EXACT_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+const EXACT_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
 
 /** True for an exact published version, the only form allowed in a spec. */
 export function isExactVersion(value: string): boolean {
@@ -105,7 +107,7 @@ export const MINIMUM_INSTALL_VERSION = "1.0.0";
  * 1.0.0 is not below the floor.
  */
 export function isBelowInstallFloor(version: string): boolean {
-  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
   // Fail closed: a version this predicate cannot parse is not a version add or update may install.
   // (isExactVersion has already refused it on every call path, so this is a belt on the export.)
   if (match === null) return true;
@@ -315,11 +317,18 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
  * did not install. Q4 A: the target is the registry latest for the pair; if the
  * pair's registry versions differ, refuse and name both. DEC-317 (a12) item 3
  * applies here too (OCORE-48): a target below 1.0.0 or marked deprecated is
- * refused, and every pair is resolved before any install runs.
+ * refused, and every pair is resolved before any install runs. The module table
+ * is injectable (OCORE-51 N1) so a test can hold two pairs and prove that a
+ * later pair's refusal leaves an earlier pair's install unrun; production
+ * passes the one Core-owned table by default.
  */
-export function updateAll(io: InstallerIo, deps: InstallerDeps): number {
+export function updateAll(
+  io: InstallerIo,
+  deps: InstallerDeps,
+  modules: readonly KnownModule[] = KNOWN_MODULES,
+): number {
   const manager = deps.detect();
-  const installed = KNOWN_MODULES.filter(
+  const installed = modules.filter(
     (module) => deps.installedVersion(manager, module.packageName) !== null,
   );
   if (installed.length === 0) {
@@ -332,7 +341,7 @@ export function updateAll(io: InstallerIo, deps: InstallerDeps): number {
   // item 3, mirrored from `opum add` for update (OCORE-48).
   const plan: { members: readonly KnownModule[]; target: string }[] = [];
   for (const [pair, members] of groupByPair(installed)) {
-    const fullPair = KNOWN_MODULES.filter((module) => module.pair === pair);
+    const fullPair = modules.filter((module) => module.pair === pair);
     const resolved = pairTarget(fullPair, manager, io, deps);
     if (!resolved.ok) return resolved.exitCode;
     plan.push({ members, target: resolved.target });
@@ -404,6 +413,10 @@ function pairTarget(
     io.stderr.write(`opum: ${pairName(fullPair)} has no members to resolve\n`);
     return { ok: false, exitCode: 1 };
   }
+  // Ordering (OCORE-51 N3): the pair's target is not established until every
+  // member agrees, so an out-of-step pair refuses with exit 1 BEFORE the floor
+  // and deprecation checks, which are exit 6. Exit 1 says the target is
+  // unreadable/unknown; exit 6 says the target is known and not installable.
   const distinct = new Set(infos.map(({ info }) => info.version));
   if (distinct.size > 1) {
     const named = infos
