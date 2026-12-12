@@ -95,7 +95,7 @@ export function isExactVersion(value: string): boolean {
   return EXACT_VERSION.test(value);
 }
 
-/** The lowest version `opum add` may install (DEC-317 (a12) item 3). */
+/** The lowest version `opum add` and `opum update` may install (DEC-317 (a12) item 3). */
 export const MINIMUM_INSTALL_VERSION = "1.0.0";
 
 /**
@@ -106,7 +106,7 @@ export const MINIMUM_INSTALL_VERSION = "1.0.0";
  */
 export function isBelowInstallFloor(version: string): boolean {
   const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
-  // Fail closed: a version this predicate cannot parse is not a version `opum add` may install.
+  // Fail closed: a version this predicate cannot parse is not a version add or update may install.
   // (isExactVersion has already refused it on every call path, so this is a belt on the export.)
   if (match === null) return true;
   const major = Number(match[1]);
@@ -171,18 +171,42 @@ function installFix(mateId: string | undefined): string {
     : `update ${mateId} to a 1.x release, or wait for one`;
 }
 
+/**
+ * The refusal wording shared by `add` and `update`. `add` refuses a package
+ * spec and says "installed"; `update` refuses a whole pair and says "updated",
+ * but the floor and deprecation reasons, and the exit code, are the same.
+ */
+interface RefusalWording {
+  readonly verb: "install" | "update";
+  readonly fix: string;
+}
+
+function refusalTail(wording: RefusalWording): string {
+  return `Instead, ${wording.fix}. Nothing was ${wording.verb === "install" ? "installed" : "updated"}.\n`;
+}
+
 /** Refuse a version below the 1.0.0 floor (DEC-317 (a12) item 3): exit 6, naming the version and the fix. */
-function refuseBelowFloor(io: InstallerIo, packageName: string, version: string, mateId?: string): number {
+function refuseBelowFloor(
+  io: InstallerIo,
+  target: string,
+  version: string,
+  wording: RefusalWording,
+): number {
   io.stderr.write(
-    `opum: refusing to install ${packageName}@${version}: it is below ${MINIMUM_INSTALL_VERSION}, so it is not a release (0.0.0 is only the name reservation). Instead, ${installFix(mateId)}. Nothing was installed.\n`,
+    `opum: refusing to ${wording.verb} ${target}@${version}: it is below ${MINIMUM_INSTALL_VERSION}, so it is not a release (0.0.0 is only the name reservation). ${refusalTail(wording)}`,
   );
   return exitCodes.validationOrDrift;
 }
 
 /** Refuse a resolved version the registry marks deprecated (DEC-317 (a12) item 3). */
-function refuseDeprecated(io: InstallerIo, packageName: string, version: string, mateId?: string): number {
+function refuseDeprecated(
+  io: InstallerIo,
+  target: string,
+  version: string,
+  wording: RefusalWording,
+): number {
   io.stderr.write(
-    `opum: refusing to install ${packageName}@${version}: the registry marks it deprecated. Instead, ${installFix(mateId)}. Nothing was installed.\n`,
+    `opum: refusing to ${wording.verb} ${target}@${version}: the registry marks it deprecated. ${refusalTail(wording)}`,
   );
   return exitCodes.validationOrDrift;
 }
@@ -270,8 +294,16 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   // version. Both are the command contract's validation/drift refusal (6).
   // DEC-317 (a12) item 3. An unreadable or malformed registry answer is the exit-1 refusal above,
   // not exit 6: the ruling names only the floor and deprecation as exit 6.
-  if (isBelowInstallFloor(version)) return refuseBelowFloor(io, module.packageName, version, mateId);
-  if (deprecated) return refuseDeprecated(io, module.packageName, version, mateId);
+  if (isBelowInstallFloor(version))
+    return refuseBelowFloor(io, module.packageName, version, {
+      verb: "install",
+      fix: installFix(mateId),
+    });
+  if (deprecated)
+    return refuseDeprecated(io, module.packageName, version, {
+      verb: "install",
+      fix: installFix(mateId),
+    });
 
   const spec = `${module.packageName}@${version}`;
   return report(deps.run(manager, installArgs(manager, [spec])), io);
@@ -281,7 +313,9 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
  * `opum update` (AC2). Moves every installed Core-known module to one version
  * per pair, in one invocation per pair, and never installs a module the user
  * did not install. Q4 A: the target is the registry latest for the pair; if the
- * pair's registry versions differ, refuse and name both.
+ * pair's registry versions differ, refuse and name both. DEC-317 (a12) item 3
+ * applies here too (OCORE-48): a target below 1.0.0 or marked deprecated is
+ * refused, and every pair is resolved before any install runs.
  */
 export function updateAll(io: InstallerIo, deps: InstallerDeps): number {
   const manager = deps.detect();
@@ -293,11 +327,18 @@ export function updateAll(io: InstallerIo, deps: InstallerDeps): number {
     return 0;
   }
 
+  // Resolve and validate EVERY pair target before running any install, so a
+  // refusal on one pair cannot leave another pair already moved. DEC-317 (a12)
+  // item 3, mirrored from `opum add` for update (OCORE-48).
+  const plan: { members: readonly KnownModule[]; target: string }[] = [];
   for (const [pair, members] of groupByPair(installed)) {
     const fullPair = KNOWN_MODULES.filter((module) => module.pair === pair);
-    const target = pairTarget(fullPair, manager, io, deps);
-    if (target === null) return 1;
+    const resolved = pairTarget(fullPair, manager, io, deps);
+    if (!resolved.ok) return resolved.exitCode;
+    plan.push({ members, target: resolved.target });
+  }
 
+  for (const { members, target } of plan) {
     const specs = members.map((module) => `${module.packageName}@${target}`);
     const code = report(deps.run(manager, installArgs(manager, specs)), io);
     if (code !== 0) return code;
@@ -315,47 +356,86 @@ function groupByPair(modules: readonly KnownModule[]): Map<string, KnownModule[]
   return groups;
 }
 
-/** The one exact version a pair moves to, or null after reporting a refusal. */
+/** A pair's one exact target version, or the exit code of the refusal that stopped it. */
+type PairTarget =
+  | { readonly ok: true; readonly target: string }
+  | { readonly ok: false; readonly exitCode: number };
+
+/**
+ * The one exact version a pair moves to, or the exit code after reporting a
+ * refusal (DEC-317 (a12) item 3, mirrored from `opum add` for update; OCORE-48):
+ * every member's registry answer must be readable and exact (exit 1, fail
+ * closed), the members must agree (exit 1), and the target must be at least
+ * 1.0.0 and not deprecated (exit 6). No install runs before this returns.
+ */
 function pairTarget(
   fullPair: readonly KnownModule[],
   manager: PackageManager,
   io: InstallerIo,
   deps: InstallerDeps,
-): string | null {
+): PairTarget {
   if (!UPDATE_TO_REGISTRY_LATEST) {
     io.stderr.write("opum: no version source configured for update\n");
-    return null;
+    return { ok: false, exitCode: 1 };
   }
-  const latest = fullPair.map(
-    (module) => [module, deps.versionInfo(manager, module.packageName)?.version ?? null] as const,
-  );
-  for (const [module, version] of latest) {
-    if (version !== null && !isExactVersion(version)) {
+
+  // Read each member's version AND deprecation flag in the same lookup. A
+  // member whose answer is unreadable or malformed refuses here rather than
+  // being silently dropped, so the pair is never moved on a partial reading.
+  const infos: { module: KnownModule; info: VersionInfo }[] = [];
+  for (const module of fullPair) {
+    const info = deps.versionInfo(manager, module.packageName);
+    if (info === null) {
       io.stderr.write(
-        `opum: refusing the registry version ${JSON.stringify(version)} for ${module.packageName}; expected an exact version\n`,
+        `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
       );
-      return null;
+      return { ok: false, exitCode: 1 };
     }
+    if (!isExactVersion(info.version))
+      return {
+        ok: false,
+        exitCode: refuseVersion(io, module.packageName, info.version, "the registry version"),
+      };
+    infos.push({ module, info });
   }
-  const distinct = new Set(
-    latest.map(([, version]) => version).filter((version): version is string => version !== null),
-  );
-  if (distinct.size === 0) {
-    io.stderr.write(
-      `opum: could not read a registry version for ${pairName(fullPair)} from ${manager}; refusing\n`,
-    );
-    return null;
+
+  const first = infos[0];
+  if (first === undefined) {
+    io.stderr.write(`opum: ${pairName(fullPair)} has no members to resolve\n`);
+    return { ok: false, exitCode: 1 };
   }
+  const distinct = new Set(infos.map(({ info }) => info.version));
   if (distinct.size > 1) {
-    const named = latest
-      .map(([module, version]) => `${module.packageName} ${version ?? "(unknown)"}`)
+    const named = infos
+      .map(({ module, info }) => `${module.packageName} ${info.version}`)
       .join(", ");
     io.stderr.write(
       `opum: ${pairName(fullPair)} is out of step on the registry (${named}); refusing to move them to different versions\n`,
     );
-    return null;
+    return { ok: false, exitCode: 1 };
   }
-  return [...distinct][0] ?? null;
+
+  const target = first.info.version;
+  // DEC-317 (a12) item 3 for update: never move a pair to a version below the
+  // floor or one the registry marks deprecated. Both are exit 6 and happen
+  // before any install.
+  if (isBelowInstallFloor(target))
+    return {
+      ok: false,
+      exitCode: refuseBelowFloor(io, pairName(fullPair), target, {
+        verb: "update",
+        fix: "wait for a 1.x release",
+      }),
+    };
+  if (infos.some(({ info }) => info.deprecated))
+    return {
+      ok: false,
+      exitCode: refuseDeprecated(io, pairName(fullPair), target, {
+        verb: "update",
+        fix: "wait for a release the registry does not mark deprecated",
+      }),
+    };
+  return { ok: true, target };
 }
 
 function pairName(members: readonly KnownModule[]): string {
