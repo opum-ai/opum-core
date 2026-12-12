@@ -147,24 +147,22 @@ export const CANDIDATE_IF = "needs.gate.outputs.mode == 'candidate'";
 const PKG_ARTIFACT = "${{ needs.package.outputs.artifact_id }}";
 const VERSION_EXPR = "${{ inputs.version }}";
 const UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
-/** The gate resolver's lines that must be present whole: a removed `mode=` write would leave a green no-op run. */
-export const RESOLVE_LINES = [
-  'if [[ "$REF" != "refs/heads/main" ]]; then',
-  'if [[ "$REF" == refs/tags/* ]]; then',
-  'if [[ "$REF" != refs/heads/* ]]; then',
-  "if ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then",
-  "if ! [[ $VERSION =~ ^1\\.0\\.0-rc\\.[1-9][0-9]*$ ]]; then",
-  'if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then',
-  'echo "mode=$MODE" >> "$GITHUB_OUTPUT"',
-  'echo "proven_sha=$SHA" >> "$GITHUB_OUTPUT"',
-];
+/** OCORE-42: the gate resolver's whole run text, pinned byte for byte (N1 of the OCORE-40 review). */
+export const RESOLVE_RUN = "# An untrusted value is escaped before it reaches a workflow command:\n# %q makes it one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\ncase \"$MODE\" in\n  release)\n    # The staged publish path is main only (DEC-331 a7).\n    if [[ \"$REF\" != \"refs/heads/main\" ]]; then\n      echo \"::error::release.yml must be dispatched from main, not $(safe \"$REF\")\"\n      exit 1\n    fi\n    if ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n      echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n      exit 1\n    fi\n    ;;\n  candidate)\n    # A candidate is packed from a NAMED BRANCH ref, never a tag ref\n    # (DEC-317 a13). It reaches no registry write: the release-only jobs are\n    # gated on mode == release below.\n    if [[ \"$REF\" == refs/tags/* ]]; then\n      echo \"::error::a candidate must be dispatched from a named branch ref, never a tag: $(safe \"$REF\")\"\n      exit 1\n    fi\n    if [[ \"$REF\" != refs/heads/* ]]; then\n      echo \"::error::a candidate must be dispatched from a named branch ref (refs/heads/<name>), not $(safe \"$REF\")\"\n      exit 1\n    fi\n    if ! [[ $VERSION =~ ^1\\.0\\.0-rc\\.[1-9][0-9]*$ ]]; then\n      echo \"::error::a candidate version $(safe \"$VERSION\") is not 1.0.0-rc.N (N a positive integer, no leading zero)\"\n      exit 1\n    fi\n    ;;\n  *)\n    echo \"::error::mode $(safe \"$MODE\") is not release or candidate\"\n    exit 1\n    ;;\nesac\nif ! [[ \"$SHA\" =~ ^[0-9a-f]{40}$ ]]; then\n  echo \"::error::the dispatched sha $(safe \"$SHA\") is not 40 lowercase hex characters\"\n  exit 1\nfi\necho \"mode=$MODE\" >> \"$GITHUB_OUTPUT\"\necho \"proven_sha=$SHA\" >> \"$GITHUB_OUTPUT\"\n";
+/** The resolve step's exact env: the mode, ref, sha and version the resolver reads, and nothing else. */
+export const RESOLVE_ENV = {
+  REF: "${{ github.ref }}",
+  SHA: "${{ github.sha }}",
+  MODE: "${{ inputs.mode }}",
+  VERSION: "${{ inputs.version }}",
+};
 /** OCORE-40: the candidate job's run texts, pinned byte for byte so `|| true` cannot soften a check. */
 export const CANDIDATE_HEAD_RUN = 'test "$(git rev-parse HEAD)" = "$PROVEN"\ntest "$PROVEN" = "$GITHUB_SHA"\n';
 export const CANDIDATE_BUILD_RUN = "bun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test\nbun run build\nnode scripts/check-package.mjs\n";
 export const CANDIDATE_PREPARE_RUN = 'node scripts/prepare-release-manifest.mjs "$VERSION"';
 export const CANDIDATE_CHECK_RUN = 'node scripts/check-package.mjs --release "$VERSION"\nnode scripts/smoke-packed.mjs\n';
 export const CANDIDATE_PACK_RUN = 'mkdir candidate-out\nnpm pack --ignore-scripts --pack-destination candidate-out\ntarball="candidate-out/opum-ai-core-${VERSION}.tgz"\ntest -f "$tarball"\nintegrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"\necho "integrity=$integrity" >> "$GITHUB_OUTPUT"\necho "$tarball $integrity" | tee candidate-out/SHA512.txt\necho "tarball $tarball $integrity at $PROVEN" >> "$GITHUB_STEP_SUMMARY"\n';
-export const CANDIDATE_RECEIPT_RUN = 'mkdir candidate-receipt\nnode scripts/candidate-receipt.mjs \\\n  --repository "$REPOSITORY" \\\n  --workflow "$WORKFLOW" \\\n  --run-id "$RUN_ID" \\\n  --run-attempt "$RUN_ATTEMPT" \\\n  --ref "$REF" \\\n  --sha "$SHA" \\\n  --name "@opum-ai/core" \\\n  --version "$VERSION" \\\n  --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \\\n  --integrity "$INTEGRITY" \\\n  --out candidate-receipt/candidate-receipt.json\ncat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"\n';
+export const CANDIDATE_RECEIPT_RUN = 'mkdir candidate-receipt\nnode scripts/candidate-receipt.mjs \\\n  --repository "$REPOSITORY" \\\n  --workflow-ref "$WORKFLOW_REF" \\\n  --run-id "$RUN_ID" \\\n  --run-attempt "$RUN_ATTEMPT" \\\n  --ref "$REF" \\\n  --sha "$SHA" \\\n  --name "@opum-ai/core" \\\n  --version "$VERSION" \\\n  --tarball "candidate-out/opum-ai-core-${VERSION}.tgz" \\\n  --integrity "$INTEGRITY" \\\n  --out candidate-receipt/candidate-receipt.json\ncat candidate-receipt/candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"\n';
 export const CANDIDATE_REPROVE_RUN = 'got="sha512-$(openssl dgst -sha512 -binary "candidate-out/opum-ai-core-${VERSION}.tgz" | openssl base64 -A)"\n[[ "$got" == "$INTEGRITY" ]] || { echo "::error::the candidate tarball changed after its receipt was written (sha512 mismatch); refusing"; exit 1; }\n';
 const SETUP_NODE = PUBLISH_USES[1]!;
 const DOWNLOAD = PUBLISH_USES[2]!;
@@ -184,7 +182,7 @@ export const CANDIDATE_BODY: Want[] = [
     env: {
       VERSION: VERSION_EXPR,
       REPOSITORY: "${{ github.repository }}",
-      WORKFLOW: "${{ github.workflow }}",
+      WORKFLOW_REF: "${{ github.workflow_ref }}",
       RUN_ID: "${{ github.run_id }}",
       RUN_ATTEMPT: "${{ github.run_attempt }}",
       REF: "${{ github.ref }}",
@@ -369,7 +367,7 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   // Fleet finding 4: pin the dispatch block whole, so no extra or defaulted input can appear.
   const dispatch = (doc as any).on?.workflow_dispatch;
   if (typeof dispatch !== "object" || dispatch === null || Array.isArray(dispatch)) problems.push("workflow_dispatch is not a mapping");
-  else if (canon(dispatch) !== canon({ inputs: RELEASE_INPUTS })) problems.push("the workflow_dispatch inputs are not exactly the pinned version and tag inputs");
+  else if (canon(dispatch) !== canon({ inputs: RELEASE_INPUTS })) problems.push("the workflow_dispatch inputs are not exactly the pinned mode, version and tag inputs");
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
   if (Object.keys(doc.jobs).join() !== JOB_NAMES.join()) problems.push(`the job names are [${Object.keys(doc.jobs)}], not exactly [${JOB_NAMES}]`);
 
@@ -484,12 +482,16 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   // gate and package (OCORE-17).
   const gate: Step[] = doc.jobs.gate?.steps ?? [];
   const pack: Step[] = doc.jobs.package?.steps ?? [];
-  const resolveRun = runOf(gate[0]);
-  if (!resolveRun.includes("refs/heads/main")) problems.push("the main refusal is not the first gate step");
-  // OCORE-40: the resolver's rules and its own output writes, each present as a whole line. A deleted
-  // `echo mode=$MODE` would otherwise leave every job skipped and the run green with no candidate.
-  const resolveLines = resolveRun.split("\n").map((line) => line.trim());
-  for (const line of RESOLVE_LINES) if (!resolveLines.includes(line)) problems.push(`the gate's mode/ref/version resolver is missing the line: ${line}`);
+  const resolveStep = gate[0];
+  const resolveRun = runOf(resolveStep);
+  // OCORE-42 (N1): the resolver's whole run text, its id, its key set and its env are pinned
+  // exactly. A deleted `exit 1`, a swapped `release)`/`candidate)` label or an appended
+  // `echo mode=...` is a byte change, so it cannot stay green on a substring.
+  if (Object.keys(resolveStep ?? {}).sort().join() !== ["env", "id", "name", "run", "shell"].join())
+    problems.push(`the gate's resolve step keys [${Object.keys(resolveStep ?? {})}] are not exactly [name, id, shell, env, run]`);
+  if (resolveStep?.id !== "resolve") problems.push("the main refusal is not the first gate step: the resolve step's id is not resolve");
+  if (canon(resolveStep?.env) !== canon(RESOLVE_ENV)) problems.push("the gate's resolve step env is not exactly the pinned REF, SHA, MODE and VERSION");
+  if (resolveRun !== RESOLVE_RUN) problems.push("the gate's mode/ref/version resolver is not byte for byte its pinned text");
   if (doc.jobs.gate?.outputs?.mode !== "${{ steps.resolve.outputs.mode }}") problems.push("the gate does not export mode from the resolver");
   if (doc.jobs.gate?.outputs?.proven_sha !== "${{ steps.resolve.outputs.proven_sha }}") problems.push("the gate does not export proven_sha from the resolver");
   if (doc.jobs.package?.needs !== "gate") problems.push("the package job does not need exactly the gate");
