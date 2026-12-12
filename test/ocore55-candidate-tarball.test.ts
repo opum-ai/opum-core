@@ -339,6 +339,19 @@ test("a real npm pack --ignore-scripts tarball of @opum-ai/core is accepted and 
     rc: "1",
   });
   expect(receipt.tarballs[0]).toEqual({ name: NAME, version: VERSION, filename: FILENAME, integrity: sha512Integrity(pack.bytes), attestation_id: "1234567" });
+  // OCORE-56 (from the opum-tasks#80 review): the builder's REAL output - an empty directory
+  // filled by `npm pack --pack-destination` - must satisfy the verifier's strict directory
+  // check. The workflow scan pins the builder's text; this pins its bytes, so a builder that
+  // ever writes a neighbour file beside the tarball fails here as well as in the scan.
+  expect(
+    candidateStagingProblems(receipt, {
+      tarball: pack.path,
+      repository: "opum-ai/opum-core",
+      runId: "4242",
+      sha: "a".repeat(40),
+      version: VERSION,
+    }),
+  ).toEqual([]);
 });
 
 // --- the node-tar ORACLE: what npm's reader actually sees --------------------------------------
