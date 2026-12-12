@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { buildCandidateReceipt, sha512Integrity } from "../scripts/candidate-receipt.mjs";
 import { candidateRunProblems, candidateStagingProblems, reachableProblems } from "../scripts/verify-candidate.mjs";
 import { releaseReceiptProblems, verifyReleaseReceipt, RELEASE_WORKFLOW_PATH } from "../scripts/verify-release-receipt.mjs";
+import { CANDIDATE_STAGE_STEP_NAME, PACKAGE_JOB_NAME, declarationProblems } from "../scripts/check-candidate-declaration.mjs";
 import { PACKAGE_BODY, PROOF_RUN, workflowProblems } from "./release-workflow-scan";
 import { verifyWorkflowProblems } from "./release-verify-scan";
 
@@ -231,6 +232,24 @@ test("the package body pins both paths and every guard", () => {
   expect(guards).toContain("inputs.candidate_run_id == ''");
   expect(guards).toContain("inputs.candidate_run_id != ''");
   expect(PACKAGE_BODY.filter((want) => want.if === "inputs.candidate_run_id != ''").length).toBe(5);
+});
+
+test("the declaration is cross-checked against the run's own jobs payload, both directions", () => {
+  const jobs = (conclusion: string) => ({
+    jobs: [{ name: PACKAGE_JOB_NAME, steps: [{ name: CANDIDATE_STAGE_STEP_NAME, conclusion }] }],
+  });
+  // Clean cases: a declared candidate with a successful stage step, and none with it skipped.
+  expect(declarationProblems(jobs("success"), { candidateRunId: "4242" })).toEqual({ problems: [], declared: true });
+  expect(declarationProblems(jobs("skipped"), { candidateRunId: "" })).toEqual({ problems: [], declared: false });
+  // Red, direction one: declared, but the run did not stage a stored candidate.
+  expect(declarationProblems(jobs("skipped"), { candidateRunId: "4242" }).problems.join("\n")).toMatch(/declared but the staging run's stored-candidate step concluded "skipped"/);
+  // Red, direction two: the run staged a stored candidate, but none was declared.
+  expect(declarationProblems(jobs("success"), { candidateRunId: "" }).problems.join("\n")).toMatch(/but no candidate_run_id was declared/);
+  // A renamed or missing step refuses both ways: nothing can be cross-checked.
+  expect(declarationProblems({ jobs: [{ name: PACKAGE_JOB_NAME, steps: [] }] }, { candidateRunId: "" }).problems.join("\n")).toMatch(/cannot be cross-checked/);
+  expect(declarationProblems({ jobs: [{ name: PACKAGE_JOB_NAME, steps: [] }] }, { candidateRunId: "4242" }).problems.join("\n")).toMatch(/cannot be cross-checked/);
+  for (const bad of ["0", "x", "4242\n"]) expect(declarationProblems(jobs("success"), { candidateRunId: bad }).problems.length, bad).toBeGreaterThan(0);
+  for (const unreadable of [null, [], "x", { jobs: "x" }]) expect(declarationProblems(unreadable, { candidateRunId: "" }).problems.length).toBeGreaterThan(0);
 });
 
 test("the attestation's runInvocationURI is read from gh's real output shape (a committed fixture)", () => {

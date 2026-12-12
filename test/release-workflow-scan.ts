@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { verifyWorkflowProblems } from "./release-verify-scan";
 import { PUBLISH_JOB_NAME } from "../scripts/prove-staging-run.mjs";
+import { CANDIDATE_STAGE_STEP_NAME } from "../scripts/check-candidate-declaration.mjs";
 import { PUBLISH_USES, canon, yamlKeyProblems } from "./workflow-scan-common";
 export { PUBLISH_USES, yamlKeyProblems } from "./workflow-scan-common";
 
@@ -258,6 +259,7 @@ export const PACKAGE_BODY: Want[] = [
     with: { name: "candidate-receipt", path: "candidate-receipt-dl", "run-id": "${{ inputs.candidate_run_id }}", "github-token": "${{ github.token }}" },
   },
   {
+    name: CANDIDATE_STAGE_STEP_NAME,
     run: PACKAGE_STAGE_RUN,
     if: GUARD_CANDIDATE,
     env: { GH_TOKEN: "${{ github.token }}", VERSION: VERSION_EXPR, PROVEN: PROVEN_PKG, CANDIDATE_RUN_ID: "${{ inputs.candidate_run_id }}", REPOSITORY: "${{ github.repository }}" },
@@ -419,6 +421,7 @@ function pinSteps(label: string, body: Step[], want: Want[]): string[] {
       : ["name", "shell", "run", ...(w.env ? ["env"] : []), ...(w.id ? ["id"] : []), ...(w.if !== undefined ? ["if"] : [])];
     if (Object.keys(step).sort().join() !== wantKeys.sort().join()) problems.push(`${label} step ${i + 1} keys [${Object.keys(step)}] are not exactly [${wantKeys}]`);
     if (w.if !== undefined && step.if !== w.if) problems.push(`${label} step ${i + 1} if: is ${JSON.stringify(step.if)}, not exactly ${JSON.stringify(w.if)}`);
+    if (w.name !== undefined && step.name !== w.name) problems.push(`${label} step ${i + 1} name is not ${JSON.stringify(w.name)}`);
     if (w.uses !== undefined) {
       if (w.name !== undefined && step.name !== w.name) problems.push(`${label} step ${i + 1} name is not ${JSON.stringify(w.name)}`);
       if (String(step.uses).split(" ")[0] !== w.uses) problems.push(`${label} step ${i + 1} is not ${w.uses}`);
@@ -634,6 +637,8 @@ export function workflowProblemsWithRoute(source: string, routeSource: string, {
   if (!doc.jobs.package?.outputs?.tarball_sha512) problems.push("the package job exports no tarball_sha512");
   if (doc.jobs.package?.outputs?.artifact_id !== "${{ steps.upload.outputs.artifact-id }}") problems.push("the package job does not export artifact_id from the upload step");
   if (!pack.some((step) => step.id === "upload" && /actions\/upload-artifact@/.test(step.uses ?? ""))) problems.push("the package job's upload-artifact step has no id: upload");
+  // OCORE-43: release-verify's declaration cross-check names this step; a rename is a red scan.
+  if (!pack.some((step) => step.name === CANDIDATE_STAGE_STEP_NAME)) problems.push("the package job has no step named the declaration cross-check's CANDIDATE_STAGE_STEP_NAME");
 
   // plan (OCORE-24): secret-free; the repository-code decisions and the preflight, before the credential job.
   const plan = doc.jobs.plan;

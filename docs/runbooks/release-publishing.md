@@ -167,12 +167,13 @@ Dispatch **Release verify** from `main`, with the staging run's id and the
 version, exactly as the staging run printed it:
 
 ```
-gh workflow run release-verify.yml --ref main -f run_id=<staging run id> -f version=<version>
+gh workflow run release-verify.yml --ref main -f run_id=<staging run id> -f version=<version> \
+  -f candidate_run_id=<candidate run id, when release.yml printed one>
 ```
 
 | job | what it does | refuses |
 | --- | --- | --- |
-| verify | holds no credential, environment or id-token. Reads the staging run's record (it, not an input, names the published bytes' run) and its jobs (the publish job must have succeeded), then G3: binds the served attestation to `opum-ai/opum-core` at that run's SHA. When the staging run carries a stored candidate's receipt, it also binds that receipt's sha512 to the registry's served integrity and outputs the candidate's own commit S as `tag_sha` | a release that is absent or not yet approved (no attestation is served), an attestation for another repository or commit, a run that was not this workflow's `release.yml` staging run, a staging run whose publish job did not run |
+| verify | holds no credential, environment or id-token. Reads the staging run's record (it, not an input, names the published bytes' run) and its jobs (the publish job must have succeeded), then G3: binds the served attestation to `opum-ai/opum-core` at that run's SHA. The candidate is DECLARED by `candidate_run_id`, and the declaration is cross-checked against the staging run's own jobs payload: the package job's stored-candidate step must have concluded success when one is declared and skipped when it is not. When one is declared, verify also binds that receipt's sha512 to the registry's served integrity and outputs the candidate's own commit S as `tag_sha` | a release that is absent or not yet approved (no attestation is served), an attestation for another repository or commit, a run that was not this workflow's `release.yml` staging run, a staging run whose publish job did not run, a declaration that disagrees with the staging run's record, or a declared candidate whose receipt is missing or expired (it refuses; it never tags the staging run's commit in its place) |
 | finalize | the only job with `contents: write`; needs `verify`; creates `v<version>` at `tag_sha` — the candidate's own commit S for release-from-candidate, else the staging run's SHA M — and asserts the **remote** tag peels to it | a malformed SHA or version, a tag that already exists at another commit (the push is rejected, nothing moves), a remote tag that does not peel to the bound commit |
 
 An unapproved release failing here is correct: approve it first (step 2), then

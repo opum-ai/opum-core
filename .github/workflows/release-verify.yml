@@ -108,6 +108,11 @@ jobs:
           PROVEN: ${{ steps.prove.outputs.proven_sha }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
         run: |
+          # The declaration is cross-checked against the staging run's own jobs payload: the
+          # package job's stored-candidate step concluded success or skipped, and that record
+          # cannot expire. Neither direction is trusted on the input alone.
+          node scripts/check-candidate-declaration.mjs --jobs-json jobs.json --candidate-run-id "$CANDIDATE_RUN_ID" > declaration.txt
+          grep -qx 'declared' declaration.txt || grep -qx 'not-declared' declaration.txt || { echo "::error::the declaration cross-check printed neither declared nor not-declared; refusing"; exit 1; }
           if [ -n "$CANDIDATE_RUN_ID" ]; then
             artifacts="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')"
             printf '%s\n' "$artifacts" | grep -qx 'release-candidate-receipt' || { echo "::error::the staging run staged a stored candidate but its receipt artifact is gone; refusing to tag $PROVEN in its place"; exit 1; }

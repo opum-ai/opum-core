@@ -1,6 +1,7 @@
 // The structural scanner over .github/workflows/release-verify.yml (OCORE-19). Like
 // release-workflow-scan.ts it scans the PARSED document. Every rule is mutated red in
 // test/ocore19-verify-workflow.test.ts.
+import { CANDIDATE_STAGE_STEP_NAME } from "../scripts/check-candidate-declaration.mjs";
 import { VERIFY_USES, yamlKeyProblems } from "./workflow-scan-common";
 export { VERIFY_USES } from "./workflow-scan-common";
 
@@ -16,7 +17,7 @@ export const FINALIZE_TAG_RUN = "[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ 
  * published bytes; when it does not, the tag is at the verified staging run's SHA M. Pinned byte
  * for byte, so a missing verification or a tag at a guessed commit cannot stay green.
  */
-export const RECEIPT_RUN = "if [ -n \"$CANDIDATE_RUN_ID\" ]; then\n  artifacts=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[].name')\"\n  printf '%s\\n' \"$artifacts\" | grep -qx 'release-candidate-receipt' || { echo \"::error::the staging run staged a stored candidate but its receipt artifact is gone; refusing to tag $PROVEN in its place\"; exit 1; }\n  artifact_id=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[] | select(.name == \"release-candidate-receipt\") | .id')\"\n  mkdir -p release-receipt\n  gh api \"repos/$REPO/actions/artifacts/$artifact_id/zip\" > release-receipt.zip\n  unzip -q release-receipt.zip -d release-receipt\n  tag_sha=\"$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec \"@opum-ai/core@$VERSION\" --candidate-run-id \"$CANDIDATE_RUN_ID\" | grep -E '^tag_sha=' | cut -d= -f2)\"\n  echo \"tag_sha=$tag_sha\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN\" >> \"$GITHUB_STEP_SUMMARY\"\nelse\n  echo \"tag_sha=$PROVEN\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the staging run's commit $PROVEN (no candidate was declared for the staging run)\" >> \"$GITHUB_STEP_SUMMARY\"\nfi\n";
+export const RECEIPT_RUN = "# The declaration is cross-checked against the staging run's own jobs payload: the\n# package job's stored-candidate step concluded success or skipped, and that record\n# cannot expire. Neither direction is trusted on the input alone.\nnode scripts/check-candidate-declaration.mjs --jobs-json jobs.json --candidate-run-id \"$CANDIDATE_RUN_ID\" > declaration.txt\ngrep -qx 'declared' declaration.txt || grep -qx 'not-declared' declaration.txt || { echo \"::error::the declaration cross-check printed neither declared nor not-declared; refusing\"; exit 1; }\nif [ -n \"$CANDIDATE_RUN_ID\" ]; then\n  artifacts=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[].name')\"\n  printf '%s\\n' \"$artifacts\" | grep -qx 'release-candidate-receipt' || { echo \"::error::the staging run staged a stored candidate but its receipt artifact is gone; refusing to tag $PROVEN in its place\"; exit 1; }\n  artifact_id=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[] | select(.name == \"release-candidate-receipt\") | .id')\"\n  mkdir -p release-receipt\n  gh api \"repos/$REPO/actions/artifacts/$artifact_id/zip\" > release-receipt.zip\n  unzip -q release-receipt.zip -d release-receipt\n  tag_sha=\"$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec \"@opum-ai/core@$VERSION\" --candidate-run-id \"$CANDIDATE_RUN_ID\" | grep -E '^tag_sha=' | cut -d= -f2)\"\n  echo \"tag_sha=$tag_sha\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN\" >> \"$GITHUB_STEP_SUMMARY\"\nelse\n  echo \"tag_sha=$PROVEN\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the staging run's commit $PROVEN (no candidate was declared for the staging run)\" >> \"$GITHUB_STEP_SUMMARY\"\nfi\n";
 export const RECEIPT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   REPO: "${{ github.repository }}",
@@ -129,6 +130,8 @@ export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["
   if (JSON.stringify(steps[prove]?.env) !== '{"GH_TOKEN":"${{ github.token }}","REPO":"${{ github.repository }}","RUN_ID":"${{ inputs.run_id }}"}') problems.push("the proof step env is not exactly github.token, github.repository and inputs.run_id");
   if (receipt > -1) {
     if (steps[receipt]?.id !== "receipt") problems.push("the receipt step's id is not receipt");
+    if (!runOf(steps[receipt]).includes("check-candidate-declaration.mjs")) problems.push("the receipt step does not run the declaration cross-check");
+    if (!runOf(steps[receipt]).includes("--candidate-run-id")) problems.push("the declaration cross-check is not bound to the declared candidate_run_id");
     if (runOf(steps[receipt]) !== RECEIPT_RUN) problems.push("the tag's commit step is not byte for byte its pinned text");
     if (JSON.stringify(steps[receipt]?.env) !== JSON.stringify(RECEIPT_ENV)) problems.push("the receipt step env is not exactly GH_TOKEN, REPO, RUN_ID, VERSION and the proof's proven_sha");
   }
