@@ -249,8 +249,10 @@ test("a later pair's refusal runs no install for an earlier, valid pair (OCORE-5
   expect(d.runs).toEqual([]);
   expect(refused.state.err).toContain("@0.9.0: it is below 1.0.0");
 
-  // Positive control: with both pairs valid, both installs run, so the empty
-  // `runs` above is the refusal's effect and not a table that never installed.
+  // Positive control: with both pairs valid, BOTH installs run with the exact
+  // specs the table builds, so the empty `runs` above is the refusal's effect
+  // and not a table that never installed (OCORE-52 N-4: assert the exact specs,
+  // not just the run count).
   const ok = io();
   const good = deps({
     installed: ALL_FOUR_INSTALLED,
@@ -262,7 +264,40 @@ test("a later pair's refusal runs no install for an earlier, valid pair (OCORE-5
     },
   });
   expect(updateAll(ok, good, TWO_PAIRS)).toBe(0);
-  expect(good.runs).toHaveLength(2);
+  expect(good.runs).toEqual([
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${ALPHA}@1.5.0`, `${BETA}@1.5.0`] },
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${GAMMA}@1.5.0`, `${DELTA}@1.5.0`] },
+  ]);
+});
+
+test("an out-of-step pair exits 1 BEFORE the floor's or deprecation's exit 6 (OCORE-52 N-5)", () => {
+  // One member below the floor and the other above it: the pair is out of
+  // step, so no single target is established and the refusal is exit 1 (target
+  // unknown) BEFORE the floor check, which is exit 6 (target known, not
+  // installable). Without the ordering this would be 6.
+  const belowVsAbove = io();
+  const d1 = deps({ installed: INSTALLED, latest: { [CONTEXT]: { version: "0.9.0" }, [TASKS]: { version: "2.0.0" } } });
+  expect(updateAll(belowVsAbove, d1)).toBe(1);
+  expect(d1.runs).toEqual([]);
+  expect(belowVsAbove.state.err).toContain("out of step");
+  expect(belowVsAbove.state.err).not.toContain("below 1.0.0");
+
+  // Same ordering against deprecation: out of step is exit 1, not the
+  // deprecation's exit 6.
+  const depVsCurrent = io();
+  const d2 = deps({
+    installed: INSTALLED,
+    latest: { [CONTEXT]: { version: "1.2.3", deprecated: true }, [TASKS]: { version: "1.3.0" } },
+  });
+  expect(updateAll(depVsCurrent, d2)).toBe(1);
+  expect(d2.runs).toEqual([]);
+  expect(depVsCurrent.state.err).toContain("out of step");
+
+  // Control: when the pair DOES agree, the floor's exit 6 still fires.
+  const agreedBelow = io();
+  const d3 = deps({ installed: INSTALLED, latest: pairAt("0.9.0") });
+  expect(updateAll(agreedBelow, d3)).toBe(6);
+  expect(d3.runs).toEqual([]);
 });
 
 test("the CLI carries exit 6 and 0 through for update, and installs nothing on the refusal", () => {

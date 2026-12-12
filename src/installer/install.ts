@@ -84,13 +84,22 @@ export function acceptedSet(): string {
 /**
  * A strict exact version: `x.y.z` with optional `-prerelease` and `+build`, and
  * nothing else — no leading `v`, tag, range, URL, whitespace or metacharacter.
- * Numeric identifiers disallow leading zeros (semver 2.0.0 §9): `01.2.3` and
- * `1.00.0` are not strict semver and are rejected by npm, so they are not exact.
- * Only this form may enter an install spec (a version is untrusted input:
- * `npm view` stdout, or a version read from an installed manifest which, on
- * Windows, would otherwise reach the cmd.exe fallback).
+ * It is semver 2.0.0's own grammar (semver.org), so the leading-zero and
+ * identifier rules are enforced exactly:
+ *   - X.Y.Z carry no leading zeros (semver 2.0.0 §2): `01.2.3` and `1.00.0` are
+ *     not strict semver, and npm rejects them too, so they are not exact.
+ *   - a pre-release is dot-separated identifiers (§9): a numeric identifier has
+ *     no leading zeros and an identifier is never empty, so `1.0.0-rc.01`,
+ *     `1.0.0-rc..1` and `1.0.0-.` are rejected (OCORE-52 N-2).
+ *   - build metadata is dot-separated, non-empty identifiers (§10); leading
+ *     zeros are allowed there (`1.0.0+build.001`).
+ * Capture groups: 1=major, 2=minor, 3=patch, 4=pre-release (undefined when
+ * absent), 5=build. Only this form may enter an install spec (a version is
+ * untrusted input: `npm view` stdout, or a version read from an installed
+ * manifest which, on Windows, would otherwise reach the cmd.exe fallback).
  */
-const EXACT_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+const EXACT_VERSION =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 /** True for an exact published version, the only form allowed in a spec. */
 export function isExactVersion(value: string): boolean {
@@ -107,7 +116,10 @@ export const MINIMUM_INSTALL_VERSION = "1.0.0";
  * 1.0.0 is not below the floor.
  */
 export function isBelowInstallFloor(version: string): boolean {
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
+  // One grammar for "exact version" and "below the floor" (OCORE-52 N-3): exec
+  // EXACT_VERSION itself, so tightening it (N-2) can never leave this floor
+  // check parsing a form isExactVersion now refuses.
+  const match = EXACT_VERSION.exec(version);
   // Fail closed: a version this predicate cannot parse is not a version add or update may install.
   // (isExactVersion has already refused it on every call path, so this is a belt on the export.)
   if (match === null) return true;
@@ -166,11 +178,18 @@ function refuseVersion(
   return 1;
 }
 
-/** The advice that names what the user can actually do, given where the resolved version came from. */
-function installFix(mateId: string | undefined): string {
+/**
+ * The advice that names what the user can actually do. It is keyed to the
+ * REASON as well as to the source (OCORE-52 N-6): a deprecated version is not
+ * fixed by "wait for a 1.x release" when the user may already be on a 1.x
+ * line, so the deprecation reason names a release the registry does not mark
+ * deprecated instead.
+ */
+function installFix(mateId: string | undefined, reason: "floor" | "deprecated"): string {
+  const release = reason === "floor" ? "a 1.x release" : "a release the registry does not mark deprecated";
   return mateId === undefined
-    ? `install the pair-mate first, or wait for a 1.x release`
-    : `update ${mateId} to a 1.x release, or wait for one`;
+    ? `install the pair-mate first, or wait for ${release}`
+    : `update ${mateId} to ${release}, or wait for one`;
 }
 
 /**
@@ -299,12 +318,12 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   if (isBelowInstallFloor(version))
     return refuseBelowFloor(io, module.packageName, version, {
       verb: "install",
-      fix: installFix(mateId),
+      fix: installFix(mateId, "floor"),
     });
   if (deprecated)
     return refuseDeprecated(io, module.packageName, version, {
       verb: "install",
-      fix: installFix(mateId),
+      fix: installFix(mateId, "deprecated"),
     });
 
   const spec = `${module.packageName}@${version}`;

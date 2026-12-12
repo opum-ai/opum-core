@@ -66,9 +66,11 @@ test("the floor is 1.0.0 by semver comparison", () => {
     expect({ version: below, below: isBelowInstallFloor(below) }).toEqual({ version: below, below: true });
   for (const above of ["1.0.0", "1.0.0+build.5", "1.0.1", "1.2.3", "2.0.0", "10.0.0"])
     expect({ version: above, below: isBelowInstallFloor(above) }).toEqual({ version: above, below: false });
-  // Fail closed: an unparseable string is not below the floor by accident; it is refused.
-  // Leading-zero identifiers are not strict semver and fail closed here too.
-  for (const unparseable of ["", "latest", "1.x", "v1.0.0", "1.0", "01.2.3", "1.00.0", "1.0.00"])
+  // Fail closed: an unparseable or inexact string is refused, never read as above the floor.
+  // `1.2.3-rc.01` is the OCORE-52 N-3 cross-check: EXACT_VERSION now refuses a leading-zero
+  // pre-release identifier, and this predicate shares that one grammar, so it fails closed
+  // (true) rather than parsing the form and reporting "not below the floor".
+  for (const unparseable of ["", "latest", "1.x", "v1.0.0", "1.0", "01.2.3", "1.00.0", "1.0.00", "1.2.3-rc.01", "1.0.0-rc..1"])
     expect({ version: unparseable, below: isBelowInstallFloor(unparseable) }).toEqual({ version: unparseable, below: true });
 });
 
@@ -138,11 +140,15 @@ test("the pair-mate's exact version is still taken, and the floor and deprecatio
   // The mate path's advice names the mate: it is installed, and it is the source of the version.
   expect(below.state.err).toContain("update context to a 1.x release");
 
-  // A mate's version the registry marks deprecated is refused.
+  // A mate's version the registry marks deprecated is refused, and its advice is
+  // keyed to the deprecation reason (OCORE-52 N-6): it names a release the
+  // registry does not mark deprecated, never "a 1.x release" the user may be on.
   const dep = io();
   const deprecatedMate = deps({ installed: { "@opum-ai/context": "1.4.0" }, versions: { [`${TASKS}@1.4.0`]: { deprecated: true } } });
   expect(addModule("tasks", dep, deprecatedMate)).toBe(6);
   expect(deprecatedMate.runs).toEqual([]);
+  expect(dep.state.err).toContain("update context to a release the registry does not mark deprecated");
+  expect(dep.state.err).not.toContain("1.x release");
 
   // Unreadable metadata for the mate's version refuses (exit 1) rather than installing blind.
   const blind = io();
@@ -181,7 +187,7 @@ test("opum add's refusal text is pinned byte for byte (OCORE-51 N4)", () => {
   const deprecated = io();
   addModule("tasks", deprecated, deps({ latest: { [TASKS]: { version: "1.2.3", deprecated: true } } }));
   expect(deprecated.state.err).toBe(
-    `opum: refusing to install ${TASKS}@1.2.3: the registry marks it deprecated. Instead, install the pair-mate first, or wait for a 1.x release. Nothing was installed.\n`,
+    `opum: refusing to install ${TASKS}@1.2.3: the registry marks it deprecated. Instead, install the pair-mate first, or wait for a release the registry does not mark deprecated. Nothing was installed.\n`,
   );
 
   // The mate path names the mate in the fix.
