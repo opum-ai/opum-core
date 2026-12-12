@@ -38,7 +38,7 @@ const NAME = "@opum-ai/core";
 const FILENAME = "opum-ai-core-1.0.0.tgz";
 
 /** A staged candidate directory: exactly the tarball, and a receipt whose integrity is its digest. */
-function staged(bytes = "candidate bytes") {
+function staged(bytes: Buffer | string = candidateTarball({ name: NAME, version: VERSION })) {
   const dir = tmp();
   const tarball = join(dir, FILENAME);
   writeFileSync(tarball, bytes);
