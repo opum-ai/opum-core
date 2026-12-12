@@ -138,7 +138,7 @@ export function candidateRunProblems(run, { repository, receipt } = {}) {
  * reachable from main (or be main's head), so dev may keep moving after the candidate was packed
  * (DEC-317 (a13) Q2 A). `run` throws on a non-ancestor; tests inject it.
  */
-export function reachableProblems(sha, ref, run = (a, b) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { stdio: "ignore" })) {
+export function reachableProblems(sha, ref, run = (a, b) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { stdio: "ignore" }), label = "the candidate's SHA") {
   if (typeof ref !== "string" || ref === "") return ["no reachability ref was given; the candidate's commit cannot be checked against main"];
   if (!SHA.test(str(sha))) return [`the candidate's SHA ${JSON.stringify(sha)} is not 40 lowercase hex characters`];
   let result;
@@ -150,7 +150,7 @@ export function reachableProblems(sha, ref, run = (a, b) => spawnSync("git", ["m
   // Fail closed (N4): an undefined or unreadable result proves nothing.
   if (result === undefined || result === null) return [`the reachability check for ${sha} against ${ref} returned no result; refusing`];
   const status = typeof result === "number" ? result : result.status;
-  if (status !== 0) return [`the candidate's SHA ${sha} is not reachable from ${ref}; a release stages a candidate whose commit is in the release run's history (or is its head)`];
+  if (status !== 0) return [`${label} ${sha} is not reachable from ${ref}; a release stages a candidate whose commit is in the release run's history (or is its head)`];
   return [];
 }
 
@@ -191,7 +191,7 @@ function main(argv) {
   problems.push(...candidateRunProblems(run, { repository: flag("repository"), receipt }));
   // (i) S is inside the staging head M (what ships), and (ii) M is on a fresh read of main.
   problems.push(...reachableProblems(receipt?.sha, flag("reachable-from")));
-  problems.push(...reachableProblems(sha, flag("head-reachable-from")).map((problem) => `the staging head: ${problem}`));
+  problems.push(...reachableProblems(sha, flag("head-reachable-from"), undefined, "M, the staging head,"));
   if (problems.length) {
     for (const problem of problems) console.error(`::error::${escapeCommand(problem)}`);
     return 1;

@@ -18,4 +18,5 @@ export function reachableProblems(
   sha: unknown,
   ref: unknown,
   run?: (sha: string, ref: string) => unknown,
+  label?: string,
 ): string[];

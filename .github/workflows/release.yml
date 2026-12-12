@@ -306,10 +306,10 @@ jobs:
           /usr/bin/gh attestation verify "$tarball" --repo "$REPOSITORY" \
             --signer-workflow "$REPOSITORY/.github/workflows/release.yml" \
             --source-ref "$source_ref" --source-digest "$source_sha" --deny-self-hosted-runners --format json > attestation.json
-          cert="$(/usr/bin/jq -r '.[0].verificationResult.signature.certificate.rawBytes // empty' attestation.json)"
-          [ -n "$cert" ] || { echo "::error::the attestation carries no certificate; refusing"; exit 1; }
+          # gh emits the certificate's parsed summary, whose runInvocationURI names the run and
+          # attempt; an exact comparison over every result proves the attestation is THIS run's.
           expected="https://github.com/$REPOSITORY/actions/runs/$CANDIDATE_RUN_ID/attempts/$run_attempt"
-          printf '%s' "$cert" | /usr/bin/base64 -d | /usr/bin/grep -a -q "$expected" || { echo "::error::the attestation's certificate does not name the candidate run $CANDIDATE_RUN_ID attempt $run_attempt; refusing"; exit 1; }
+          /usr/bin/jq -e --arg u "$expected" 'length >= 1 and any(.[]; .verificationResult.signature.certificate.runInvocationURI == $u)' attestation.json > /dev/null || { echo "::error::the attestation's certificate does not name the candidate run $CANDIDATE_RUN_ID attempt $run_attempt; refusing"; exit 1; }
       - name: Upload the stored candidate's receipt for the post-approval verify run
         if: inputs.candidate_run_id != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

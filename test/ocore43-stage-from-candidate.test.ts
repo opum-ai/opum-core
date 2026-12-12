@@ -134,7 +134,8 @@ test("the candidate's own run record must be this repository's release.yml at S,
 
 test("the candidate's commit must be reachable from the release run's SHA, and unreadable graph data refuses", () => {
   expect(reachableProblems(S, M, () => ({ status: 0 }))).toEqual([]);
-  expect(reachableProblems(S, M, () => ({ status: 1 })).join("\n")).toMatch(/is not reachable from/);
+  expect(reachableProblems(S, M, () => ({ status: 1 })).join("\n")).toMatch(/the candidate's SHA .* is not reachable from/);
+  expect(reachableProblems(M, "origin/main", () => ({ status: 1 }), "M, the staging head,").join("\n")).toMatch(/M, the staging head, .* is not reachable from origin\/main/);
   expect(reachableProblems(S, M, () => undefined as never).join("\n")).toMatch(/returned no result/);
   expect(reachableProblems(S, M, () => { throw new Error("git missing"); }).join("\n")).toMatch(/could not check/);
   expect(reachableProblems(S, "", () => ({ status: 0 })).join("\n")).toMatch(/no reachability ref/);
@@ -230,6 +231,22 @@ test("the package body pins both paths and every guard", () => {
   expect(guards).toContain("inputs.candidate_run_id == ''");
   expect(guards).toContain("inputs.candidate_run_id != ''");
   expect(PACKAGE_BODY.filter((want) => want.if === "inputs.candidate_run_id != ''").length).toBe(5);
+});
+
+test("the attestation's runInvocationURI is read from gh's real output shape (a committed fixture)", () => {
+  const fixture = JSON.parse(readFileSync(join(root, "test/fixtures/gh-attestation-verify.json"), "utf8"));
+  const uri = (results: any[]) => results.map((r) => r?.verificationResult?.signature?.certificate?.runInvocationURI);
+  const real = uri(fixture)[0];
+  // The shape gh actually emits: a parsed certificate summary carrying runInvocationURI.
+  expect(typeof real).toBe("string");
+  expect(real).toMatch(/^https:\/\/github\.com\/[^/]+\/[^/]+\/actions\/runs\/[1-9][0-9]*\/attempts\/[1-9][0-9]*$/);
+  // The workflow's exact predicate: any result's runInvocationURI equals the expected URI.
+  const matches = (expected: string) => fixture.length >= 1 && fixture.some((r: any) => r?.verificationResult?.signature?.certificate?.runInvocationURI === expected);
+  expect(matches(real)).toBe(true);
+  const otherRun = real.replace(/runs\/[1-9][0-9]*/, "runs/99999999999");
+  expect(matches(otherRun)).toBe(false);
+  const otherAttempt = real.replace(/attempts\/[1-9][0-9]*$/, "attempts/10");
+  expect(matches(otherAttempt)).toBe(false);
 });
 
 test("a declared candidate whose receipt names another run is refused", () => {
