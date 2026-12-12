@@ -154,8 +154,11 @@ const PUBLISH_CHECKOUT = "      - uses: actions/checkout@d23441a48e516b6c34aea4f
 
 test("the package job exports the sha512 the publish job compares", () => {
   expect(doc.jobs.package.outputs.tarball_sha512).toBe("${{ steps.pack.outputs.tarball_sha512 }}");
+  // OCORE-43: the digest is recorded from the bytes that will be uploaded (the candidate path and
+  // the pack path both populate release-out; a single record step writes the output).
   const pack = doc.jobs.package.steps.find((s: any) => s.id === "pack");
-  expect(pack.run).toContain("tarball_sha512=sha512-");
+  expect(pack.run).toContain('sha512="sha512-$(openssl dgst -sha512');
+  expect(pack.run).toContain('echo "tarball_sha512=$sha512" >> "$GITHUB_OUTPUT"');
   expect(publish.env.SHA512).toBe("${{ needs.package.outputs.tarball_sha512 }}");
 });
 
