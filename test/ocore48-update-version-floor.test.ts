@@ -4,6 +4,7 @@ import { main } from "../src/cli.js";
 import { updateAll, type InstallerDeps } from "../src/installer/install.js";
 import { exitCodes } from "../src/contract/exit-codes.js";
 import type { ManagerRunResult, PackageManager } from "../src/installer/package-manager.js";
+import type { KnownModule } from "../src/modules/known-modules.js";
 
 /**
  * OCORE-48 (DEC-317 (a12) item 3, mirrored from `opum add`/OCORE-47). `opum
@@ -42,8 +43,11 @@ function deps(config: {
       runs.push({ manager, args });
       return { status: 0, stdout: "", stderr: "" };
     },
-    versionInfo: (manager: PackageManager, pkg: string) => {
+    versionInfo: (manager: PackageManager, pkg: string, version?: string) => {
       versionCalls.push(manager);
+      // Honour the version argument (OCORE-51 N2): an exact-version lookup
+      // returns that version, never the configured latest.
+      if (version !== undefined) return { version, deprecated: false };
       const latest = config.latest?.[pkg];
       return latest === undefined || latest === null
         ? null
@@ -68,6 +72,26 @@ function pairAt(version: string, deprecated = false): Record<string, { version: 
 }
 
 const INSTALLED = { [CONTEXT]: "1.0.0", [TASKS]: "1.0.0" };
+
+// A two-pair table injected into updateAll (OCORE-51 N1). The shipped table has
+// one pair, so only an injected one can exercise the resolve-all-before-install
+// guarantee across pairs.
+const ALPHA = "@opum-ai/alpha";
+const BETA = "@opum-ai/beta";
+const GAMMA = "@opum-ai/gamma";
+const DELTA = "@opum-ai/delta";
+const TWO_PAIRS: readonly KnownModule[] = [
+  { id: "alpha", command: "opum-alpha", packageName: ALPHA, pair: "alpha-beta" },
+  { id: "beta", command: "opum-beta", packageName: BETA, pair: "alpha-beta" },
+  { id: "gamma", command: "opum-gamma", packageName: GAMMA, pair: "gamma-delta" },
+  { id: "delta", command: "opum-delta", packageName: DELTA, pair: "gamma-delta" },
+];
+const ALL_FOUR_INSTALLED = {
+  [ALPHA]: "1.0.0",
+  [BETA]: "1.0.0",
+  [GAMMA]: "1.0.0",
+  [DELTA]: "1.0.0",
+};
 
 test("a pair target below 1.0.0 is refused with exit 6 before any install, and 1.x still moves", () => {
   for (const version of ["0.0.0", "0.0.1", "0.9.9", "0.99.0", "1.0.0-rc.1", "1.0.0-0"]) {
@@ -135,7 +159,7 @@ test("a deprecated pair target is refused with exit 6 before any install, and a 
 });
 
 test("an unparseable registry version is refused fail-closed with exit 1", () => {
-  for (const bad of ["latest", "1.x", "v1.0.0", "1.0", "next"]) {
+  for (const bad of ["latest", "1.x", "v1.0.0", "1.0", "next", "01.2.3", "1.00.0", "1.0.00"]) {
     const one = io();
     const d = deps({ installed: INSTALLED, latest: pairAt(bad) });
     expect({ bad, code: updateAll(one, d) }).toEqual({ bad, code: 1 });
@@ -200,6 +224,45 @@ test("update passes the detected manager to the same version seam for npm, bun a
       },
     ]);
   }
+});
+
+test("the fake versionInfo honours its version argument (OCORE-51 N2)", () => {
+  const d = deps({ latest: { [TASKS]: { version: "9.9.9" } } });
+  expect(d.versionInfo("npm", TASKS, "1.2.3")).toEqual({ version: "1.2.3", deprecated: false });
+  expect(d.versionInfo("npm", TASKS)).toEqual({ version: "9.9.9", deprecated: false });
+});
+
+test("a later pair's refusal runs no install for an earlier, valid pair (OCORE-51 N1)", () => {
+  const refused = io();
+  const d = deps({
+    installed: ALL_FOUR_INSTALLED,
+    latest: {
+      [ALPHA]: { version: "2.0.0" },
+      [BETA]: { version: "2.0.0" },
+      [GAMMA]: { version: "0.9.0" },
+      [DELTA]: { version: "0.9.0" },
+    },
+  });
+  // alpha-beta resolves cleanly and gamma-delta is below the floor: the whole
+  // update refuses exit 6, and the earlier pair is never installed.
+  expect(updateAll(refused, d, TWO_PAIRS)).toBe(6);
+  expect(d.runs).toEqual([]);
+  expect(refused.state.err).toContain("@0.9.0: it is below 1.0.0");
+
+  // Positive control: with both pairs valid, both installs run, so the empty
+  // `runs` above is the refusal's effect and not a table that never installed.
+  const ok = io();
+  const good = deps({
+    installed: ALL_FOUR_INSTALLED,
+    latest: {
+      [ALPHA]: { version: "1.5.0" },
+      [BETA]: { version: "1.5.0" },
+      [GAMMA]: { version: "1.5.0" },
+      [DELTA]: { version: "1.5.0" },
+    },
+  });
+  expect(updateAll(ok, good, TWO_PAIRS)).toBe(0);
+  expect(good.runs).toHaveLength(2);
 });
 
 test("the CLI carries exit 6 and 0 through for update, and installs nothing on the refusal", () => {

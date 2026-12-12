@@ -115,6 +115,10 @@ const INVALID_VERSIONS = [
   "v1.0.0",
   "1.0",
   "1.0.0 ",
+  // Leading zeros are not strict semver (semver 2.0.0 §9); npm rejects them.
+  "01.2.3",
+  "1.00.0",
+  "1.0.00",
 ];
 
 test("isExactVersion accepts exact and prerelease versions", () => {

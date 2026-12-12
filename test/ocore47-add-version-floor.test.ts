@@ -67,7 +67,9 @@ test("the floor is 1.0.0 by semver comparison", () => {
   for (const above of ["1.0.0", "1.0.0+build.5", "1.0.1", "1.2.3", "2.0.0", "10.0.0"])
     expect({ version: above, below: isBelowInstallFloor(above) }).toEqual({ version: above, below: false });
   // Fail closed: an unparseable string is not below the floor by accident; it is refused.
-  for (const unparseable of ["", "latest", "1.x", "v1.0.0", "1.0"]) expect({ version: unparseable, below: isBelowInstallFloor(unparseable) }).toEqual({ version: unparseable, below: true });
+  // Leading-zero identifiers are not strict semver and fail closed here too.
+  for (const unparseable of ["", "latest", "1.x", "v1.0.0", "1.0", "01.2.3", "1.00.0", "1.0.00"])
+    expect({ version: unparseable, below: isBelowInstallFloor(unparseable) }).toEqual({ version: unparseable, below: true });
 });
 
 test("the registry answer is read as a version string or an object, and nothing else", () => {
@@ -167,4 +169,25 @@ test("the CLI carries exit 6 and 0 through, and installs nothing on the refusal"
   const good = deps({ latest: { [TASKS]: { version: "1.0.0" } } });
   expect(main(["add", "tasks"], ok, launcher as never, good)).toBe(0);
   expect(good.runs).toHaveLength(1);
+});
+
+test("opum add's refusal text is pinned byte for byte (OCORE-51 N4)", () => {
+  const below = io();
+  addModule("tasks", below, deps({ latest: { [TASKS]: { version: "0.0.0" } } }));
+  expect(below.state.err).toBe(
+    `opum: refusing to install ${TASKS}@0.0.0: it is below 1.0.0, so it is not a release (0.0.0 is only the name reservation). Instead, install the pair-mate first, or wait for a 1.x release. Nothing was installed.\n`,
+  );
+
+  const deprecated = io();
+  addModule("tasks", deprecated, deps({ latest: { [TASKS]: { version: "1.2.3", deprecated: true } } }));
+  expect(deprecated.state.err).toBe(
+    `opum: refusing to install ${TASKS}@1.2.3: the registry marks it deprecated. Instead, install the pair-mate first, or wait for a 1.x release. Nothing was installed.\n`,
+  );
+
+  // The mate path names the mate in the fix.
+  const mate = io();
+  addModule("tasks", mate, deps({ installed: { "@opum-ai/context": "0.5.0" } }));
+  expect(mate.state.err).toBe(
+    `opum: refusing to install ${TASKS}@0.5.0: it is below 1.0.0, so it is not a release (0.0.0 is only the name reservation). Instead, update context to a 1.x release, or wait for one. Nothing was installed.\n`,
+  );
 });
