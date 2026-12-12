@@ -10,6 +10,10 @@ export interface CandidateStagingInput {
 }
 export function sha512Integrity(bytes: Uint8Array | string): string;
 export function candidateStagingProblems(receipt: unknown, input?: CandidateStagingInput): string[];
+export function candidateRunProblems(
+  run: unknown,
+  input?: { repository?: unknown; receipt?: unknown },
+): string[];
 export function reachableProblems(
   sha: unknown,
   ref: unknown,

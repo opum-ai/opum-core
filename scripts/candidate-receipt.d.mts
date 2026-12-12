@@ -13,6 +13,7 @@ export interface CandidateReceipt {
   run_attempt: number;
   ref: string;
   sha: string;
+  rc: number;
   tarballs: CandidateTarball[];
 }
 export function sha512Integrity(bytes: Uint8Array | string): string;
@@ -31,4 +32,5 @@ export function buildCandidateReceipt(input: {
   tarball?: unknown;
   integrity?: unknown;
   attestationId?: unknown;
+  rc?: unknown;
 }): CandidateReceipt;

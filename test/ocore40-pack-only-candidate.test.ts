@@ -45,6 +45,7 @@ function goodInput(over: Record<string, unknown> = {}) {
     repository: "opum-ai/opum-core",
     workflowRef: "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
     attestationId: "1234567",
+    rc: "1",
     runId: "4242",
     runAttempt: "1",
     ref: "refs/heads/release/1.0.0-rc.1",
@@ -66,13 +67,14 @@ test("the integrity is npm's dist.integrity form and is computed from the bytes"
 test("the receipt has exactly the contract's keys and carries the recomputed integrity", () => {
   const input = goodInput();
   const receipt = buildCandidateReceipt(input);
-  expect(Object.keys(receipt)).toEqual(["repository", "workflow", "run_id", "run_attempt", "ref", "sha", "tarballs"]);
+  expect(Object.keys(receipt)).toEqual(["repository", "workflow", "run_id", "run_attempt", "ref", "sha", "rc", "tarballs"]);
   expect(receipt.repository).toBe("opum-ai/opum-core");
   expect(receipt.workflow).toBe(".github/workflows/release.yml");
   expect(receipt.run_id).toBe(4242);
   expect(receipt.run_attempt).toBe(1);
   expect(receipt.ref).toBe("refs/heads/release/1.0.0-rc.1");
   expect(receipt.sha).toBe(SHA);
+  expect(receipt.rc).toBe(1);
   expect(receipt.tarballs).toEqual([{ name: NAME, version: VERSION, filename: "opum-ai-core-1.0.0-rc.1.tgz", integrity: input.integrity, attestation_id: "1234567" }]);
   // A JSON round trip keeps the shape a consumer reads.
   expect(JSON.parse(JSON.stringify(receipt))).toEqual(receipt);
@@ -105,6 +107,10 @@ test("every malformed receipt input refuses, beside the clean case", () => {
     ["an empty integrity", { integrity: "" }, /integrity/],
     ["an empty attestation id", { attestationId: "" }, /attestation_id/],
     ["a malformed attestation id", { attestationId: "a b" }, /attestation_id/],
+    ["a missing rc", { rc: "" }, /rc/],
+    ["rc zero", { rc: "0" }, /rc/],
+    ["rc leading zero", { rc: "01" }, /rc/],
+    ["rc text", { rc: "x" }, /rc/],
   ];
   for (const [label, change, re] of bad) {
     expect(() => buildCandidateReceipt(goodInput(change)), label).toThrow(re);
@@ -128,7 +134,7 @@ test("the CLI writes the receipt, and refuses a digest mismatch without writing 
     "--workflow-ref", "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
     "--run-id", "4242", "--run-attempt", "1",
     "--ref", "refs/heads/release/1.0.0-rc.1", "--sha", SHA,
-    "--name", NAME, "--version", VERSION, "--tarball", file, "--attestation-id", "1234567",
+    "--name", NAME, "--version", VERSION, "--tarball", file, "--attestation-id", "1234567", "--rc", "1",
   ];
   const run = (...extra: string[]) =>
     spawnSync(process.execPath, [join(root, "scripts/candidate-receipt.mjs"), ...args, ...extra], { encoding: "utf8" });

@@ -55,6 +55,8 @@ const CANDIDATE_VERSION = /^1\.0\.0(-rc\.[1-9][0-9]*)?$/;
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
 /** A GitHub attestation id, recorded as an opaque string (numeric today, never parsed). */
 const ATTESTATION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
+/** The candidate label N (B2): a positive integer carried IN the receipt, identical across the fleet's receipts. */
+const RC = /^[1-9][0-9]*$/;
 
 /** `sha512-<base64>` exactly as npm writes dist.integrity. */
 export function sha512Integrity(bytes) {
@@ -127,6 +129,8 @@ export function buildCandidateReceipt(input) {
   if (!INTEGRITY.test(integrity)) fail(`integrity ${JSON.stringify(integrity)} is not sha512-<base64>`);
   const attestationId = string(input.attestationId, "attestation_id");
   if (!ATTESTATION_ID.test(attestationId)) fail(`attestation_id ${JSON.stringify(attestationId)} is not a GitHub attestation id`);
+  const rc = string(input.rc, "rc");
+  if (!RC.test(rc) || !Number.isSafeInteger(Number(rc))) fail(`rc ${JSON.stringify(rc)} is not a positive integer (the candidate label N)`);
   let bytes;
   try {
     bytes = readFileSync(tarball);
@@ -144,6 +148,7 @@ export function buildCandidateReceipt(input) {
     run_attempt: Number(runAttempt),
     ref,
     sha,
+    rc: Number(rc),
     tarballs: [{ name, version, filename, integrity: computed, attestation_id: attestationId }],
   };
 }
@@ -167,9 +172,10 @@ function main(argv) {
       tarball: flag("tarball"),
       integrity: flag("integrity"),
       attestationId: flag("attestation-id"),
+      rc: flag("rc"),
     });
     if (out === undefined || out === "") {
-      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0|1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --attestation-id <id> --out <file>");
+      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0|1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --attestation-id <id> --rc <n> --out <file>");
       return 2;
     }
     writeFileSync(out, `${JSON.stringify(receipt, null, 2)}\n`);

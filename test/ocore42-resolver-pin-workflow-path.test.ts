@@ -138,6 +138,7 @@ test("the receipt carries the file path, and the candidate step reads github.wor
     tarball: file,
     integrity: sha512Integrity(readFileSync(file)),
     attestationId: "12345",
+    rc: "1",
   });
   expect(receipt.workflow).toBe(".github/workflows/release.yml");
   // "Release" is the display name: it is refused, never recorded.
@@ -154,6 +155,7 @@ test("the receipt carries the file path, and the candidate step reads github.wor
       tarball: file,
       integrity: sha512Integrity(readFileSync(file)),
       attestationId: "12345",
+      rc: "1",
     }),
   ).toThrow(/workflow_ref/);
 

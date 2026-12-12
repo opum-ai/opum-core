@@ -26,7 +26,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const BRANCH = /^refs\/heads\/[^\s\x00-\x1f\x7f]+$/;
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const ATTESTATION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
-const RECEIPT_KEYS = ["repository", "workflow", "run_id", "run_attempt", "ref", "sha", "tarballs"];
+const RECEIPT_KEYS = ["repository", "workflow", "run_id", "run_attempt", "ref", "sha", "rc", "tarballs"];
 const TARBALL_KEYS = ["name", "version", "filename", "integrity", "attestation_id"];
 
 const str = (value) => (typeof value === "string" ? value : "");
@@ -48,6 +48,7 @@ export function releaseReceiptProblems(receipt, { spec, servedIntegrity } = {}) 
   if (!Number.isSafeInteger(receipt.run_attempt) || receipt.run_attempt < 1) problems.push(`the receipt's run_attempt ${JSON.stringify(receipt.run_attempt)} is not a positive integer`);
   if (!BRANCH.test(str(receipt.ref))) problems.push(`the receipt's ref ${JSON.stringify(receipt.ref)} is not a named branch ref (refs/heads/<name>)`);
   if (!SHA.test(str(receipt.sha))) problems.push(`the receipt's sha ${JSON.stringify(receipt.sha)} is not 40 lowercase hex characters`);
+  if (!Number.isSafeInteger(receipt.rc) || receipt.rc < 1) problems.push(`the receipt's rc ${JSON.stringify(receipt.rc)} is not a positive integer (the candidate label N)`);
   const tarballs = receipt.tarballs;
   if (!Array.isArray(tarballs) || tarballs.length !== 1) {
     problems.push(`the receipt carries ${Array.isArray(tarballs) ? tarballs.length : 0} tarballs, expected exactly 1`);

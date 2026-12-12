@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { buildCandidateReceipt, sha512Integrity } from "../scripts/candidate-receipt.mjs";
-import { candidateStagingProblems, reachableProblems } from "../scripts/verify-candidate.mjs";
+import { candidateRunProblems, candidateStagingProblems, reachableProblems } from "../scripts/verify-candidate.mjs";
 import { releaseReceiptProblems, verifyReleaseReceipt, RELEASE_WORKFLOW_PATH } from "../scripts/verify-release-receipt.mjs";
 import { PACKAGE_BODY, PROOF_RUN, workflowProblems } from "./release-workflow-scan";
 import { verifyWorkflowProblems } from "./release-verify-scan";
@@ -52,6 +52,7 @@ function receipt(over: Record<string, unknown> = {}, integrity = staged().integr
     run_attempt: 1,
     ref: "refs/heads/main",
     sha: S,
+    rc: 1,
     tarballs: [{ name: NAME, version: VERSION, filename: FILENAME, integrity, attestation_id: "12345" }],
     ...over,
   };
@@ -100,13 +101,44 @@ test("the stored bytes must hash to the receipt's integrity, and the directory m
   expect(candidateStagingProblems(rc, { ...input, version: "1.0.0-rc.1" }).join("\n")).toMatch(/only the qualifying 1\.0\.0 candidate/);
 });
 
-test("the candidate's commit must be reachable from main (or be main's head), and unreadable graph data refuses", () => {
-  expect(reachableProblems(S, "origin/main", () => ({ status: 0 }))).toEqual([]);
-  expect(reachableProblems(S, "origin/main", () => ({ status: 1 })).join("\n")).toMatch(/is not reachable from origin\/main/);
-  expect(reachableProblems(S, "origin/main", () => ({} as never)).join("\n")).toMatch(/is not reachable/);
-  expect(reachableProblems(S, "origin/main", () => { throw new Error("git missing"); }).join("\n")).toMatch(/could not check/);
+test("the candidate's own run record must be this repository's release.yml at S, or every mismatch refuses", () => {
+  const clean = {
+    id: 4242,
+    path: ".github/workflows/release.yml",
+    repository: { full_name: "opum-ai/opum-core" },
+    head_repository: { full_name: "opum-ai/opum-core" },
+    event: "workflow_dispatch",
+    status: "completed",
+    conclusion: "success",
+    head_sha: S,
+    head_branch: "main",
+    run_attempt: 1,
+  };
+  const receiptFixture = receipt();
+  expect(candidateRunProblems(clean, { repository: "opum-ai/opum-core", receipt: receiptFixture })).toEqual([]);
+  const bad: Array<[string, Record<string, unknown>, RegExp]> = [
+    ["another workflow file", { path: ".github/workflows/ci.yml" }, /workflow path/],
+    ["another repository", { repository: { full_name: "opum-ai/opum-tasks" } }, /belongs to/],
+    ["a fork head", { head_repository: { full_name: "evil/opum-core" } }, /head repository/],
+    ["a pull_request event", { event: "pull_request" }, /triggered by/],
+    ["a failed run", { conclusion: "failure" }, /completed\/success/],
+    ["an unfinished run", { status: "in_progress", conclusion: null }, /completed\/success/],
+    ["a different commit", { head_sha: M }, /head_sha/],
+    ["a different branch", { head_branch: "dev" }, /head_branch/],
+    ["another attempt", { run_attempt: 2 }, /attempt/],
+    ["no id", { id: 0 }, /id/],
+  ];
+  for (const [label, change, re] of bad) expect(candidateRunProblems({ ...clean, ...change }, { repository: "opum-ai/opum-core", receipt: receiptFixture }).join("\n"), label).toMatch(re);
+  for (const unreadable of [null, [], "x", 7]) expect(candidateRunProblems(unreadable, { repository: "opum-ai/opum-core", receipt: receiptFixture }).length).toBeGreaterThan(0);
+});
+
+test("the candidate's commit must be reachable from the release run's SHA, and unreadable graph data refuses", () => {
+  expect(reachableProblems(S, M, () => ({ status: 0 }))).toEqual([]);
+  expect(reachableProblems(S, M, () => ({ status: 1 })).join("\n")).toMatch(/is not reachable from/);
+  expect(reachableProblems(S, M, () => undefined as never).join("\n")).toMatch(/returned no result/);
+  expect(reachableProblems(S, M, () => { throw new Error("git missing"); }).join("\n")).toMatch(/could not check/);
   expect(reachableProblems(S, "", () => ({ status: 0 })).join("\n")).toMatch(/no reachability ref/);
-  expect(reachableProblems("short", "origin/main", () => ({ status: 0 })).join("\n")).toMatch(/40 lowercase hex/);
+  expect(reachableProblems("short", M, () => ({ status: 0 })).join("\n")).toMatch(/40 lowercase hex/);
 });
 
 test("the release-side receipt binds S to the published bytes and refuses an rc or a different integrity", () => {
@@ -169,10 +201,10 @@ test("every package-path, attestation and tag rule goes red when its line is mut
   const mutations: Array<[string, string, RegExp]> = [
     ["a build step left running on the candidate path", inJob("package", "candidate", (job) => job.replace("        if: inputs.candidate_run_id == ''\n        shell: bash\n        run: |\n          bun install", "        shell: bash\n        run: |\n          bun install")), /package step 7 keys|package step 7 if/],
     ["the candidate path's receipt check replaced by a copy", inJob("package", "candidate", (job) => job.replace("          node scripts/verify-candidate.mjs \\\n", "          cp candidate-dl/opum-ai-core-${VERSION}.tgz release-out/ #\n")), /not byte for byte/],
-    ["the ancestor check dropped", inJob("package", "candidate", (job) => job.replace("  --reachable-from origin/main \\\n", "")), /not byte for byte/],
-    ["the attestation verify removed", inJob("package", "candidate", (job) => job.replace(/      - name: Verify the stored bytes' signed attestation[\s\S]*?--deny-self-hosted-runners\n/, "")), /live steps|byte for byte/],
+    ["the ancestor check dropped", inJob("package", "candidate", (job) => job.replace("  --reachable-from \"$PROVEN\" \\\n", "")), /not byte for byte/],
+    ["the attestation verify removed", inJob("package", "candidate", (job) => job.replace(/      - name: Verify the stored bytes' signed attestation[\s\S]*?\n      - name: Upload the stored candidate's receipt/, "\n      - name: Upload the stored candidate's receipt")), /live steps|byte for byte/],
     ["the record step's exact-one-file check removed", inJob("package", "candidate", (job) => job.replace('          [ "$(find release-out -mindepth 1)" = "$tarball" ] || { echo "::error::release-out must hold exactly opum-ai-core-${VERSION}.tgz; refusing to upload extra or missing files"; exit 1; }\n', "")), /not byte for byte/],
-    ["the candidate's attest step removed", inJob("candidate", "plan", (job) => job.replace(/      - name: Attest the packed bytes[\s\S]*?subject-path: candidate-out\/\n/, "")), /live steps|candidate step/],
+    ["the candidate's attest step removed", inJob("candidate", "plan", (job) => job.replace(/      - name: Attest the packed bytes[\s\S]*?subject-path: candidate-out\/\*\.tgz\n/, "")), /live steps|candidate step/],
     ["the candidate's npm pin removed", inJob("candidate", "plan", (job) => job.replace("      - name: Install the exact npm pin the release packer uses (DEC-331, G2)\n        shell: bash\n        run: npm install -g npm@12.2.3 --ignore-scripts\n", "")), /live steps|candidate step/],
     ["the candidate's attestation widened to attestations only", inJob("candidate", "plan", (job) => job.replace("      id-token: write\n", "")), /permissions are not exactly/],
   ];
@@ -222,11 +254,28 @@ test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate'
     tarball,
     integrity: sha512Integrity(readFileSync(tarball)),
     attestationId: "12345",
+    rc: "1",
   });
   writeFileSync(receiptFile, JSON.stringify(r));
+  const runFile = join(dir, "run.json");
+  writeFileSync(
+    runFile,
+    JSON.stringify({
+      id: 4242,
+      path: ".github/workflows/release.yml",
+      repository: { full_name: "opum-ai/opum-core" },
+      head_repository: { full_name: "opum-ai/opum-core" },
+      event: "workflow_dispatch",
+      status: "completed",
+      conclusion: "success",
+      head_sha: sha,
+      head_branch: "main",
+      run_attempt: 1,
+    }),
+  );
   const out = join(dir, "release-out");
   const run = (...extra: string[]) =>
-    spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", M, "--version", VERSION, "--reachable-from", "HEAD", "--out", out], { cwd: dir, encoding: "utf8", ...extra });
+    spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--run-json", runFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", M, "--version", VERSION, "--reachable-from", "HEAD", "--out", out], { cwd: dir, encoding: "utf8", ...extra });
   const ok = run();
   expect(ok.status, ok.stderr).toBe(0);
   expect(String(ok.stdout)).toContain(`tarball_sha512=${r.tarballs[0]!.integrity}`);
@@ -234,7 +283,7 @@ test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate'
   // A second file beside the tarball refuses before anything is staged.
   writeFileSync(join(candidateDir, "SHA512.txt"), "x");
   const out2 = join(dir, "release-out-2");
-  const refused = spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", M, "--version", VERSION, "--reachable-from", "HEAD", "--out", out2], { cwd: dir, encoding: "utf8" });
+  const refused = spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--run-json", runFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", M, "--version", VERSION, "--reachable-from", "HEAD", "--out", out2], { cwd: dir, encoding: "utf8" });
   expect(refused.status).toBe(1);
   expect(refused.stderr).toContain("candidate directory holds");
 });

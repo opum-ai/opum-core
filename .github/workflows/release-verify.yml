@@ -98,8 +98,10 @@ jobs:
           VERSION: ${{ inputs.version }}
           PROVEN: ${{ steps.prove.outputs.proven_sha }}
         run: |
-          artifacts="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')"
-          if printf '%s\n' "$artifacts" | grep -qx 'release-candidate-receipt'; then
+          candidate_step="$(/usr/bin/jq -r '.jobs[] | select(.name == "package (at the proven SHA)") | .steps[] | select(.name == "Verify the stored candidate against its receipt and stage those bytes (no re-pack)") | .conclusion' jobs.json)"
+          if [ "$candidate_step" = "success" ]; then
+            artifacts="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[].name')"
+            printf '%s\n' "$artifacts" | grep -qx 'release-candidate-receipt' || { echo "::error::the staging run staged a stored candidate but its receipt artifact is gone; refusing to tag $PROVEN in its place"; exit 1; }
             artifact_id="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "release-candidate-receipt") | .id')"
             mkdir -p release-receipt
             gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > release-receipt.zip
@@ -109,7 +111,7 @@ jobs:
             echo "the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "tag_sha=$PROVEN" >> "$GITHUB_OUTPUT"
-            echo "the tag is at the staging run's commit $PROVEN (the run carries no stored candidate)" >> "$GITHUB_STEP_SUMMARY"
+            echo "the tag is at the staging run's commit $PROVEN (the run staged no stored candidate)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   finalize:
