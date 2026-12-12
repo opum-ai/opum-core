@@ -106,7 +106,9 @@ export const MINIMUM_INSTALL_VERSION = "1.0.0";
  */
 export function isBelowInstallFloor(version: string): boolean {
   const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(version);
-  if (match === null) return false; // only exact versions reach here; isExactVersion refused the rest
+  // Fail closed: a version this predicate cannot parse is not a version `opum add` may install.
+  // (isExactVersion has already refused it on every call path, so this is a belt on the export.)
+  if (match === null) return true;
   const major = Number(match[1]);
   if (major !== 1) return major < 1;
   const minor = Number(match[2]);
@@ -145,7 +147,11 @@ export function trimTrailingNewline(value: string): string {
   return value;
 }
 
-/** Refuse a version that is not exact: quote it so control characters are escaped. */
+/**
+ * Refuse a version that is not exact: quote it so control characters are escaped. This is the
+ * fail-closed exit 1 for an unreadable or malformed registry answer, OUTSIDE the ruling's exit-6
+ * set (DEC-317 (a12) item 3 names only a version below 1.0.0 and a deprecated one as exit 6).
+ */
 function refuseVersion(
   io: InstallerIo,
   packageName: string,
@@ -158,18 +164,25 @@ function refuseVersion(
   return 1;
 }
 
+/** The advice that names what the user can actually do, given where the resolved version came from. */
+function installFix(mateId: string | undefined): string {
+  return mateId === undefined
+    ? `install the pair-mate first, or wait for a 1.x release`
+    : `update ${mateId} to a 1.x release, or wait for one`;
+}
+
 /** Refuse a version below the 1.0.0 floor (DEC-317 (a12) item 3): exit 6, naming the version and the fix. */
-function refuseBelowFloor(io: InstallerIo, packageName: string, version: string): number {
+function refuseBelowFloor(io: InstallerIo, packageName: string, version: string, mateId?: string): number {
   io.stderr.write(
-    `opum: refusing to install ${packageName}@${version}: it is below ${MINIMUM_INSTALL_VERSION}, so it is not a release (the 0.0.0 is only the name reservation). Install the pair-mate first so its pair-locked ${MINIMUM_INSTALL_VERSION} version is used, or wait for a ${MINIMUM_INSTALL_VERSION} release. Nothing was installed.\n`,
+    `opum: refusing to install ${packageName}@${version}: it is below ${MINIMUM_INSTALL_VERSION}, so it is not a release (0.0.0 is only the name reservation). Instead, ${installFix(mateId)}. Nothing was installed.\n`,
   );
   return exitCodes.validationOrDrift;
 }
 
 /** Refuse a resolved version the registry marks deprecated (DEC-317 (a12) item 3). */
-function refuseDeprecated(io: InstallerIo, packageName: string, version: string): number {
+function refuseDeprecated(io: InstallerIo, packageName: string, version: string, mateId?: string): number {
   io.stderr.write(
-    `opum: refusing to install ${packageName}@${version}: the registry marks it deprecated. Install the pair-mate first so its pair-locked version is used, or wait for a current ${MINIMUM_INSTALL_VERSION}-or-later release. Nothing was installed.\n`,
+    `opum: refusing to install ${packageName}@${version}: the registry marks it deprecated. Instead, ${installFix(mateId)}. Nothing was installed.\n`,
   );
   return exitCodes.validationOrDrift;
 }
@@ -210,6 +223,8 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   const manager = deps.detect();
   let version: string | null = null;
   let deprecated = false;
+  // Where the resolved version came from: a mate's pair-locked version, or the registry latest.
+  let mateId: string | undefined;
   if (ADD_USES_PAIR_MATE_VERSION) {
     const mate = mateOf(module);
     if (mate !== undefined) {
@@ -230,6 +245,7 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
         }
         version = info.version;
         deprecated = info.deprecated;
+        mateId = mate.id;
       }
     }
   }
@@ -252,8 +268,10 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   // DEC-317 (a12) item 3, after resolution and BEFORE any install: the 0.0.0
   // stub (and every 0.x) is never installable, and neither is a deprecated
   // version. Both are the command contract's validation/drift refusal (6).
-  if (isBelowInstallFloor(version)) return refuseBelowFloor(io, module.packageName, version);
-  if (deprecated) return refuseDeprecated(io, module.packageName, version);
+  // DEC-317 (a12) item 3. An unreadable or malformed registry answer is the exit-1 refusal above,
+  // not exit 6: the ruling names only the floor and deprecation as exit 6.
+  if (isBelowInstallFloor(version)) return refuseBelowFloor(io, module.packageName, version, mateId);
+  if (deprecated) return refuseDeprecated(io, module.packageName, version, mateId);
 
   const spec = `${module.packageName}@${version}`;
   return report(deps.run(manager, installArgs(manager, [spec])), io);
@@ -441,9 +459,8 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
             : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
       const result = runManager(manager, args, env);
       if (result.status !== 0) return null;
-      // Strip only the trailing newline; anything else (spaces, extra text)
-      // stays and fails the JSON parse (or isExactVersion) rather than being
-      // silently accepted.
+      // Strip exactly one trailing newline (LF or CRLF). Any other whitespace
+      // or text survives and makes parseVersionInfo refuse, never accept.
       return parseVersionInfo(trimTrailingNewline(result.stdout));
     },
     installedVersion: (manager, packageName) => {

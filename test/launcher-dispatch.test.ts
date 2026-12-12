@@ -60,7 +60,7 @@ const NPM_STUB_JS = `"use strict";
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] === "root" && args[1] === "-g") { process.stdout.write((process.env.OPUM_PM_PREFIX || "") + "\\n"); process.exit(0); }
-if (args[0] === "view") { process.stdout.write((process.env.OPUM_PM_LATEST || "0.0.0") + "\\n"); process.exit(0); }
+if (args[0] === "view") { process.stdout.write(JSON.stringify({ version: process.env.OPUM_PM_LATEST || "1.0.0" }) + "\\n"); process.exit(0); }
 if (args[0] === "install" || args[0] === "add") { fs.writeFileSync(process.env.OPUM_PM_OUT, JSON.stringify({ argv: args, cwd: process.cwd() })); process.exit(0); }
 process.exit(0);
 `;

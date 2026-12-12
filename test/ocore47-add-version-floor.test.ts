@@ -66,6 +66,8 @@ test("the floor is 1.0.0 by semver comparison", () => {
     expect({ version: below, below: isBelowInstallFloor(below) }).toEqual({ version: below, below: true });
   for (const above of ["1.0.0", "1.0.0+build.5", "1.0.1", "1.2.3", "2.0.0", "10.0.0"])
     expect({ version: above, below: isBelowInstallFloor(above) }).toEqual({ version: above, below: false });
+  // Fail closed: an unparseable string is not below the floor by accident; it is refused.
+  for (const unparseable of ["", "latest", "1.x", "v1.0.0", "1.0"]) expect({ version: unparseable, below: isBelowInstallFloor(unparseable) }).toEqual({ version: unparseable, below: true });
 });
 
 test("the registry answer is read as a version string or an object, and nothing else", () => {
@@ -85,7 +87,7 @@ test("the 0.0.0 stub is refused with exit 6 before any install, and 1.0.0 still 
   expect(stub.runs).toEqual([]);
   expect(refused.state.err).toContain("0.0.0");
   expect(refused.state.err).toContain("below 1.0.0");
-  expect(refused.state.err).toContain("pair-mate");
+  expect(refused.state.err).toContain("install the pair-mate first");
   expect(refused.state.err).toContain("Nothing was installed");
 
   // Every other below-floor answer is refused the same way.
@@ -131,6 +133,8 @@ test("the pair-mate's exact version is still taken, and the floor and deprecatio
   expect(addModule("tasks", below, oldMate)).toBe(6);
   expect(oldMate.runs).toEqual([]);
   expect(below.state.err).toContain("0.5.0");
+  // The mate path's advice names the mate: it is installed, and it is the source of the version.
+  expect(below.state.err).toContain("update context to a 1.x release");
 
   // A mate's version the registry marks deprecated is refused.
   const dep = io();
