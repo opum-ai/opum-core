@@ -29,7 +29,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
 import { isMain } from "./is-main.mjs";
+import { bindCandidateManifest, candidateFilename, readCandidateTarball } from "./candidate-tarball.mjs";
 import { escapeCommand } from "./release-plan.mjs";
+
+// Kept as a re-export so verify-candidate.mjs and the tests can keep importing the
+// filename helper from this module; the implementation now lives beside the strict
+// reader whose binding it feeds.
+export { candidateFilename };
 
 const SHA = /^[0-9a-f]{40}$/;
 /**
@@ -70,11 +76,6 @@ const string = (value, name) => {
   if (typeof value !== "string" || value === "") fail(`${name} is empty or not a string`);
   return value;
 };
-
-/** The tarball filename `npm pack` gives `<scope>/<name>@<version>`. */
-export function candidateFilename(name, version) {
-  return `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
-}
 
 /**
  * Derive the workflow FILE PATH from GITHUB_WORKFLOW_REF (`<owner>/<repo>/<path>@<ref>`).
@@ -140,6 +141,12 @@ export function buildCandidateReceipt(input) {
   const computed = sha512Integrity(bytes);
   if (computed !== integrity)
     fail(`the tarball's ${computed} is not the integrity this run computed (${integrity}); the receipt and the uploaded bytes must agree`);
+  // OCORE-55: the receipt's identity comes from the packed manifest, not from the
+  // caller's flags. Read the tarball strictly and refuse any shape npm's own reader
+  // and this one could disagree about, then bind name, version and filename to what
+  // the tarball actually says.
+  const { manifest } = readCandidateTarball(bytes);
+  bindCandidateManifest(manifest, { name, version, filename });
 
   return {
     repository,
@@ -149,7 +156,7 @@ export function buildCandidateReceipt(input) {
     ref,
     sha,
     rc: Number(rc),
-    tarballs: [{ name, version, filename, integrity: computed, attestation_id: attestationId }],
+    tarballs: [{ name: manifest.name, version: manifest.version, filename, integrity: computed, attestation_id: attestationId }],
   };
 }
 
