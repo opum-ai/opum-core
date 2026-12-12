@@ -201,7 +201,8 @@ test("every package-path, attestation and tag rule goes red when its line is mut
   const mutations: Array<[string, string, RegExp]> = [
     ["a build step left running on the candidate path", inJob("package", "candidate", (job) => job.replace("        if: inputs.candidate_run_id == ''\n        shell: bash\n        run: |\n          bun install", "        shell: bash\n        run: |\n          bun install")), /package step 7 keys|package step 7 if/],
     ["the candidate path's receipt check replaced by a copy", inJob("package", "candidate", (job) => job.replace("          node scripts/verify-candidate.mjs \\\n", "          cp candidate-dl/opum-ai-core-${VERSION}.tgz release-out/ #\n")), /not byte for byte/],
-    ["the ancestor check dropped", inJob("package", "candidate", (job) => job.replace("  --reachable-from \"$PROVEN\" \\\n", "")), /not byte for byte/],
+    ["the S-in-M check dropped", inJob("package", "candidate", (job) => job.replace("  --reachable-from \"$PROVEN\" \\\n", "")), /not byte for byte/],
+    ["the M-on-main check dropped", inJob("package", "candidate", (job) => job.replace("  --head-reachable-from origin/main \\\n", "")), /not byte for byte/],
     ["the attestation verify removed", inJob("package", "candidate", (job) => job.replace(/      - name: Verify the stored bytes' signed attestation[\s\S]*?\n      - name: Upload the stored candidate's receipt/, "\n      - name: Upload the stored candidate's receipt")), /live steps|byte for byte/],
     ["the record step's exact-one-file check removed", inJob("package", "candidate", (job) => job.replace('          [ "$(find release-out -mindepth 1)" = "$tarball" ] || { echo "::error::release-out must hold exactly opum-ai-core-${VERSION}.tgz; refusing to upload extra or missing files"; exit 1; }\n', "")), /not byte for byte/],
     ["the candidate's attest step removed", inJob("candidate", "plan", (job) => job.replace(/      - name: Attest the packed bytes[\s\S]*?subject-path: candidate-out\/\*\.tgz\n/, "")), /live steps|candidate step/],
@@ -229,6 +230,13 @@ test("the package body pins both paths and every guard", () => {
   expect(guards).toContain("inputs.candidate_run_id == ''");
   expect(guards).toContain("inputs.candidate_run_id != ''");
   expect(PACKAGE_BODY.filter((want) => want.if === "inputs.candidate_run_id != ''").length).toBe(5);
+});
+
+test("a declared candidate whose receipt names another run is refused", () => {
+  const { integrity } = staged();
+  expect(releaseReceiptProblems(receipt({}, integrity), { spec: `@opum-ai/core@${VERSION}`, servedIntegrity: integrity, candidateRunId: "4242" })).toEqual([]);
+  expect(releaseReceiptProblems(receipt({}, integrity), { spec: `@opum-ai/core@${VERSION}`, servedIntegrity: integrity, candidateRunId: "999" }).join("\n")).toMatch(/not the declared candidate/);
+  expect(releaseReceiptProblems(receipt({}, integrity), { spec: `@opum-ai/core@${VERSION}`, servedIntegrity: integrity, candidateRunId: "0" }).join("\n")).toMatch(/declared candidate run id/);
 });
 
 test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate's commit", () => {
@@ -275,7 +283,7 @@ test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate'
   );
   const out = join(dir, "release-out");
   const run = (...extra: string[]) =>
-    spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--run-json", runFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", M, "--version", VERSION, "--reachable-from", "HEAD", "--out", out], { cwd: dir, encoding: "utf8", ...extra });
+    spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--run-json", runFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", sha, "--version", VERSION, "--reachable-from", "HEAD", "--head-reachable-from", "HEAD", "--out", out], { cwd: dir, encoding: "utf8", ...extra });
   const ok = run();
   expect(ok.status, ok.stderr).toBe(0);
   expect(String(ok.stdout)).toContain(`tarball_sha512=${r.tarballs[0]!.integrity}`);
@@ -283,7 +291,7 @@ test("the CLI stages the stored bytes in a checkout whose HEAD is the candidate'
   // A second file beside the tarball refuses before anything is staged.
   writeFileSync(join(candidateDir, "SHA512.txt"), "x");
   const out2 = join(dir, "release-out-2");
-  const refused = spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--run-json", runFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", M, "--version", VERSION, "--reachable-from", "HEAD", "--out", out2], { cwd: dir, encoding: "utf8" });
+  const refused = spawnSync(process.execPath, [join(root, "scripts/verify-candidate.mjs"), "--receipt", receiptFile, "--run-json", runFile, "--tarball", tarball, "--repository", "opum-ai/opum-core", "--run-id", "4242", "--sha", sha, "--version", VERSION, "--reachable-from", "HEAD", "--head-reachable-from", "HEAD", "--out", out2], { cwd: dir, encoding: "utf8" });
   expect(refused.status).toBe(1);
   expect(refused.stderr).toContain("candidate directory holds");
 });

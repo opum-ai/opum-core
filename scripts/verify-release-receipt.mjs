@@ -32,7 +32,7 @@ const TARBALL_KEYS = ["name", "version", "filename", "integrity", "attestation_i
 const str = (value) => (typeof value === "string" ? value : "");
 
 /** Every reason the receipt cannot name the tag's commit; empty means it can. */
-export function releaseReceiptProblems(receipt, { spec, servedIntegrity } = {}) {
+export function releaseReceiptProblems(receipt, { spec, servedIntegrity, candidateRunId } = {}) {
   if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt))
     return ["the candidate receipt is not an object; an unreadable receipt cannot name the tag's commit"];
   const problems = [];
@@ -45,6 +45,10 @@ export function releaseReceiptProblems(receipt, { spec, servedIntegrity } = {}) 
   if (receipt.repository !== RELEASE_REPOSITORY) problems.push(`the receipt belongs to ${JSON.stringify(receipt.repository)}, not ${RELEASE_REPOSITORY}`);
   if (receipt.workflow !== RELEASE_WORKFLOW_PATH) problems.push(`the receipt's workflow is ${JSON.stringify(receipt.workflow)}, not ${JSON.stringify(RELEASE_WORKFLOW_PATH)}`);
   if (!Number.isSafeInteger(receipt.run_id) || receipt.run_id < 1) problems.push(`the receipt's run_id ${JSON.stringify(receipt.run_id)} is not a positive integer`);
+  if (candidateRunId !== undefined) {
+    if (!/^[1-9][0-9]{0,17}$/.test(str(candidateRunId))) problems.push(`the declared candidate run id ${JSON.stringify(candidateRunId)} is not a plain positive integer`);
+    else if (receipt.run_id !== Number(candidateRunId)) problems.push(`the receipt is run ${JSON.stringify(receipt.run_id)}, not the declared candidate ${candidateRunId}`);
+  }
   if (!Number.isSafeInteger(receipt.run_attempt) || receipt.run_attempt < 1) problems.push(`the receipt's run_attempt ${JSON.stringify(receipt.run_attempt)} is not a positive integer`);
   if (!BRANCH.test(str(receipt.ref))) problems.push(`the receipt's ref ${JSON.stringify(receipt.ref)} is not a named branch ref (refs/heads/<name>)`);
   if (!SHA.test(str(receipt.sha))) problems.push(`the receipt's sha ${JSON.stringify(receipt.sha)} is not 40 lowercase hex characters`);
@@ -74,10 +78,10 @@ export function releaseReceiptProblems(receipt, { spec, servedIntegrity } = {}) 
 }
 
 /** Read the registry's served integrity for the spec, then judge the receipt against it. */
-export async function verifyReleaseReceipt({ receipt, spec, fetchJson = fetchRegistryJson }) {
+export async function verifyReleaseReceipt({ receipt, spec, candidateRunId, fetchJson = fetchRegistryJson }) {
   const read = await readSpec(spec, fetchJson);
   if (!read.ok) return { code: 1, problems: [`could not read the published ${RELEASE_PACKAGE} version: ${read.problem}`], servedIntegrity: undefined };
-  const problems = releaseReceiptProblems(receipt, { spec, servedIntegrity: read.integrity });
+  const problems = releaseReceiptProblems(receipt, { spec, servedIntegrity: read.integrity, candidateRunId });
   if (problems.length) return { code: 1, problems, servedIntegrity: read.integrity };
   return { code: 0, problems: [], servedIntegrity: read.integrity };
 }
@@ -87,10 +91,10 @@ async function main(argv) {
     const at = argv.indexOf(`--${name}`);
     return at === -1 ? undefined : argv[at + 1];
   };
-  const known = new Set(["--receipt", "--spec"]);
+  const known = new Set(["--receipt", "--spec", "--candidate-run-id"]);
   const stray = argv.filter((arg, index) => !known.has(arg) && !known.has(argv[index - 1] ?? ""));
-  if (stray.length || argv.length !== 4 || !flag("receipt") || !flag("spec")) {
-    console.error("usage: verify-release-receipt.mjs --receipt <file> --spec @opum-ai/core@1.0.0");
+  if (stray.length || argv.length !== 6 || !flag("receipt") || !flag("spec") || !flag("candidate-run-id")) {
+    console.error("usage: verify-release-receipt.mjs --receipt <file> --spec @opum-ai/core@1.0.0 --candidate-run-id <digits>");
     return 2;
   }
   let receipt;
@@ -100,7 +104,7 @@ async function main(argv) {
     console.error(`::error::${escapeCommand(`the candidate receipt is unreadable: ${error instanceof Error ? error.message : error}`)}`);
     return 1;
   }
-  const { code, problems } = await verifyReleaseReceipt({ receipt, spec: flag("spec") });
+  const { code, problems } = await verifyReleaseReceipt({ receipt, spec: flag("spec"), candidateRunId: flag("candidate-run-id") });
   if (code !== 0) {
     for (const problem of problems) console.error(`::error::${escapeCommand(problem)}`);
     return 1;

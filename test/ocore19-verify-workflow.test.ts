@@ -76,7 +76,7 @@ const mutations: Array<[string, string, RegExp]> = [
   ["a second checkout of dev before G3", text.replace("      - name: G3", "      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0\n        with:\n          ref: dev\n      - name: G3"), /expected exactly 5|not run,checkout/],
   ["|| true appended to the proof pipeline", text.replace("--repo \"$REPO\" | tee proof.txt", "--repo \"$REPO\" | tee proof.txt || true"), /proof step is not byte for byte/],
   ["the proof run with the token in its environment", text.replace("env -u GH_TOKEN node scripts/prove-staging-run.mjs", "node scripts/prove-staging-run.mjs"), /proof step is not byte for byte/],
-  ["step 0 env widened", text.replace("          VERSION: ${{ inputs.version }}\n        run: |\n          # %q", "          VERSION: ${{ inputs.version }}\n          X: y\n        run: |\n          # %q"), /first step env/],
+  ["step 0 env widened", text.replace("          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}\n        run: |\n          # %q", "          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}\n          X: y\n        run: |\n          # %q"), /first step env/],
   ["env on checkout", text.replace("          persist-credentials: false\n", "          persist-credentials: false\n        env:\n          GIT_CONFIG_COUNT: 1\n"), /verify step 1 has keys/],
   ["env on setup-node", text.replace("          node-version: 22\n", "          node-version: 22\n        env:\n          LD_PRELOAD: ./x.so\n"), /verify step 2 has keys/],
   ["an extra key on the proof step", text.replace("        id: prove\n        shell: bash\n", "        id: prove\n        shell: bash\n        working-directory: dl\n"), /verify step 3 has keys/],
@@ -104,13 +104,14 @@ function refusal(env: Record<string, string>) {
 }
 
 test("the first step refuses a ref but main, a malformed run id and a malformed version, and passes good values", () => {
-  const good = { REF: "refs/heads/main", RUN_ID: "123456789", VERSION: "1.0.0-rc.1" };
+  const good = { REF: "refs/heads/main", RUN_ID: "123456789", VERSION: "1.0.0-rc.1", CANDIDATE_RUN_ID: "" };
   expect(refusal(good).status).toBe(0);
   expect(refusal({ ...good, VERSION: "1.0.0" }).status).toBe(0);
   for (const bad of [
     { REF: "refs/heads/dev" }, { REF: "refs/tags/v1" }, { REF: "" },
     { RUN_ID: "" }, { RUN_ID: "0" }, { RUN_ID: "012" }, { RUN_ID: "12a" }, { RUN_ID: "1\n2" }, { RUN_ID: "9".repeat(19) },
     { VERSION: "" }, { VERSION: "1.0.0\nx" }, { VERSION: "1.0.0-rc.0" }, { VERSION: "2.0.0" },
+    { CANDIDATE_RUN_ID: "0" }, { CANDIDATE_RUN_ID: "12a" },
   ])
     expect(refusal({ ...good, ...bad }).status, JSON.stringify(bad)).toBe(1);
   const hostile = refusal({ ...good, VERSION: "x\n::error::forged" });
@@ -211,7 +212,13 @@ test("release.yml prints the exact dispatch after staging, from a non-credential
   expect(out.stdout).toContain(command);
   expect(readFileSync(summary, "utf8")).toContain(command);
   // The printed command names the inputs the workflow declares, and nothing else.
-  expect(Object.keys(doc.on.workflow_dispatch.inputs)).toEqual(["run_id", "version"]);
+  expect(Object.keys(doc.on.workflow_dispatch.inputs)).toEqual(["run_id", "version", "candidate_run_id"]);
+  // A release staged from a stored candidate prints the declaration, so verify tags the candidate's commit.
+  const withCandidate = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", next.steps[0].run], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.0", CANDIDATE_RUN_ID: "777", GITHUB_STEP_SUMMARY: join(tmp(), "summary.md") },
+  });
+  expect(withCandidate.stdout).toContain("-f candidate_run_id=777");
   // A secret in that job is refused by the release scanner.
   expect(workflowProblems(release.replace("          RUN_ID: ${{ github.run_id }}\n", "          RUN_ID: ${{ github.run_id }}\n          T: ${{ secrets.NPM_STAGE_TOKEN }}\n")).join("\n")).toMatch(/secret/);
 });

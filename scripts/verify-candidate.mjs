@@ -159,10 +159,10 @@ function main(argv) {
     const at = argv.indexOf(`--${name}`);
     return at === -1 ? undefined : argv[at + 1];
   };
-  const known = new Set(["--receipt", "--run-json", "--tarball", "--repository", "--run-id", "--sha", "--version", "--reachable-from", "--out"]);
+  const known = new Set(["--receipt", "--run-json", "--tarball", "--repository", "--run-id", "--sha", "--version", "--reachable-from", "--head-reachable-from", "--out"]);
   const stray = argv.filter((arg, index) => !known.has(arg) && !known.has(argv[index - 1] ?? ""));
-  if (stray.length || argv.length !== 18 || ["receipt", "run-json", "tarball", "repository", "run-id", "sha", "version", "reachable-from", "out"].some((name) => !flag(name))) {
-    console.error("usage: verify-candidate.mjs --receipt <file> --run-json <file> --tarball <file> --repository <owner/name> --run-id <digits> --sha <40-hex> --version <1.0.0> --reachable-from <ref> --out <dir>");
+  if (stray.length || argv.length !== 20 || ["receipt", "run-json", "tarball", "repository", "run-id", "sha", "version", "reachable-from", "head-reachable-from", "out"].some((name) => !flag(name))) {
+    console.error("usage: verify-candidate.mjs --receipt <file> --run-json <file> --tarball <file> --repository <owner/name> --run-id <digits> --sha <40-hex> --version <1.0.0> --reachable-from <the staging head M> --head-reachable-from <fresh origin/main> --out <dir>");
     return 2;
   }
   let receipt;
@@ -189,7 +189,9 @@ function main(argv) {
     version: flag("version"),
   });
   problems.push(...candidateRunProblems(run, { repository: flag("repository"), receipt }));
+  // (i) S is inside the staging head M (what ships), and (ii) M is on a fresh read of main.
   problems.push(...reachableProblems(receipt?.sha, flag("reachable-from")));
+  problems.push(...reachableProblems(sha, flag("head-reachable-from")).map((problem) => `the staging head: ${problem}`));
   if (problems.length) {
     for (const problem of problems) console.error(`::error::${escapeCommand(problem)}`);
     return 1;

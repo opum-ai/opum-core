@@ -5,10 +5,11 @@ export const RELEASE_WORKFLOW_PATH: string;
 export const QUALIFYING_VERSION: string;
 export function releaseReceiptProblems(
   receipt: unknown,
-  input?: { spec?: unknown; servedIntegrity?: unknown },
+  input?: { spec?: unknown; servedIntegrity?: unknown; candidateRunId?: unknown },
 ): string[];
 export function verifyReleaseReceipt(input: {
   receipt: unknown;
   spec?: unknown;
+  candidateRunId?: unknown;
   fetchJson?: (url: string) => Promise<unknown>;
 }): Promise<{ code: number; problems: string[]; servedIntegrity: string | undefined }>;

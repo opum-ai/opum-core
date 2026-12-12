@@ -5,7 +5,7 @@ import { VERIFY_USES, yamlKeyProblems } from "./workflow-scan-common";
 export { VERIFY_USES } from "./workflow-scan-common";
 
 /** The first step and the proof step's run text, byte for byte, like G3's: verify's green is the only gate in front of finalize's tag. */
-export const REFUSE_RUN = "# %q makes a value one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\nif [[ \"$REF\" != \"refs/heads/main\" ]]; then\n  echo \"::error::release-verify.yml must be dispatched from main, not $(safe \"$REF\")\"\n  exit 1\nfi\nif ! [[ $RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then\n  echo \"::error::run_id $(safe \"$RUN_ID\") is not a plain positive integer\"\n  exit 1\nfi\nif ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n  echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n  exit 1\nfi\n";
+export const REFUSE_RUN = "# %q makes a value one line, and a literal % would start an escape sequence.\nsafe() { local q; q=\"$(printf '%q' \"$1\")\"; printf '%s' \"${q//%/%25}\"; }\nif [[ \"$REF\" != \"refs/heads/main\" ]]; then\n  echo \"::error::release-verify.yml must be dispatched from main, not $(safe \"$REF\")\"\n  exit 1\nfi\nif ! [[ $RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then\n  echo \"::error::run_id $(safe \"$RUN_ID\") is not a plain positive integer\"\n  exit 1\nfi\nif ! [[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ ]]; then\n  echo \"::error::version $(safe \"$VERSION\") is not 1.0.0 or 1.0.0-rc.N\"\n  exit 1\nfi\nif [ -n \"$CANDIDATE_RUN_ID\" ] && ! [[ $CANDIDATE_RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then\n  echo \"::error::candidate_run_id $(safe \"$CANDIDATE_RUN_ID\") is not a plain positive integer\"\n  exit 1\nfi\n";
 export const PROVE_RUN = "gh api \"repos/$REPO/actions/runs/$RUN_ID\" > run.json\ngh api \"repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100\" > jobs.json\nenv -u GH_TOKEN node scripts/prove-staging-run.mjs --run-json run.json --jobs-json jobs.json --run-id \"$RUN_ID\" --repo \"$REPO\" | tee proof.txt\ngrep -E '^proven_sha=' proof.txt >> \"$GITHUB_OUTPUT\"\n";
 /** finalize's two run steps, byte for byte (OCORE-20b1, OCORE-43): the tag is created at the bound commit and its remote peel is asserted. */
 export const FINALIZE_CHECK_RUN = "[[ $PROVEN =~ ^[0-9a-f]{40}$ ]] || { echo \"::error::the verified run's tag_sha is empty or not 40 hex characters\"; exit 1; }\ntest \"$(git rev-parse HEAD)\" = \"$PROVEN\"\n";
@@ -16,13 +16,14 @@ export const FINALIZE_TAG_RUN = "[[ $VERSION =~ ^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$ 
  * published bytes; when it does not, the tag is at the verified staging run's SHA M. Pinned byte
  * for byte, so a missing verification or a tag at a guessed commit cannot stay green.
  */
-export const RECEIPT_RUN = "candidate_step=\"$(/usr/bin/jq -r '.jobs[] | select(.name == \"package (at the proven SHA)\") | .steps[] | select(.name == \"Verify the stored candidate against its receipt and stage those bytes (no re-pack)\") | .conclusion' jobs.json)\"\nif [ \"$candidate_step\" = \"success\" ]; then\n  artifacts=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[].name')\"\n  printf '%s\\n' \"$artifacts\" | grep -qx 'release-candidate-receipt' || { echo \"::error::the staging run staged a stored candidate but its receipt artifact is gone; refusing to tag $PROVEN in its place\"; exit 1; }\n  artifact_id=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[] | select(.name == \"release-candidate-receipt\") | .id')\"\n  mkdir -p release-receipt\n  gh api \"repos/$REPO/actions/artifacts/$artifact_id/zip\" > release-receipt.zip\n  unzip -q release-receipt.zip -d release-receipt\n  tag_sha=\"$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec \"@opum-ai/core@$VERSION\" | grep -E '^tag_sha=' | cut -d= -f2)\"\n  echo \"tag_sha=$tag_sha\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN\" >> \"$GITHUB_STEP_SUMMARY\"\nelse\n  echo \"tag_sha=$PROVEN\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the staging run's commit $PROVEN (the run staged no stored candidate)\" >> \"$GITHUB_STEP_SUMMARY\"\nfi\n";
+export const RECEIPT_RUN = "if [ -n \"$CANDIDATE_RUN_ID\" ]; then\n  artifacts=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[].name')\"\n  printf '%s\\n' \"$artifacts\" | grep -qx 'release-candidate-receipt' || { echo \"::error::the staging run staged a stored candidate but its receipt artifact is gone; refusing to tag $PROVEN in its place\"; exit 1; }\n  artifact_id=\"$(gh api \"repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100\" --jq '.artifacts[] | select(.name == \"release-candidate-receipt\") | .id')\"\n  mkdir -p release-receipt\n  gh api \"repos/$REPO/actions/artifacts/$artifact_id/zip\" > release-receipt.zip\n  unzip -q release-receipt.zip -d release-receipt\n  tag_sha=\"$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec \"@opum-ai/core@$VERSION\" --candidate-run-id \"$CANDIDATE_RUN_ID\" | grep -E '^tag_sha=' | cut -d= -f2)\"\n  echo \"tag_sha=$tag_sha\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN\" >> \"$GITHUB_STEP_SUMMARY\"\nelse\n  echo \"tag_sha=$PROVEN\" >> \"$GITHUB_OUTPUT\"\n  echo \"the tag is at the staging run's commit $PROVEN (no candidate was declared for the staging run)\" >> \"$GITHUB_STEP_SUMMARY\"\nfi\n";
 export const RECEIPT_ENV = {
   GH_TOKEN: "${{ github.token }}",
   REPO: "${{ github.repository }}",
   RUN_ID: "${{ inputs.run_id }}",
   VERSION: "${{ inputs.version }}",
   PROVEN: "${{ steps.prove.outputs.proven_sha }}",
+  CANDIDATE_RUN_ID: "${{ inputs.candidate_run_id }}",
 };
 export const JOB_KEYS = ["name", "needs", "runs-on", "timeout-minutes", "permissions", "outputs", "steps"];
 const STEP_KEYS = ["name", "id", "uses", "with", "shell", "env", "run"];
@@ -60,9 +61,13 @@ export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["
   if (JSON.stringify(doc.permissions) !== '{"contents":"read"}') problems.push("workflow-level permissions are not exactly contents: read");
   if (Object.keys(doc.on ?? {}).join() !== "workflow_dispatch") problems.push("trigger is not workflow_dispatch only");
   const inputs = doc.on?.workflow_dispatch?.inputs ?? {};
-  if (Object.keys(inputs).join() !== "run_id,version") problems.push("the dispatch inputs are not exactly run_id and version");
-  for (const [name, input] of Object.entries<any>(inputs))
+  if (Object.keys(inputs).join() !== "run_id,version,candidate_run_id") problems.push("the dispatch inputs are not exactly run_id, version and candidate_run_id");
+  for (const name of ["run_id", "version"]) {
+    const input = inputs[name];
     if (input?.type !== "string" || input?.required !== true) problems.push(`input ${name} is not a required string`);
+  }
+  // OCORE-43 B4: the candidate declaration is optional, and only the operator's dispatch sets it.
+  if (inputs.candidate_run_id?.type !== "string" || inputs.candidate_run_id?.default !== "") problems.push("input candidate_run_id is not an optional string defaulting to empty");
 
   const jobs: Record<string, any> = doc.jobs ?? {};
   if (Object.keys(jobs).sort().join() !== [...expectedJobs].sort().join()) problems.push(`the job names are [${Object.keys(jobs).join(", ")}], not exactly [${expectedJobs.join(", ")}]`);
@@ -101,15 +106,16 @@ export function verifyWorkflowProblems(source: string, { jobs: expectedJobs = ["
   const refuse = runOf(steps[0]);
   if (!(refuse.includes('"$REF" != "refs/heads/main"') && steps[0]?.env?.REF === "${{ github.ref }}")) problems.push("the main refusal is not the verify job's first step");
   if (!refuse.includes(`[[ $RUN_ID =~ ${RUN_ID_RE} ]]`)) problems.push("the run_id grammar is not checked in the first step");
+  if (!refuse.includes(`[[ $CANDIDATE_RUN_ID =~ ${RUN_ID_RE} ]]`)) problems.push("the candidate_run_id grammar is not checked in the first step");
   if (!refuse.includes(`[[ $VERSION =~ ${VERSION_RE} ]]`)) problems.push("the version grammar is not checked in the first step");
-  if (JSON.stringify(Object.keys(steps[0]?.env ?? {})) !== '["REF","RUN_ID","VERSION"]') problems.push("the first step env keys are not exactly REF, RUN_ID and VERSION");
+  if (JSON.stringify(Object.keys(steps[0]?.env ?? {})) !== '["REF","RUN_ID","VERSION","CANDIDATE_RUN_ID"]') problems.push("the first step env keys are not exactly REF, RUN_ID, VERSION and CANDIDATE_RUN_ID");
   if (!/actions\/checkout/.test(steps[1]?.uses ?? "") || steps[1]?.with?.["persist-credentials"] !== false) problems.push("the checkout does not follow the refusal with persist-credentials: false");
   // Exactly six steps, in order, each pinned: nothing can be inserted, swapped or softened.
   if (steps.length !== 6) problems.push(`the verify job has ${steps.length} steps, expected exactly 6`);
   const kinds = steps.map((step) => (step.uses ? String(step.uses).split("@")[0] : "run")).join();
   if (kinds !== "run,actions/checkout,actions/setup-node,run,run,run") problems.push(`the verify steps are [${kinds}], not run,checkout,setup-node,run,run,run`);
   if (refuse !== REFUSE_RUN) problems.push("the first step is not byte for byte its pinned text");
-  if (JSON.stringify(steps[0]?.env) !== '{"REF":"${{ github.ref }}","RUN_ID":"${{ inputs.run_id }}","VERSION":"${{ inputs.version }}"}') problems.push("the first step env is not exactly github.ref, inputs.run_id and inputs.version");
+  if (JSON.stringify(steps[0]?.env) !== '{"REF":"${{ github.ref }}","RUN_ID":"${{ inputs.run_id }}","VERSION":"${{ inputs.version }}","CANDIDATE_RUN_ID":"${{ inputs.candidate_run_id }}"}') problems.push("the first step env is not exactly github.ref, inputs.run_id, inputs.version and inputs.candidate_run_id");
   if (JSON.stringify(steps[1]?.with) !== '{"persist-credentials":false}') problems.push("the checkout `with` is not exactly persist-credentials: false (no ref, repository or token)");
   if (JSON.stringify(steps[2]?.with) !== '{"node-version":22}') problems.push("the setup-node `with` is not exactly node-version: 22");
   const prove = steps.findIndex((s) => runOf(s).includes("prove-staging-run.mjs"));
