@@ -438,9 +438,10 @@ export function verifyPackedBin(packageDir, version) {
 /**
  * OCORE-56 AC1: the strict candidate-tarball reader must accept the tarball
  * `npm pack` produced from the REAL built tree, and see exactly the files `tar`
- * extracted from it. A pax, directory or long-name shape in real output, or a
- * reader/npm disagreement about a path, refuses here — per PR, before candidate
- * time — rather than only over a synthesised `dist/` fixture.
+ * extracted from it, at the sizes it wrote. A pax, directory or long-name shape
+ * in real output, or a reader/npm disagreement about a path or a size, refuses
+ * here — per PR, before candidate time — rather than only over a synthesised
+ * `dist/` fixture.
  */
 export function verifyPackedTarball(tarball, packageDir) {
   const { manifest, entries } = readCandidateTarball(readFileSync(tarball));
@@ -450,11 +451,19 @@ export function verifyPackedTarball(tarball, packageDir) {
       `the strict reader read ${manifest.name}@${manifest.version} from the packed tarball, but the extracted manifest is ${extracted.name}@${extracted.version}`,
     );
   const readerPaths = entries.map((entry) => entry.name).sort();
-  const extractedPaths = filesUnder(packageDir)
+  const extractedFiles = filesUnder(packageDir);
+  const extractedPaths = extractedFiles
     .map((file) => `package/${relative(packageDir, file).split(sep).join("/")}`)
     .sort();
   if (readerPaths.length !== extractedPaths.length || readerPaths.some((path, index) => path !== extractedPaths[index]))
     throw new Error(`the strict reader sees [${readerPaths}], but tar extracted [${extractedPaths}]`);
+  const readerSizes = new Map(entries.map((entry) => [entry.name, entry.size]));
+  for (const file of extractedFiles) {
+    const path = `package/${relative(packageDir, file).split(sep).join("/")}`;
+    const actual = statSync(file).size;
+    if (readerSizes.get(path) !== actual)
+      throw new Error(`the strict reader reads ${readerSizes.get(path)} bytes for ${path}, but tar extracted ${actual} bytes`);
+  }
   return entries.length;
 }
 

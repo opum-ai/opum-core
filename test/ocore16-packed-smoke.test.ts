@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -159,12 +159,26 @@ test("the strict reader must agree with the packed tarball and the tree tar extr
   writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name: "@opum-ai/core", version: "2.0.0" }));
   expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("extracted manifest");
   writeFileSync(join(packageDir, "package.json"), manifest);
+  // A size disagreement between the reader's header and the extracted file is a refusal too.
+  writeFileSync(join(packageDir, "index.js"), "module.exports = 12345;\n");
+  expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("bytes");
+  writeFileSync(join(packageDir, "index.js"), "module.exports = 1;\n");
   // A file the reader does not see is a disagreement with tar, not a pass.
   writeFileSync(join(packageDir, "extra.js"), "x");
   expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("but tar extracted");
   // Bytes that are not a tarball at all refuse rather than pass on a zero-entry read.
   writeFileSync(tarball, "not a tarball");
   expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("not gzip");
+});
+
+test("the smoke gate's main() runs verifyPackedTarball on the packed tarball", () => {
+  const source = readFileSync(join(root, "scripts/smoke-packed.mjs"), "utf8");
+  const start = source.indexOf("async function main()");
+  const end = source.indexOf("\n}\n", start);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const mainBody = source.slice(start, end);
+  expect(mainBody).toMatch(/verifyPackedTarball\(join\(out, entry\.filename\), packageDir\)/);
 });
 
 test("the manifest check refuses a wrong license, repository, files list or bin", async () => {

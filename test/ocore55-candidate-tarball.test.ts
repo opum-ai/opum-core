@@ -43,8 +43,8 @@ const TAR_VERSION = "7.5.22";
 const REAL_NODE = spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
 /** The host's Node version, printed for the record; NOT asserted exactly (CI runs a different Node). */
 const NODE_VERSION = spawnSync(REAL_NODE, ["-p", "process.version"], { encoding: "utf8" }).stdout.trim();
-/** The binary `command -v node` resolves to; `process.execPath` reports the resolved path. */
-const NODE_REAL = realpathSync(REAL_NODE);
+/** The resolved node's OWN reported process.execPath, realpathed; the oracle's execReal must equal it. */
+const NODE_REAL = realpathSync(spawnSync(REAL_NODE, ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim());
 /** The oracle's Node floor: package.json engines is >=22 and CI's runner pins node 22. */
 const NODE_MAJOR_FLOOR = 22;
 
@@ -73,16 +73,21 @@ const longPrefixArchive = () => packed(manifestEntry(), tarEntry({ name: "long.j
 /** Exactly 100 characters: the name field has no NUL at all. */
 const NAME_100 = "package/" + "b".repeat(92);
 const name100Archive = () => packed(manifestEntry(), tarEntry({ name: NAME_100 }, Buffer.from("x")), endBlocks());
-/** mode and mtime as all-NUL fields, which a real `npm pack` emits and node-tar tolerates. */
+/**
+ * mode and mtime as all-NUL fields, which node-tar decodes to undefined and
+ * tolerates. A real `npm pack` fills both (mode 000644, mtime octal digits), so
+ * this is a wider accepted header shape, not one npm emits.
+ */
 const allNulMetaArchive = () =>
   packed(manifestEntry(), tarEntry({ name: "package/nul-meta.js", modeRaw: "\0".repeat(8), mtimeRaw: "\0".repeat(12) }, Buffer.from("x")), endBlocks());
 /**
  * Addendum 3: byte 475 is 0 (the prefix field is 130 bytes wide), and the prefix is
  * "package" + NUL + "\n/sub". A reader that trims at the first NUL sees the manifest
- * "package/package.json"; node-tar's decString keeps the bytes after the NUL up to the
- * first newline, so it reads "package\n/sub/package.json", which npm strips to
- * "sub/package.json". The string-tail guard must refuse it, and dropping that guard
- * accepts a manifest npm would not extract.
+ * "package/package.json"; node-tar's decString drops only the NUL itself (its `.*`
+ * does not cross the newline), so the path keeps "\n/sub" and the remaining NUL
+ * bytes of the prefix field, and node-tar sees no package/package.json at all. The
+ * string-tail guard must refuse it, and dropping that guard accepts a manifest npm
+ * would not extract.
  */
 const crosslineManifestArchive = () => packed(tarEntry({ name: "package.json", prefixRaw: "package\0\n/sub" }, MANIFEST()), endBlocks());
 
@@ -117,8 +122,9 @@ const HIDDEN_CASES: ReaderCase[] = [
   { label: "hidden-size-nbsp", guard: "number-digits", bytes: hiddenTarball({ sizeRaw: "  " + "0000001750" }), reason: /has no octal digit/ },
   { label: "hidden-checksum-nbsp", guard: "number-digits", bytes: hiddenTarball({ checksumStyle: "nbsp" }), reason: /has no octal digit/ },
   // The sixth shape: a type-0 entry whose name ends in '/'. node-tar re-types it as a
-  // size-0 directory (header.js:87-93), so it reads none of the body and parses that
-  // body as the next header. The empty-segment guard refuses it, and this proves it.
+  // size-0 directory (node-tar 7.5.22 in npm 12.2.3 header.js:123-133), so it reads
+  // none of the body and parses that body as the next header. The empty-segment guard
+  // refuses it, and this proves it.
   { label: "hidden-name-trailing-slash", guard: "empty-segment", bytes: hiddenTarball({ name: "package/outer/" }), reason: /empty path segment/ },
   // One high-bit case per numeric field, each carrying a hidden manifest, so deleting
   // that field's own canonicalNumber call (field-uid, field-devmaj, ...) is a bypass the
@@ -165,6 +171,10 @@ const READER_CASES: ReaderCase[] = [
   // Two identical manifest entries are also a case-insensitive duplicate, and the N1 guard fires
   // first; either way the archive is refused rather than letting npm's last-one-wins pick one.
   { label: "two-package-json", guard: "duplicate-name", bytes: packed(manifestEntry(), manifestEntry(), endBlocks()), reason: /duplicates another entry case-insensitively/ },
+  // A file name that is also a directory prefix of another entry: one path cannot be
+  // both a file and a directory, so both entry orders are refused.
+  { label: "file-then-directory", guard: "directory-prefix", bytes: packed(manifestEntry(), fileEntry("package/a"), tarEntry({ name: "package/a/b" }, Buffer.from("x")), endBlocks()), reason: /directory prefix/ },
+  { label: "directory-then-file", guard: "directory-prefix", bytes: packed(manifestEntry(), tarEntry({ name: "package/a/b" }, Buffer.from("x")), fileEntry("package/a"), endBlocks()), reason: /directory prefix/ },
   { label: "zero-package-json", guard: "one-manifest", bytes: packed(fileEntry(), endBlocks()), reason: /holds 0 package\/package\.json entries/ },
   { label: "one-zero-block", guard: "two-end-blocks", bytes: packed(manifestEntry(), fileEntry(), zeroBlock()), reason: /ends with 1 zero block/ },
   { label: "truncated", guard: "truncated", bytes: packed(manifestEntry(), tarHeader({ name: "package/big.js", size: 4096 }), endBlocks()), reason: /runs past the end of the archive/ },
@@ -205,7 +215,15 @@ test("the widened ACCEPTED fixtures carry the exact bytes they claim", () => {
   expect(tarHeader({ name: "long.js", prefix: LONG_PREFIX })[475]).not.toBe(0);
   expect(NAME_100.length).toBe(100);
   expect(tarHeader({ name: NAME_100 }).subarray(0, 100).indexOf(0)).toBe(-1);
-  expect(tarHeader({ modeRaw: "\0".repeat(8), mtimeRaw: "\0".repeat(12) }).subarray(100, 108).every((byte) => byte === 0)).toBe(true);
+  const allNulMeta = tarHeader({ modeRaw: "\0".repeat(8), mtimeRaw: "\0".repeat(12) });
+  expect(allNulMeta.subarray(100, 108).every((byte) => byte === 0)).toBe(true);
+  expect(allNulMeta.subarray(136, 148).every((byte) => byte === 0)).toBe(true);
+});
+
+test("a gzip tarball that expands past the decompression limit is refused", () => {
+  // 64 MiB of zeros compresses to ~65 KB; the limit must stop it rather than allocate the bomb.
+  const bomb = gzipSync(Buffer.alloc(64 * 1024 * 1024 + 512));
+  expect(() => readCandidateTarball(bomb)).toThrow(/not gzip or expands past/);
 });
 
 test("the binding accepts a matching manifest and refuses each mismatch", () => {
@@ -357,7 +375,13 @@ test("a real npm pack --ignore-scripts tarball of @opum-ai/core is accepted and 
 // --- the node-tar ORACLE: what npm's reader actually sees --------------------------------------
 
 let npmRoot: string | null = null;
-/** Fetch and extract the release path's pinned npm 12.2.3, whose bundled tar is 7.5.22. */
+/**
+ * Fetch and extract the release path's pinned npm 12.2.3, whose bundled tar is
+ * 7.5.22. node-tar and its dependencies execute as code in the bun test (candidate)
+ * job, whose env holds id-token: write; that is no added trust over npm 12.2.3,
+ * which already runs with that env in the same job. `oracle` spawns node-tar with
+ * a minimal env (PATH and a private HOME).
+ */
 async function ensureNpmRoot(): Promise<string> {
   if (npmRoot) return npmRoot;
   const res = await fetch(`https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz`);
@@ -404,10 +428,11 @@ type OracleResult = {
 
 /**
  * Addendum 3: under `bun test` the TEST's process.version is Bun's emulated value,
- * so the oracle proves its own host: it must be the exact Node binary the test
- * resolved and spawned (execReal), must not be Bun, must clear the >=22 floor, and
- * must load the pinned node-tar. The full version is printed, not pinned: CI's node
- * is a different build from this host's, and an exact assertion would be a host fact.
+ * so the oracle proves its own host: its execReal must equal the realpath of the
+ * resolved node's OWN process.execPath, it must not be Bun, it must clear the >=22
+ * floor, and it must load the pinned node-tar. The full version is printed, not
+ * pinned: CI's node is a different build from this host's, and an exact assertion
+ * would be a host fact.
  */
 function expectRealNodeOracle(seen: OracleResult, label: string): void {
   expect(seen.execReal, `${label}: the oracle must be the Node binary the test resolved`).toBe(NODE_REAL);
@@ -422,7 +447,7 @@ function oracle(bytes: Buffer, installed: string, strict: boolean): OracleResult
   const dir = tmp();
   const file = join(dir, "x.tgz");
   writeFileSync(file, bytes);
-  const run = spawnSync(REAL_NODE, ["-e", ORACLE_PROBE, "--", file, installed, strict ? "strict" : "lenient"], { encoding: "utf8", env: { ...process.env, HOME: dir } });
+  const run = spawnSync(REAL_NODE, ["-e", ORACLE_PROBE, "--", file, installed, strict ? "strict" : "lenient"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: dir } });
   const last = (run.stdout || "").trim().split("\n").pop() ?? "";
   try {
     return JSON.parse(last) as OracleResult;
@@ -501,7 +526,7 @@ async function mutant(guard: string): Promise<Record<string, (a: any, b?: any) =
   return import(pathToFileURL(file).href);
 }
 
-type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[] };
+type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[]; bypass: string[] };
 
 /**
  * WHAT A MUTATION PROVES, AND WHAT IT DOES NOT (OCORE-56 AC5, addendum 2).
@@ -515,21 +540,23 @@ type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[]
  * guard is dropped; only `hidden-linkname` is a true bypass at that layer. The
  * per-field call mutations below (`field-mode` ... `field-ctime`) are the true
  * bypass proofs for a non-canonical numeric field, and
- * `hidden-name-trailing-slash` is a true bypass under `empty-segment`. Every
- * case listed in a mutation's `predicted` set is expected to lose its own
- * refusal message; whether it is then accepted or refused by a sibling is what
- * the distinction above records.
+ * `hidden-name-trailing-slash` is a true bypass under `empty-segment`.
+ *
+ * `predicted` lists the cases that lose their own refusal message when the guard
+ * is dropped. `bypass` lists the subset of `predicted` that the mutant actually
+ * ACCEPTS (`error === undefined`); every other predicted case stays refused by a
+ * sibling guard, and the test asserts an Error is still thrown for it (OCORE-58 N2).
  */
 const MUTATIONS: Mutation[] = [
-  { guard: "bytes", kind: "reader", predicted: ["not-bytes"] },
-  { guard: "gzip", kind: "reader", predicted: ["gzip"] },
-  { guard: "whole-blocks", kind: "reader", predicted: ["whole-blocks"] },
-  { guard: "data-after-end", kind: "reader", predicted: ["data-after-first-zero"] },
-  { guard: "checksum", kind: "reader", predicted: ["bad-checksum"] },
-  { guard: "ustar", kind: "reader", predicted: ["ustar"] },
-  { guard: "typeflag", kind: "reader", predicted: ["pax", "gnu-longname", "directory", "symlink"] },
-  { guard: "number-null", kind: "reader", predicted: ["size-all-null"] },
-  { guard: "number-terminator", kind: "reader", predicted: ["hidden-checksum-unterminated", "size-unterminated"] },
+  { guard: "bytes", kind: "reader", predicted: ["not-bytes"], bypass: [] },
+  { guard: "gzip", kind: "reader", predicted: ["gzip"], bypass: [] },
+  { guard: "whole-blocks", kind: "reader", predicted: ["whole-blocks"], bypass: ["whole-blocks"] },
+  { guard: "data-after-end", kind: "reader", predicted: ["data-after-first-zero"], bypass: ["data-after-first-zero"] },
+  { guard: "checksum", kind: "reader", predicted: ["bad-checksum"], bypass: ["bad-checksum"] },
+  { guard: "ustar", kind: "reader", predicted: ["ustar"], bypass: ["ustar"] },
+  { guard: "typeflag", kind: "reader", predicted: ["pax", "gnu-longname", "directory", "symlink"], bypass: ["pax", "gnu-longname", "directory", "symlink"] },
+  { guard: "number-null", kind: "reader", predicted: ["size-all-null"], bypass: [] },
+  { guard: "number-terminator", kind: "reader", predicted: ["hidden-checksum-unterminated", "size-unterminated"], bypass: [] },
   {
     guard: "number-octal",
     kind: "reader",
@@ -545,38 +572,40 @@ const MUTATIONS: Mutation[] = [
       "hidden-devmin-base256",
       "hidden-ctime-base256",
     ],
+    bypass: [],
   },
-  { guard: "number-digits", kind: "reader", predicted: ["hidden-size-nbsp", "hidden-checksum-nbsp"] },
-  { guard: "number-tail", kind: "reader", predicted: ["mode-tail"] },
-  { guard: "field-mode", kind: "reader", predicted: ["hidden-mode-base256", "mode-tail"] },
-  { guard: "field-uid", kind: "reader", predicted: ["hidden-uid-base256"] },
-  { guard: "field-gid", kind: "reader", predicted: ["hidden-gid-base256"] },
-  { guard: "field-mtime", kind: "reader", predicted: ["hidden-mtime-base256"] },
-  { guard: "field-devmaj", kind: "reader", predicted: ["hidden-devmaj-base256"] },
-  { guard: "field-devmin", kind: "reader", predicted: ["hidden-devmin-base256"] },
-  { guard: "field-atime", kind: "reader", predicted: ["atime-base256"] },
-  { guard: "field-ctime", kind: "reader", predicted: ["hidden-ctime-base256"] },
-  { guard: "linkname", kind: "reader", predicted: ["hidden-linkname"] },
-  { guard: "string-tail", kind: "reader", predicted: ["name-nul-newline", "prefix-nul-newline", "prefix-nul-newline-crossline", "uname-nul-newline", "gname-nul-newline"] },
-  { guard: "printable", kind: "reader", predicted: ["non-printable-name"] },
-  { guard: "empty-segment", kind: "reader", predicted: ["empty-segment", "hidden-name-trailing-slash"] },
-  { guard: "dot-segment", kind: "reader", predicted: ["dot-segment"] },
-  { guard: "first-component", kind: "reader", predicted: ["first-component"] },
-  { guard: "backslash", kind: "reader", predicted: ["backslash"] },
-  { guard: "segment-trailing", kind: "reader", predicted: ["trailing-dot"] },
-  { guard: "tilde-segment", kind: "reader", predicted: ["tilde-segment"] },
-  { guard: "duplicate-name", kind: "reader", predicted: ["case-duplicate", "two-package-json"] },
-  { guard: "truncated", kind: "reader", predicted: ["truncated"] },
-  { guard: "two-end-blocks", kind: "reader", predicted: ["one-zero-block"] },
-  { guard: "one-manifest", kind: "reader", predicted: ["zero-package-json"] },
-  { guard: "manifest-json", kind: "reader", predicted: ["manifest-not-json"] },
-  { guard: "manifest-object", kind: "reader", predicted: ["manifest-not-object"] },
-  { guard: "manifest-name-field", kind: "reader", predicted: ["manifest-no-name"] },
-  { guard: "manifest-version-field", kind: "reader", predicted: ["manifest-no-version"] },
-  { guard: "manifest-present", kind: "binding", predicted: ["manifest-present"] },
-  { guard: "manifest-name", kind: "binding", predicted: ["manifest-name"] },
-  { guard: "manifest-version", kind: "binding", predicted: ["manifest-version"] },
-  { guard: "manifest-filename", kind: "binding", predicted: ["manifest-filename"] },
+  { guard: "number-digits", kind: "reader", predicted: ["hidden-size-nbsp", "hidden-checksum-nbsp"], bypass: [] },
+  { guard: "number-tail", kind: "reader", predicted: ["mode-tail"], bypass: ["mode-tail"] },
+  { guard: "field-mode", kind: "reader", predicted: ["hidden-mode-base256", "mode-tail"], bypass: ["hidden-mode-base256", "mode-tail"] },
+  { guard: "field-uid", kind: "reader", predicted: ["hidden-uid-base256"], bypass: ["hidden-uid-base256"] },
+  { guard: "field-gid", kind: "reader", predicted: ["hidden-gid-base256"], bypass: ["hidden-gid-base256"] },
+  { guard: "field-mtime", kind: "reader", predicted: ["hidden-mtime-base256"], bypass: ["hidden-mtime-base256"] },
+  { guard: "field-devmaj", kind: "reader", predicted: ["hidden-devmaj-base256"], bypass: ["hidden-devmaj-base256"] },
+  { guard: "field-devmin", kind: "reader", predicted: ["hidden-devmin-base256"], bypass: ["hidden-devmin-base256"] },
+  { guard: "field-atime", kind: "reader", predicted: ["atime-base256"], bypass: ["atime-base256"] },
+  { guard: "field-ctime", kind: "reader", predicted: ["hidden-ctime-base256"], bypass: ["hidden-ctime-base256"] },
+  { guard: "linkname", kind: "reader", predicted: ["hidden-linkname"], bypass: ["hidden-linkname"] },
+  { guard: "string-tail", kind: "reader", predicted: ["name-nul-newline", "prefix-nul-newline", "prefix-nul-newline-crossline", "uname-nul-newline", "gname-nul-newline"], bypass: ["name-nul-newline", "prefix-nul-newline", "prefix-nul-newline-crossline", "uname-nul-newline", "gname-nul-newline"] },
+  { guard: "printable", kind: "reader", predicted: ["non-printable-name"], bypass: ["non-printable-name"] },
+  { guard: "empty-segment", kind: "reader", predicted: ["empty-segment", "hidden-name-trailing-slash"], bypass: ["empty-segment", "hidden-name-trailing-slash"] },
+  { guard: "dot-segment", kind: "reader", predicted: ["dot-segment"], bypass: [] },
+  { guard: "first-component", kind: "reader", predicted: ["first-component"], bypass: ["first-component"] },
+  { guard: "backslash", kind: "reader", predicted: ["backslash"], bypass: ["backslash"] },
+  { guard: "segment-trailing", kind: "reader", predicted: ["trailing-dot"], bypass: ["trailing-dot"] },
+  { guard: "tilde-segment", kind: "reader", predicted: ["tilde-segment"], bypass: ["tilde-segment"] },
+  { guard: "directory-prefix", kind: "reader", predicted: ["file-then-directory", "directory-then-file"], bypass: ["file-then-directory", "directory-then-file"] },
+  { guard: "duplicate-name", kind: "reader", predicted: ["case-duplicate", "two-package-json"], bypass: ["case-duplicate"] },
+  { guard: "truncated", kind: "reader", predicted: ["truncated"], bypass: [] },
+  { guard: "two-end-blocks", kind: "reader", predicted: ["one-zero-block"], bypass: ["one-zero-block"] },
+  { guard: "one-manifest", kind: "reader", predicted: ["zero-package-json"], bypass: ["zero-package-json"] },
+  { guard: "manifest-json", kind: "reader", predicted: ["manifest-not-json"], bypass: [] },
+  { guard: "manifest-object", kind: "reader", predicted: ["manifest-not-object"], bypass: [] },
+  { guard: "manifest-name-field", kind: "reader", predicted: ["manifest-no-name"], bypass: ["manifest-no-name"] },
+  { guard: "manifest-version-field", kind: "reader", predicted: ["manifest-no-version"], bypass: ["manifest-no-version"] },
+  { guard: "manifest-present", kind: "binding", predicted: ["manifest-present"], bypass: [] },
+  { guard: "manifest-name", kind: "binding", predicted: ["manifest-name"], bypass: ["manifest-name"] },
+  { guard: "manifest-version", kind: "binding", predicted: ["manifest-version"], bypass: ["manifest-version"] },
+  { guard: "manifest-filename", kind: "binding", predicted: ["manifest-filename"], bypass: ["manifest-filename"] },
 ];
 
 test("dropping each guard makes exactly its predicted subset red, and leaves every other case green", async () => {
@@ -585,7 +614,8 @@ test("dropping each guard makes exactly its predicted subset red, and leaves eve
   for (const c of BINDING_CASES) expect(() => bindCandidateManifest(c.manifest, c.input), c.label).toThrow(c.reason);
   expect(() => readCandidateTarball(validArchive())).not.toThrow();
 
-  for (const { guard, kind, predicted } of MUTATIONS) {
+  for (const { guard, kind, predicted, bypass } of MUTATIONS) {
+    for (const label of bypass) expect(predicted, `${guard}: a bypass label must be predicted`).toContain(label);
     const mod = await mutant(guard);
     const cases: Array<ReaderCase | BindingCase> = kind === "reader" ? readerCases : BINDING_CASES;
     for (const c of cases) {
@@ -597,8 +627,12 @@ test("dropping each guard makes exactly its predicted subset red, and leaves eve
         error = caught;
       }
       const matched = error instanceof Error && c.reason.test(error.message);
-      if (predicted.includes(c.label)) expect(matched, `${guard} mutant should make ${c.label} red`).toBe(false);
-      else expect(matched, `${guard} mutant should leave ${c.label} refusing for its own reason`).toBe(true);
+      if (predicted.includes(c.label)) {
+        expect(matched, `${guard} mutant should make ${c.label} red`).toBe(false);
+        if (bypass.includes(c.label))
+          expect(error, `${guard} mutant should ACCEPT ${c.label} (a true bypass)`).toBeUndefined();
+        else expect(error, `${guard} mutant should still refuse ${c.label} by a sibling guard`).toBeInstanceOf(Error);
+      } else expect(matched, `${guard} mutant should leave ${c.label} refusing for its own reason`).toBe(true);
     }
   }
 });
