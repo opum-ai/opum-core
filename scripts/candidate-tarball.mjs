@@ -37,12 +37,20 @@
 // Only the shape a real `npm pack --ignore-scripts` of @opum-ai/core emits is
 // accepted: gzip, POSIX ustar, regular files only, one `package/` first path
 // component, printable-ASCII names with no `.`, `..`, empty or backslash
-// segments and no case-insensitive or trailing-dot/space aliases, exactly one
-// `package/package.json`, two zero blocks and nothing non-zero after them.
+// segments, no `~` (a Windows 8.3 short-name alias), no case-insensitive or
+// trailing-dot/space aliases, exactly one `package/package.json`, two zero
+// blocks and nothing non-zero after them. A type-0 entry whose name ends in `/`
+// is also refused: node-tar re-types it as a size-0 directory
+// (header.js:87-93), so its body is parsed as the next header — the same hidden
+// manifest shape as a non-canonical field, which is why the empty-segment guard
+// covers it and a test proves it.
 //
 // Each refusal is a one-line guard marked with `// GUARD:<id>` on the line
 // above it, so the tests can drop one guard at a time from this source, import
-// the mutant, and prove a PREDICTED SUBSET of cases goes red.
+// the mutant, and prove a PREDICTED SUBSET of cases goes red. Every numeric
+// field carries its own marker (field-mode, field-uid, ...) as well as the
+// shared inner guards in canonicalNumber, so the test can delete one field's
+// whole check and show its high-bit case is then accepted.
 import { gunzipSync } from "node:zlib";
 
 const BLOCK = 512;
@@ -185,12 +193,20 @@ export function readCandidateTarball(bytes) {
     if (header[156] !== TYPE_FILE && header[156] !== TYPE_FILE_NUL) fail(`the tarball entry ${JSON.stringify(cstring(header, 0, 100))} is ${TYPE_NAMES.get(header[156]) ?? `typeflag ${header[156]}`}; only regular files are accepted (npm pack emits no directory, pax or GNU long-name entries)`);
     const size = canonicalNumber(header, 124, 12, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} size`, true);
     // Every field node-tar decodes and can throw on: a high-bit byte or garbage makes it
-    // drop the header and parse the body as the next header.
+    // drop the header and parse the body as the next header. One GUARD per field, so
+    // deleting that field's canonicalNumber call (not just the shared inner guard)
+    // lets its high-bit case through and the suite says so.
+    // GUARD:field-mode
     canonicalNumber(header, 100, 8, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} mode`);
+    // GUARD:field-uid
     canonicalNumber(header, 108, 8, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} uid`);
+    // GUARD:field-gid
     canonicalNumber(header, 116, 8, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} gid`);
+    // GUARD:field-mtime
     canonicalNumber(header, 136, 12, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} mtime`);
+    // GUARD:field-devmaj
     canonicalNumber(header, 329, 8, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} devmaj`);
+    // GUARD:field-devmin
     canonicalNumber(header, 337, 8, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} devmin`);
     // GUARD:linkname
     if (header.subarray(157, 257).some((byte) => byte !== NUL)) fail(`the tarball entry ${JSON.stringify(cstring(header, 0, 100))} carries a linkname on a regular file; node-tar refuses it; refusing`);
@@ -201,7 +217,9 @@ export function readCandidateTarball(bytes) {
     const prefixWidth = header[475] === 0 ? 130 : 155;
     canonicalString(header, 345, prefixWidth, "the tarball entry prefix");
     if (header[475] === 0) {
+      // GUARD:field-atime
       canonicalNumber(header, 476, 12, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} atime`);
+      // GUARD:field-ctime
       canonicalNumber(header, 488, 12, `the tarball entry ${JSON.stringify(cstring(header, 0, 100))} ctime`);
     }
     const prefix = cstring(header, 345, prefixWidth);
@@ -219,6 +237,10 @@ export function readCandidateTarball(bytes) {
     if (name.includes("\\")) fail(`the tarball entry ${JSON.stringify(name)} contains a backslash, which another platform reads as a path separator; refusing`);
     // GUARD:segment-trailing
     if (segments.some((segment) => segment.endsWith(".") || segment.endsWith(" "))) fail(`the tarball entry ${JSON.stringify(name)} has a segment ending in '.' or ' ', which aliases another name on macOS or Windows; refusing`);
+    // A Windows 8.3 short name (PROGRA~1) aliases a different long name, so a segment
+    // carrying '~' would let npm extract a file the reader's name list does not show.
+    // GUARD:tilde-segment
+    if (segments.some((segment) => segment.includes("~"))) fail(`the tarball entry ${JSON.stringify(name)} has a '~' in a path segment, which an 8.3 short name aliases; refusing`);
     const lowered = name.toLowerCase();
     // GUARD:duplicate-name
     if (seenNames.has(lowered)) fail(`the tarball entry ${JSON.stringify(name)} duplicates another entry case-insensitively; the last one wins in npm; refusing`);

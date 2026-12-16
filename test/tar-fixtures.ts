@@ -12,6 +12,14 @@ export type TarField = {
   /** Raw bytes for the 100-byte name field (e.g. to embed a NUL and a newline). */
   nameRaw?: string;
   prefix?: string;
+  /** Raw bytes for the 155-byte prefix field (e.g. to embed a NUL and a newline). */
+  prefixRaw?: string;
+  /** Raw bytes for the 32-byte uname / gname fields. */
+  unameRaw?: string;
+  gnameRaw?: string;
+  /** Raw bytes for the 8-byte devmaj / devmin fields. */
+  devmajRaw?: string;
+  devminRaw?: string;
   type?: string;
   /** Override the ustar version field (default "00"). */
   version?: string;
@@ -29,6 +37,11 @@ export type TarField = {
   mtimeRaw?: string;
   /** Store this checksum value instead of the computed one. */
   badChecksum?: number;
+  /**
+   * Raw bytes for the 8-byte checksum field (written last, after the computed
+   * checksum would have been), e.g. a high-bit first byte no octal reader accepts.
+   */
+  checksumRaw?: string;
   /**
    * A non-canonical checksum field: "unterminated" writes the correct sum as 8
    * octal digits with no terminator, "nbsp" writes a space and U+00A0 before it.
@@ -51,7 +64,8 @@ const put = (buf: Buffer, off: number, width: number, str: string): void => {
 export function tarHeader(o: TarField = {}): Buffer {
   const b = Buffer.alloc(512, 0);
   put(b, 0, 100, o.nameRaw ?? o.name ?? "");
-  if (o.prefix !== undefined) put(b, 345, 155, o.prefix);
+  if (o.prefixRaw !== undefined) put(b, 345, 155, o.prefixRaw);
+  else if (o.prefix !== undefined) put(b, 345, 155, o.prefix);
   put(b, 100, 8, o.modeRaw ?? `${octal(0o644, 7)}\0`);
   put(b, 108, 8, o.uidRaw ?? `${octal(0, 7)}\0`);
   put(b, 116, 8, o.gidRaw ?? `${octal(0, 7)}\0`);
@@ -62,11 +76,16 @@ export function tarHeader(o: TarField = {}): Buffer {
   put(b, 157, 100, o.linkname ?? "");
   put(b, 257, 6, o.magic ?? "ustar\0");
   put(b, 263, 2, o.version ?? "00");
+  put(b, 265, 32, o.unameRaw ?? "");
+  put(b, 297, 32, o.gnameRaw ?? "");
+  put(b, 329, 8, o.devmajRaw ?? "");
+  put(b, 337, 8, o.devminRaw ?? "");
   if (o.atimeRaw !== undefined) put(b, 476, 12, o.atimeRaw);
   if (o.ctimeRaw !== undefined) put(b, 488, 12, o.ctimeRaw);
   let sum = 0;
   for (let index = 0; index < 512; index += 1) sum += b[index]!;
-  if (o.checksumStyle === "unterminated") put(b, 148, 8, octal(sum, 8));
+  if (o.checksumRaw !== undefined) put(b, 148, 8, o.checksumRaw);
+  else if (o.checksumStyle === "unterminated") put(b, 148, 8, octal(sum, 8));
   else if (o.checksumStyle === "nbsp") put(b, 148, 8, `  ${octal(sum, 6)}`);
   else put(b, 148, 8, `${octal(o.badChecksum ?? sum, 6)}\0 `);
   return b;

@@ -1,7 +1,7 @@
 import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -41,6 +41,12 @@ const NPM_VERSION = "12.2.3";
 const NPM_PIN = "sha512-ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==";
 const TAR_VERSION = "7.5.22";
 const REAL_NODE = spawnSync("bash", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
+/** The host's Node version, printed for the record; NOT asserted exactly (CI runs a different Node). */
+const NODE_VERSION = spawnSync(REAL_NODE, ["-p", "process.version"], { encoding: "utf8" }).stdout.trim();
+/** The binary `command -v node` resolves to; `process.execPath` reports the resolved path. */
+const NODE_REAL = realpathSync(REAL_NODE);
+/** The oracle's Node floor: package.json engines is >=22 and CI's runner pins node 22. */
+const NODE_MAJOR_FLOOR = 22;
 
 const made: string[] = [];
 const tmp = () => {
@@ -61,6 +67,24 @@ const validRaw = () => Buffer.concat([manifestEntry(), fileEntry(), endBlocks()]
 const validArchive = () => gzipSync(validRaw());
 const nulArchive = () => packed(manifestEntry(), tarEntry({ name: "package/nul.js", type: "\0" }, Buffer.from("x")), endBlocks());
 const prefixArchive = () => packed(tarEntry({ name: "package.json", prefix: "package" }, MANIFEST()), fileEntry(), endBlocks());
+/** A 155-character prefix: byte 475 is its 131st character, so node-tar reads the long-prefix branch. */
+const LONG_PREFIX = "package/" + "a".repeat(147);
+const longPrefixArchive = () => packed(manifestEntry(), tarEntry({ name: "long.js", prefix: LONG_PREFIX }, Buffer.from("x")), endBlocks());
+/** Exactly 100 characters: the name field has no NUL at all. */
+const NAME_100 = "package/" + "b".repeat(92);
+const name100Archive = () => packed(manifestEntry(), tarEntry({ name: NAME_100 }, Buffer.from("x")), endBlocks());
+/** mode and mtime as all-NUL fields, which a real `npm pack` emits and node-tar tolerates. */
+const allNulMetaArchive = () =>
+  packed(manifestEntry(), tarEntry({ name: "package/nul-meta.js", modeRaw: "\0".repeat(8), mtimeRaw: "\0".repeat(12) }, Buffer.from("x")), endBlocks());
+/**
+ * Addendum 3: byte 475 is 0 (the prefix field is 130 bytes wide), and the prefix is
+ * "package" + NUL + "\n/sub". A reader that trims at the first NUL sees the manifest
+ * "package/package.json"; node-tar's decString keeps the bytes after the NUL up to the
+ * first newline, so it reads "package\n/sub/package.json", which npm strips to
+ * "sub/package.json". The string-tail guard must refuse it, and dropping that guard
+ * accepts a manifest npm would not extract.
+ */
+const crosslineManifestArchive = () => packed(tarEntry({ name: "package.json", prefixRaw: "package\0\n/sub" }, MANIFEST()), endBlocks());
 
 /** Rewrite a header's stored checksum to a valid octal value that is one too high. */
 function corruptChecksum(entry: Buffer): Buffer {
@@ -92,6 +116,21 @@ const HIDDEN_CASES: ReaderCase[] = [
   { label: "hidden-checksum-unterminated", guard: "number-terminator", bytes: hiddenTarball({ checksumStyle: "unterminated" }), reason: /no space or NUL terminator/ },
   { label: "hidden-size-nbsp", guard: "number-digits", bytes: hiddenTarball({ sizeRaw: "  " + "0000001750" }), reason: /has no octal digit/ },
   { label: "hidden-checksum-nbsp", guard: "number-digits", bytes: hiddenTarball({ checksumStyle: "nbsp" }), reason: /has no octal digit/ },
+  // The sixth shape: a type-0 entry whose name ends in '/'. node-tar re-types it as a
+  // size-0 directory (header.js:87-93), so it reads none of the body and parses that
+  // body as the next header. The empty-segment guard refuses it, and this proves it.
+  { label: "hidden-name-trailing-slash", guard: "empty-segment", bytes: hiddenTarball({ name: "package/outer/" }), reason: /empty path segment/ },
+  // One high-bit case per numeric field, each carrying a hidden manifest, so deleting
+  // that field's own canonicalNumber call (field-uid, field-devmaj, ...) is a bypass the
+  // mutation test catches. The shared number-octal guard is the first to refuse each;
+  // dropping it alone only changes the message (number-digits refuses next).
+  { label: "hidden-checksum-base256", guard: "number-octal", bytes: hiddenTarball({ checksumRaw: "\x81" + "0".repeat(7) }), reason: /where a terminator is required/ },
+  { label: "hidden-uid-base256", guard: "field-uid", bytes: hiddenTarball({ uidRaw: "\x81" + "0000000" }), reason: /where a terminator is required/ },
+  { label: "hidden-gid-base256", guard: "field-gid", bytes: hiddenTarball({ gidRaw: "\x81" + "0000000" }), reason: /where a terminator is required/ },
+  { label: "hidden-mtime-base256", guard: "field-mtime", bytes: hiddenTarball({ mtimeRaw: "\x81" + "0".repeat(11) }), reason: /where a terminator is required/ },
+  { label: "hidden-devmaj-base256", guard: "field-devmaj", bytes: hiddenTarball({ devmajRaw: "\x81" + "0000000" }), reason: /where a terminator is required/ },
+  { label: "hidden-devmin-base256", guard: "field-devmin", bytes: hiddenTarball({ devminRaw: "\x81" + "0000000" }), reason: /where a terminator is required/ },
+  { label: "hidden-ctime-base256", guard: "field-ctime", bytes: hiddenTarball({ ctimeRaw: "\x81" + "0".repeat(11) }), reason: /where a terminator is required/ },
 ];
 
 const READER_CASES: ReaderCase[] = [
@@ -111,12 +150,17 @@ const READER_CASES: ReaderCase[] = [
   { label: "atime-base256", guard: "number-octal", bytes: packed(manifestEntry(), tarHeader({ name: "package/a.js", atimeRaw: "\x81" + "0".repeat(11) }), endBlocks()), reason: /where a terminator is required/ },
   { label: "mode-tail", guard: "number-tail", bytes: packed(manifestEntry(), tarHeader({ name: "package/m.js", modeRaw: "000644 0" }), endBlocks()), reason: /non-terminator byte after its terminator/ },
   { label: "name-nul-newline", guard: "string-tail", bytes: packed(manifestEntry(), tarEntry({ nameRaw: "package/a\0\npackage/evil.js" }, Buffer.from("x")), endBlocks()), reason: /non-NUL byte after its first NUL/ },
+  { label: "prefix-nul-newline", guard: "string-tail", bytes: packed(manifestEntry(), tarEntry({ name: "package/a.js", prefixRaw: "package\0\nx" }, Buffer.from("x")), endBlocks()), reason: /non-NUL byte after its first NUL/ },
+  { label: "prefix-nul-newline-crossline", guard: "string-tail", bytes: crosslineManifestArchive(), reason: /non-NUL byte after its first NUL/ },
+  { label: "uname-nul-newline", guard: "string-tail", bytes: packed(manifestEntry(), tarEntry({ name: "package/a.js", unameRaw: "user\0\nx" }, Buffer.from("x")), endBlocks()), reason: /non-NUL byte after its first NUL/ },
+  { label: "gname-nul-newline", guard: "string-tail", bytes: packed(manifestEntry(), tarEntry({ name: "package/a.js", gnameRaw: "group\0\nx" }, Buffer.from("x")), endBlocks()), reason: /non-NUL byte after its first NUL/ },
   { label: "non-printable-name", guard: "printable", bytes: packed(manifestEntry(), fileEntry("package/a\tb.js"), endBlocks()), reason: /not printable ASCII/ },
   { label: "empty-segment", guard: "empty-segment", bytes: packed(manifestEntry(), fileEntry("package//evil.js"), endBlocks()), reason: /empty path segment/ },
   { label: "dot-segment", guard: "dot-segment", bytes: packed(manifestEntry(), fileEntry("package/../evil.js"), endBlocks()), reason: /has a '\.' or '\.\.' path segment/ },
   { label: "first-component", guard: "first-component", bytes: packed(manifestEntry(), fileEntry("other/evil.js"), endBlocks()), reason: /single package\/ first component/ },
   { label: "backslash", guard: "backslash", bytes: packed(manifestEntry(), fileEntry("package/a\\b.js"), endBlocks()), reason: /contains a backslash/ },
   { label: "trailing-dot", guard: "segment-trailing", bytes: packed(manifestEntry(), fileEntry("package/package.json."), endBlocks()), reason: /ending in '\.' or ' '/ },
+  { label: "tilde-segment", guard: "tilde-segment", bytes: packed(manifestEntry(), fileEntry("package/PROGRA~1.js"), endBlocks()), reason: /8\.3 short name/ },
   { label: "case-duplicate", guard: "duplicate-name", bytes: packed(manifestEntry(), fileEntry("package/PACKAGE.JSON"), endBlocks()), reason: /duplicates another entry case-insensitively/ },
   // Two identical manifest entries are also a case-insensitive duplicate, and the N1 guard fires
   // first; either way the archive is refused rather than letting npm's last-one-wins pick one.
@@ -143,11 +187,25 @@ const ACCEPTED: Array<[string, Buffer]> = [
   ["crafted", validArchive()],
   ["NUL typeflag", nulArchive()],
   ["ustar prefix", prefixArchive()],
+  // OCORE-56 AC2: the oracle proves the widest shapes a real pack can emit.
+  ["all-NUL mode and mtime", allNulMetaArchive()],
+  ["155-byte prefix with byte 475 set", longPrefixArchive()],
+  ["100-byte name with no NUL", name100Archive()],
 ];
 
 test("every accepted shape is accepted and every ambiguous shape refuses for its own reason", () => {
   for (const [label, bytes] of ACCEPTED) expect(readCandidateTarball(bytes).manifest, label).toEqual({ name: NAME, version: VERSION });
   for (const c of [...READER_CASES, ...HIDDEN_CASES]) expect(() => readCandidateTarball(c.bytes), c.label).toThrow(c.reason);
+});
+
+test("the widened ACCEPTED fixtures carry the exact bytes they claim", () => {
+  // A 155-character prefix puts a non-NUL byte at 475, which is node-tar's long-prefix
+  // branch; a 100-character name leaves the name field with no NUL to stop at.
+  expect(LONG_PREFIX.length).toBe(155);
+  expect(tarHeader({ name: "long.js", prefix: LONG_PREFIX })[475]).not.toBe(0);
+  expect(NAME_100.length).toBe(100);
+  expect(tarHeader({ name: NAME_100 }).subarray(0, 100).indexOf(0)).toBe(-1);
+  expect(tarHeader({ modeRaw: "\0".repeat(8), mtimeRaw: "\0".repeat(12) }).subarray(100, 108).every((byte) => byte === 0)).toBe(true);
 });
 
 test("the binding accepts a matching manifest and refuses each mismatch", () => {
@@ -215,7 +273,7 @@ test("verify-candidate re-reads the stored manifest, so a receipt from an old ru
 
 // --- a REAL `npm pack --ignore-scripts` of the release-prepared package ----------------------------
 
-let realPack: { bytes: Buffer; path: string; filename: string } | null = null;
+let realPack: { bytes: Buffer; path: string; filename: string; npm: string } | null = null;
 /**
  * A REAL npm pack of the release-prepared package. N4: `bun test` runs before
  * `bun run build` in the source-gates job, so the built dist/ may be absent (the
@@ -223,7 +281,7 @@ let realPack: { bytes: Buffer; path: string; filename: string } | null = null;
  * exists; otherwise synthesize the nested `dist/` shape so this control still
  * covers nested `package/dist/...` paths.
  */
-function realPackedTarball(): { bytes: Buffer; path: string; filename: string } {
+function realPackedTarball(): { bytes: Buffer; path: string; filename: string; npm: string } {
   if (realPack) return realPack;
   const source = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as Record<string, unknown>;
   const release = prepareReleaseManifest(source, VERSION) as { name: string; version: string };
@@ -243,13 +301,19 @@ function realPackedTarball(): { bytes: Buffer; path: string; filename: string } 
   }
   const out = join(tmp(), "packed");
   mkdirSync(out);
+  // OCORE-56 AC1: record the npm this accept control packs with. It is the PATH npm,
+  // not necessarily the release path's pinned 12.2.3, so the version is part of the
+  // evidence (the node-tar oracle is pinned separately).
+  const npmVersion = spawnSync("npm", ["--version"], { encoding: "utf8", env: isolateNpmEnv() }).stdout.trim();
+  expect(npmVersion, "the real-pack accept control records the npm it packs with").toMatch(/^\d+\.\d+\.\d+/);
   const result = spawnSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", out], { cwd: packRoot, encoding: "utf8", env: isolateNpmEnv() });
   expect(result.status, result.stderr).toBe(0);
   const parsed = JSON.parse(result.stdout);
   const [entry] = Array.isArray(parsed) ? parsed : Object.values(parsed);
   expect((entry as { filename?: string })?.filename).toBe(FILENAME);
   const path = join(out, FILENAME);
-  realPack = { bytes: readFileSync(path), path, filename: FILENAME };
+  realPack = { bytes: readFileSync(path), path, filename: FILENAME, npm: npmVersion };
+  console.log(`real npm pack accept control packed with npm ${npmVersion} under node ${process.version}`);
   return realPack;
 }
 
@@ -275,6 +339,19 @@ test("a real npm pack --ignore-scripts tarball of @opum-ai/core is accepted and 
     rc: "1",
   });
   expect(receipt.tarballs[0]).toEqual({ name: NAME, version: VERSION, filename: FILENAME, integrity: sha512Integrity(pack.bytes), attestation_id: "1234567" });
+  // OCORE-56 (from the opum-tasks#80 review): the builder's REAL output - an empty directory
+  // filled by `npm pack --pack-destination` - must satisfy the verifier's strict directory
+  // check. The workflow scan pins the builder's text; this pins its bytes, so a builder that
+  // ever writes a neighbour file beside the tarball fails here as well as in the scan.
+  expect(
+    candidateStagingProblems(receipt, {
+      tarball: pack.path,
+      repository: "opum-ai/opum-core",
+      runId: "4242",
+      sha: "a".repeat(40),
+      version: VERSION,
+    }),
+  ).toEqual([]);
 });
 
 // --- the node-tar ORACLE: what npm's reader actually sees --------------------------------------
@@ -302,15 +379,44 @@ async function ensureNpmRoot(): Promise<string> {
 
 const ORACLE_PROBE = `
 const fs = require("fs"), path = require("path");
-const tar = require(path.join(process.argv[2], "node_modules", "tar"));
+const tarRoot = process.argv[2];
+const tar = require(path.join(tarRoot, "node_modules", "tar"));
+const tarVersion = JSON.parse(fs.readFileSync(path.join(tarRoot, "node_modules", "tar", "package.json"), "utf8")).version;
 const strict = process.argv[3] === "strict";
+const host = { node: process.version, execPath: process.execPath, execReal: fs.realpathSync(process.execPath), bun: process.versions.bun ?? null, tar: tarVersion };
 const warnings = [], entries = [];
 tar.t({ file: process.argv[1], strict, onentry: (e) => entries.push({ path: e.path, size: e.size }), onwarn: (code, message) => warnings.push({ code, message }) })
-  .then(() => console.log(JSON.stringify({ ok: true, warnings, entries })))
-  .catch((e) => console.log(JSON.stringify({ ok: false, warnings, error: String((e && e.message) || e) })));
+  .then(() => console.log(JSON.stringify({ ok: true, ...host, warnings, entries })))
+  .catch((e) => console.log(JSON.stringify({ ok: false, ...host, warnings, error: String((e && e.message) || e) })));
 `;
 
-type OracleResult = { ok: boolean; warnings: Array<{ code: string; message: string }>; entries: Array<{ path: string; size: number }>; error?: string };
+type OracleResult = {
+  ok: boolean;
+  node: string;
+  execPath: string;
+  execReal: string;
+  bun: string | null;
+  tar: string;
+  warnings: Array<{ code: string; message: string }>;
+  entries: Array<{ path: string; size: number }>;
+  error?: string;
+};
+
+/**
+ * Addendum 3: under `bun test` the TEST's process.version is Bun's emulated value,
+ * so the oracle proves its own host: it must be the exact Node binary the test
+ * resolved and spawned (execReal), must not be Bun, must clear the >=22 floor, and
+ * must load the pinned node-tar. The full version is printed, not pinned: CI's node
+ * is a different build from this host's, and an exact assertion would be a host fact.
+ */
+function expectRealNodeOracle(seen: OracleResult, label: string): void {
+  expect(seen.execReal, `${label}: the oracle must be the Node binary the test resolved`).toBe(NODE_REAL);
+  expect(seen.bun, `${label}: the oracle must run real Node, not Bun`).toBeNull();
+  const major = Number.parseInt(seen.node.replace(/^v/, ""), 10);
+  expect(Number.isSafeInteger(major), `${label}: the oracle printed node ${JSON.stringify(seen.node)}`).toBe(true);
+  expect(major, `${label}: the oracle's node ${seen.node} is below the >=${NODE_MAJOR_FLOOR} floor`).toBeGreaterThanOrEqual(NODE_MAJOR_FLOOR);
+  expect(seen.tar, `${label}: the oracle must load the pinned node-tar`).toBe(TAR_VERSION);
+}
 /** Run node-tar from the pinned npm tree over `bytes`. strict:true turns any warning into a rejection. */
 function oracle(bytes: Buffer, installed: string, strict: boolean): OracleResult {
   const dir = tmp();
@@ -327,10 +433,12 @@ function oracle(bytes: Buffer, installed: string, strict: boolean): OracleResult
 
 test("node-tar reads the real pack and every accepted fixture exactly as the reader does, with zero warnings", async () => {
   const installed = await ensureNpmRoot();
+  console.log(`node-tar ${TAR_VERSION} oracle under node ${NODE_VERSION}`);
   for (const [label, bytes] of [...ACCEPTED, ["real npm pack", realPackedTarball().bytes]] as Array<[string, Buffer]>) {
     const reader = readCandidateTarball(bytes);
     const seen = oracle(bytes, installed, true);
     expect(seen.ok, `${label}: ${JSON.stringify(seen)}`).toBe(true);
+    expectRealNodeOracle(seen, label);
     expect(seen.warnings, label).toEqual([]);
     expect(seen.entries, label).toEqual(reader.entries.map((entry) => ({ path: entry.name, size: entry.size })));
   }
@@ -341,9 +449,33 @@ test("each hidden-manifest shape is refused by the reader, and node-tar proves i
   for (const c of HIDDEN_CASES) {
     expect(() => readCandidateTarball(c.bytes), c.label).toThrow(c.reason);
     const seen = oracle(c.bytes, installed, false);
+    expectRealNodeOracle(seen, c.label);
     const manifests = seen.entries.filter((entry) => entry.path === "package/package.json");
     expect(manifests.length, `${c.label}: node-tar should see the real and the hidden manifest`).toBeGreaterThanOrEqual(2);
   }
+  // Addendum 3 reject control: strict mode turns one hidden shape's warning into a
+  // rejection, so a green strict run over ACCEPTED is not passing on ignored warnings.
+  const strictHidden = oracle(HIDDEN_CASES[0]!.bytes, installed, true);
+  expectRealNodeOracle(strictHidden, "strict reject control");
+  expect(strictHidden.ok, "strict mode must reject a hidden-manifest warning").toBe(false);
+});
+
+test("a NUL-then-newline prefix reads as a different path to node-tar, and string-tail is what refuses it", async () => {
+  const installed = await ensureNpmRoot();
+  const bytes = crosslineManifestArchive();
+  expect(() => readCandidateTarball(bytes)).toThrow(/non-NUL byte after its first NUL/);
+  // Lenient run: the header is valid, so node-tar keeps the "\n/sub" bytes after the NUL
+  // and sees no package/package.json at all - the divergence the guard exists to refuse.
+  const seen = oracle(bytes, installed, false);
+  expectRealNodeOracle(seen, "crossline prefix");
+  expect(seen.ok, JSON.stringify(seen)).toBe(true);
+  // node-tar's decString drops only the NUL (its . does not cross the newline), so the
+  // path keeps "\n/sub" and the rest of the prefix field. It is not the manifest path the
+  // trimmed reader would have seen, and node-tar sees no package/package.json at all.
+  const paths = seen.entries.map((entry) => entry.path);
+  expect(paths.length, JSON.stringify(paths)).toBe(1);
+  expect(paths[0]!.startsWith("package\n/sub"), JSON.stringify(paths[0])).toBe(true);
+  expect(paths[0], "node-tar must not see the manifest where the trimmed reader would").not.toContain("package/package.json");
 });
 
 // --- each guard is load-bearing: drop it from the source and prove the predicted subset red --------
@@ -371,6 +503,23 @@ async function mutant(guard: string): Promise<Record<string, (a: any, b?: any) =
 
 type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[] };
 
+/**
+ * WHAT A MUTATION PROVES, AND WHAT IT DOES NOT (OCORE-56 AC5, addendum 2).
+ * Dropping the ONE guard a hidden case names does not always let that case
+ * through. The numeric-field checks are layered: dropping the shared
+ * `number-octal` guard makes the parse fall through to `number-digits`, so the
+ * archive is refused with a DIFFERENT message. That is defence in depth, not a
+ * bypass proof. Of the five hidden cases OCORE-55 shipped, FOUR
+ * (`hidden-mode-base256`, `hidden-checksum-unterminated`, `hidden-size-nbsp`,
+ * `hidden-checksum-nbsp`) stay refused by a sibling guard when their named
+ * guard is dropped; only `hidden-linkname` is a true bypass at that layer. The
+ * per-field call mutations below (`field-mode` ... `field-ctime`) are the true
+ * bypass proofs for a non-canonical numeric field, and
+ * `hidden-name-trailing-slash` is a true bypass under `empty-segment`. Every
+ * case listed in a mutation's `predicted` set is expected to lose its own
+ * refusal message; whether it is then accepted or refused by a sibling is what
+ * the distinction above records.
+ */
 const MUTATIONS: Mutation[] = [
   { guard: "bytes", kind: "reader", predicted: ["not-bytes"] },
   { guard: "gzip", kind: "reader", predicted: ["gzip"] },
@@ -381,17 +530,41 @@ const MUTATIONS: Mutation[] = [
   { guard: "typeflag", kind: "reader", predicted: ["pax", "gnu-longname", "directory", "symlink"] },
   { guard: "number-null", kind: "reader", predicted: ["size-all-null"] },
   { guard: "number-terminator", kind: "reader", predicted: ["hidden-checksum-unterminated", "size-unterminated"] },
-  { guard: "number-octal", kind: "reader", predicted: ["hidden-mode-base256", "non-octal-size", "atime-base256"] },
+  {
+    guard: "number-octal",
+    kind: "reader",
+    predicted: [
+      "hidden-mode-base256",
+      "non-octal-size",
+      "atime-base256",
+      "hidden-checksum-base256",
+      "hidden-uid-base256",
+      "hidden-gid-base256",
+      "hidden-mtime-base256",
+      "hidden-devmaj-base256",
+      "hidden-devmin-base256",
+      "hidden-ctime-base256",
+    ],
+  },
   { guard: "number-digits", kind: "reader", predicted: ["hidden-size-nbsp", "hidden-checksum-nbsp"] },
   { guard: "number-tail", kind: "reader", predicted: ["mode-tail"] },
+  { guard: "field-mode", kind: "reader", predicted: ["hidden-mode-base256", "mode-tail"] },
+  { guard: "field-uid", kind: "reader", predicted: ["hidden-uid-base256"] },
+  { guard: "field-gid", kind: "reader", predicted: ["hidden-gid-base256"] },
+  { guard: "field-mtime", kind: "reader", predicted: ["hidden-mtime-base256"] },
+  { guard: "field-devmaj", kind: "reader", predicted: ["hidden-devmaj-base256"] },
+  { guard: "field-devmin", kind: "reader", predicted: ["hidden-devmin-base256"] },
+  { guard: "field-atime", kind: "reader", predicted: ["atime-base256"] },
+  { guard: "field-ctime", kind: "reader", predicted: ["hidden-ctime-base256"] },
   { guard: "linkname", kind: "reader", predicted: ["hidden-linkname"] },
-  { guard: "string-tail", kind: "reader", predicted: ["name-nul-newline"] },
+  { guard: "string-tail", kind: "reader", predicted: ["name-nul-newline", "prefix-nul-newline", "prefix-nul-newline-crossline", "uname-nul-newline", "gname-nul-newline"] },
   { guard: "printable", kind: "reader", predicted: ["non-printable-name"] },
-  { guard: "empty-segment", kind: "reader", predicted: ["empty-segment"] },
+  { guard: "empty-segment", kind: "reader", predicted: ["empty-segment", "hidden-name-trailing-slash"] },
   { guard: "dot-segment", kind: "reader", predicted: ["dot-segment"] },
   { guard: "first-component", kind: "reader", predicted: ["first-component"] },
   { guard: "backslash", kind: "reader", predicted: ["backslash"] },
   { guard: "segment-trailing", kind: "reader", predicted: ["trailing-dot"] },
+  { guard: "tilde-segment", kind: "reader", predicted: ["tilde-segment"] },
   { guard: "duplicate-name", kind: "reader", predicted: ["case-duplicate", "two-package-json"] },
   { guard: "truncated", kind: "reader", predicted: ["truncated"] },
   { guard: "two-end-blocks", kind: "reader", predicted: ["one-zero-block"] },

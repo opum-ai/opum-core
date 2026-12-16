@@ -11,7 +11,9 @@ import {
   scanPackedTree,
   specifiersOf,
   verifyPackedBin,
+  verifyPackedTarball,
 } from "../scripts/smoke-packed.mjs";
+import { candidateTarball } from "./tar-fixtures";
 
 /**
  * OCORE-16: the packed-bytes smoke. Each refusal runs beside a clean fixture
@@ -140,6 +142,29 @@ test("the packed bin check accepts a clean bin and refuses a missing bin, a wron
 test("the gate refuses to run under Bun", () => {
   // `bun test` runs under Bun, so the refusal must fire here; CI runs the gate itself under Node.
   expect(() => assertNodeRuntime()).toThrow("under Node");
+});
+
+test("the strict reader must agree with the packed tarball and the tree tar extracts from it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ocore16-tar-"));
+  made.push(dir);
+  const packageDir = join(dir, "package");
+  mkdirSync(packageDir);
+  const manifest = JSON.stringify({ name: "@opum-ai/core", version: "1.0.0" });
+  writeFileSync(join(packageDir, "package.json"), manifest);
+  writeFileSync(join(packageDir, "index.js"), "module.exports = 1;\n");
+  const tarball = join(dir, "candidate.tgz");
+  writeFileSync(tarball, candidateTarball());
+  expect(verifyPackedTarball(tarball, packageDir)).toBe(2);
+  // The tarball's own manifest and the extracted tree must be the same package.
+  writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name: "@opum-ai/core", version: "2.0.0" }));
+  expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("extracted manifest");
+  writeFileSync(join(packageDir, "package.json"), manifest);
+  // A file the reader does not see is a disagreement with tar, not a pass.
+  writeFileSync(join(packageDir, "extra.js"), "x");
+  expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("but tar extracted");
+  // Bytes that are not a tarball at all refuse rather than pass on a zero-entry read.
+  writeFileSync(tarball, "not a tarball");
+  expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("not gzip");
 });
 
 test("the manifest check refuses a wrong license, repository, files list or bin", async () => {

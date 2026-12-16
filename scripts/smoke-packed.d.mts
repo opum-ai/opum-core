@@ -26,3 +26,4 @@ export function runPackedBin(
   args: readonly string[],
 ): SpawnSyncReturns<string>;
 export function verifyPackedBin(packageDir: string, version: string): void;
+export function verifyPackedTarball(tarball: string, packageDir: string): number;
