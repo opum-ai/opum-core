@@ -12,8 +12,10 @@
 // node-tar (npm's reader; pacote extracts with strip:1 and only logs warnings)
 // decides a header is INVALID from fields a reader may never use, or decodes
 // them differently, then warns, skips exactly 512 bytes and parses the entry's
-// BODY as the next header (node-tar 7.5.22 in npm 12.2.3: header.js:75-183,
-// parse.js:156-202 and 585-608; pacote/lib/file.js:19-27). A hidden
+// BODY as the next header (node-tar 7.5.22 in npm 12.2.3:
+// node_modules/tar/dist/commonjs/header.js:75-183,
+// node_modules/tar/dist/commonjs/parse.js:156-202 and 585-608;
+// node_modules/pacote/lib/file.js:19-27). A hidden
 // `package/package.json` header inside the body of an ordinary entry, after the
 // real one, means npm extracts X and then the hidden rc while a naive reader saw
 // only X; the last one wins, and no bad checksum is needed. So this reader
@@ -42,7 +44,8 @@
 // trailing-dot/space aliases, exactly one `package/package.json`, two zero
 // blocks and nothing non-zero after them. A type-0 entry whose name ends in `/`
 // is also refused: node-tar re-types it as a size-0 directory
-// (node-tar 7.5.22 in npm 12.2.3 header.js:123-133), so its body is parsed as
+// (node-tar 7.5.22 in npm 12.2.3
+// node_modules/tar/dist/commonjs/header.js:123-133), so its body is parsed as
 // the next header — the same hidden manifest shape as a non-canonical field,
 // which is why the empty-segment guard covers it and a test proves it.
 //
@@ -172,7 +175,11 @@ export function readCandidateTarball(bytes) {
   // GUARD:whole-blocks
   if (tar.length % BLOCK !== 0) fail(`the decompressed candidate tarball is ${tar.length} bytes, not a whole number of 512-byte blocks; refusing`);
   const entries = [];
-  const seenNames = new Set();
+  // N9: the directory-prefix check is O(n*depth), not quadratic. seenFiles holds
+  // every earlier entry's case-folded name, seenDirectories every directory prefix
+  // of an earlier entry's path, so neither check scans the whole entry list.
+  const seenFiles = new Set();
+  const seenDirectories = new Set();
   let manifest;
   let manifestEntries = 0;
   let zeroBlocks = 0;
@@ -246,12 +253,18 @@ export function readCandidateTarball(bytes) {
     if (segments.some((segment) => segment.includes("~"))) fail(`the tarball entry ${JSON.stringify(name)} has a '~' in a path segment, which an 8.3 short name aliases; refusing`);
     const lowered = name.toLowerCase();
     // GUARD:duplicate-name
-    if (seenNames.has(lowered)) fail(`the tarball entry ${JSON.stringify(name)} duplicates another entry case-insensitively; the last one wins in npm; refusing`);
+    if (seenFiles.has(lowered)) fail(`the tarball entry ${JSON.stringify(name)} duplicates another entry case-insensitively; the last one wins in npm; refusing`);
     // One path cannot be both a file and a directory: `package/a` as a file and
     // `package/a/b` as another entry extract inconsistently, so refuse both orders.
+    // O(n*depth): seenDirectories holds every directory prefix of an earlier entry
+    // (so a later file of that path finds itself there), and seenFiles holds every
+    // earlier file (so a later child checks its own parent prefixes).
+    const parentDirectories = [];
+    for (let slash = lowered.indexOf("/"); slash !== -1; slash = lowered.indexOf("/", slash + 1)) parentDirectories.push(lowered.slice(0, slash));
     // GUARD:directory-prefix
-    if ([...seenNames].some((seen) => lowered.startsWith(`${seen}/`) || seen.startsWith(`${lowered}/`))) fail(`the tarball entry ${JSON.stringify(name)} is also a directory prefix of another entry; a path cannot be both a file and a directory; refusing`);
-    seenNames.add(lowered);
+    if (seenDirectories.has(lowered) || parentDirectories.some((directory) => seenFiles.has(directory))) fail(`the tarball entry ${JSON.stringify(name)} is also a directory prefix of another entry; a path cannot be both a file and a directory; refusing`);
+    seenFiles.add(lowered);
+    for (const directory of parentDirectories) seenDirectories.add(directory);
     // GUARD:truncated
     if (offset + BLOCK + Math.ceil(size / BLOCK) * BLOCK > tar.length) fail(`the tarball entry ${JSON.stringify(name)} declares ${size} bytes, which runs past the end of the archive; refusing`);
     const data = tar.subarray(offset + BLOCK, offset + BLOCK + size);

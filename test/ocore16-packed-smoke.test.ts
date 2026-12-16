@@ -161,7 +161,7 @@ test("the strict reader must agree with the packed tarball and the tree tar extr
   writeFileSync(join(packageDir, "package.json"), manifest);
   // A size disagreement between the reader's header and the extracted file is a refusal too.
   writeFileSync(join(packageDir, "index.js"), "module.exports = 12345;\n");
-  expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("bytes");
+  expect(() => verifyPackedTarball(tarball, packageDir)).toThrow("but tar extracted 24 bytes");
   writeFileSync(join(packageDir, "index.js"), "module.exports = 1;\n");
   // A file the reader does not see is a disagreement with tar, not a pass.
   writeFileSync(join(packageDir, "extra.js"), "x");

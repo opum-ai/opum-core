@@ -122,7 +122,8 @@ const HIDDEN_CASES: ReaderCase[] = [
   { label: "hidden-size-nbsp", guard: "number-digits", bytes: hiddenTarball({ sizeRaw: "  " + "0000001750" }), reason: /has no octal digit/ },
   { label: "hidden-checksum-nbsp", guard: "number-digits", bytes: hiddenTarball({ checksumStyle: "nbsp" }), reason: /has no octal digit/ },
   // The sixth shape: a type-0 entry whose name ends in '/'. node-tar re-types it as a
-  // size-0 directory (node-tar 7.5.22 in npm 12.2.3 header.js:123-133), so it reads
+  // size-0 directory (node-tar 7.5.22 in npm 12.2.3
+  // node_modules/tar/dist/commonjs/header.js:123-133), so it reads
   // none of the body and parses that body as the next header. The empty-segment guard
   // refuses it, and this proves it.
   { label: "hidden-name-trailing-slash", guard: "empty-segment", bytes: hiddenTarball({ name: "package/outer/" }), reason: /empty path segment/ },
@@ -220,10 +221,79 @@ test("the widened ACCEPTED fixtures carry the exact bytes they claim", () => {
   expect(allNulMeta.subarray(136, 148).every((byte) => byte === 0)).toBe(true);
 });
 
-test("a gzip tarball that expands past the decompression limit is refused", () => {
+/**
+ * N10: prove the 64 MiB decompression cap under the REAL Node binary the oracle
+ * spawns (a minimal env), not only under Bun, and match the engine's own
+ * buffer-too-large text. The same probe reads a valid archive as a positive
+ * control, so a probe that cannot accept anything cannot pass by refusing all.
+ */
+const BOMB_PROBE = `
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
+const [readerPath, bombPath, goodPath] = process.argv.slice(2);
+const { readCandidateTarball } = await import(pathToFileURL(readerPath).href);
+const host = { node: process.version, bun: process.versions.bun ?? null };
+const bomb = readFileSync(bombPath);
+let engine = null;
+try {
+  gunzipSync(bomb, { maxOutputLength: 64 * 1024 * 1024 });
+} catch (error) {
+  engine = { name: error.name, code: error.code ?? null, message: error.message };
+}
+let refused = null;
+try {
+  readCandidateTarball(bomb);
+} catch (error) {
+  refused = error instanceof Error ? error.message : String(error);
+}
+let accepted = null;
+try {
+  accepted = readCandidateTarball(readFileSync(goodPath)).entries.length;
+} catch (error) {
+  accepted = "error: " + (error instanceof Error ? error.message : String(error));
+}
+console.log(JSON.stringify({ host, engine, refused, accepted }));
+`;
+
+test("a gzip tarball that expands past the decompression limit is refused, under Bun and real Node", () => {
   // 64 MiB of zeros compresses to ~65 KB; the limit must stop it rather than allocate the bomb.
   const bomb = gzipSync(Buffer.alloc(64 * 1024 * 1024 + 512));
   expect(() => readCandidateTarball(bomb)).toThrow(/not gzip or expands past/);
+
+  // N10: under REAL_NODE, spawned as the oracle is (a minimal env), the reader's
+  // refusal carries the engine's own buffer-too-large message.
+  const dir = tmp();
+  const bombPath = join(dir, "bomb.tgz");
+  writeFileSync(bombPath, bomb);
+  const goodPath = join(dir, "good.tgz");
+  writeFileSync(goodPath, validArchive());
+  const probePath = join(dir, "bomb-probe.mjs");
+  writeFileSync(probePath, BOMB_PROBE);
+  const run = spawnSync(REAL_NODE, [probePath, join(root, "scripts", "candidate-tarball.mjs"), bombPath, goodPath], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "", HOME: dir },
+  });
+  const last = (run.stdout || "").trim().split("\n").pop() ?? "";
+  type BombProbe = {
+    host: { node: string; bun: string | null };
+    engine: { name: string; code: string | null; message: string } | null;
+    refused: string | null;
+    accepted: number | string | null;
+  };
+  let seen: BombProbe;
+  try {
+    seen = JSON.parse(last) as BombProbe;
+  } catch {
+    throw new Error(`the real-node bomb probe failed: ${run.stdout}${run.stderr}`);
+  }
+  expect(seen.host.bun).toBeNull();
+  if (!seen.engine) throw new Error(`the real-node bomb probe saw no engine error: ${JSON.stringify(seen)}`);
+  expect(seen.engine.code).toBe("ERR_BUFFER_TOO_LARGE");
+  expect(seen.engine.message).toMatch(/Cannot create a Buffer larger than 67108864 bytes/);
+  expect(seen.refused, JSON.stringify(seen)).toContain(seen.engine.message);
+  expect(seen.refused).toMatch(/not gzip or expands past/);
+  expect(seen.accepted, JSON.stringify(seen)).toBe(2);
 });
 
 test("the binding accepts a matching manifest and refuses each mismatch", () => {
@@ -380,7 +450,9 @@ let npmRoot: string | null = null;
  * 7.5.22. node-tar and its dependencies execute as code in the bun test (candidate)
  * job, whose env holds id-token: write; that is no added trust over npm 12.2.3,
  * which already runs with that env in the same job. `oracle` spawns node-tar with
- * a minimal env (PATH and a private HOME).
+ * a minimal env (PATH and a private HOME) as hygiene, not as an isolation boundary:
+ * on Linux a same-uid child may read /proc/<ppid>/environ. The trust claim rests on
+ * the sha512-pinned npm 12.2.3 bytes (NPM_PIN).
  */
 async function ensureNpmRoot(): Promise<string> {
   if (npmRoot) return npmRoot;
@@ -526,7 +598,7 @@ async function mutant(guard: string): Promise<Record<string, (a: any, b?: any) =
   return import(pathToFileURL(file).href);
 }
 
-type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[]; bypass: string[] };
+type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[]; bypass: string[]; crash?: string[] };
 
 /**
  * WHAT A MUTATION PROVES, AND WHAT IT DOES NOT (OCORE-56 AC5, addendum 2).
@@ -543,13 +615,16 @@ type Mutation = { guard: string; kind: "reader" | "binding"; predicted: string[]
  * `hidden-name-trailing-slash` is a true bypass under `empty-segment`.
  *
  * `predicted` lists the cases that lose their own refusal message when the guard
- * is dropped. `bypass` lists the subset of `predicted` that the mutant actually
- * ACCEPTS (`error === undefined`); every other predicted case stays refused by a
- * sibling guard, and the test asserts an Error is still thrown for it (OCORE-58 N2).
+ * is dropped. Three disjoint subsets of `predicted` are then possible: `bypass`
+ * lists the cases the mutant actually ACCEPTS (`error === undefined`); `crash`
+ * lists the cases where the mutant throws a TypeError before any sibling guard
+ * runs (`gzip` at `tar.length`, `manifest-present` at `manifest.name`); every
+ * remaining predicted case stays refused by a sibling guard, and the test asserts
+ * an Error is thrown for it that is NOT a TypeError (OCORE-58 N2; OCORE-61 N8).
  */
 const MUTATIONS: Mutation[] = [
   { guard: "bytes", kind: "reader", predicted: ["not-bytes"], bypass: [] },
-  { guard: "gzip", kind: "reader", predicted: ["gzip"], bypass: [] },
+  { guard: "gzip", kind: "reader", predicted: ["gzip"], bypass: [], crash: ["gzip"] },
   { guard: "whole-blocks", kind: "reader", predicted: ["whole-blocks"], bypass: ["whole-blocks"] },
   { guard: "data-after-end", kind: "reader", predicted: ["data-after-first-zero"], bypass: ["data-after-first-zero"] },
   { guard: "checksum", kind: "reader", predicted: ["bad-checksum"], bypass: ["bad-checksum"] },
@@ -602,7 +677,7 @@ const MUTATIONS: Mutation[] = [
   { guard: "manifest-object", kind: "reader", predicted: ["manifest-not-object"], bypass: [] },
   { guard: "manifest-name-field", kind: "reader", predicted: ["manifest-no-name"], bypass: ["manifest-no-name"] },
   { guard: "manifest-version-field", kind: "reader", predicted: ["manifest-no-version"], bypass: ["manifest-no-version"] },
-  { guard: "manifest-present", kind: "binding", predicted: ["manifest-present"], bypass: [] },
+  { guard: "manifest-present", kind: "binding", predicted: ["manifest-present"], bypass: [], crash: ["manifest-present"] },
   { guard: "manifest-name", kind: "binding", predicted: ["manifest-name"], bypass: ["manifest-name"] },
   { guard: "manifest-version", kind: "binding", predicted: ["manifest-version"], bypass: ["manifest-version"] },
   { guard: "manifest-filename", kind: "binding", predicted: ["manifest-filename"], bypass: ["manifest-filename"] },
@@ -614,8 +689,12 @@ test("dropping each guard makes exactly its predicted subset red, and leaves eve
   for (const c of BINDING_CASES) expect(() => bindCandidateManifest(c.manifest, c.input), c.label).toThrow(c.reason);
   expect(() => readCandidateTarball(validArchive())).not.toThrow();
 
-  for (const { guard, kind, predicted, bypass } of MUTATIONS) {
+  for (const { guard, kind, predicted, bypass, crash = [] } of MUTATIONS) {
     for (const label of bypass) expect(predicted, `${guard}: a bypass label must be predicted`).toContain(label);
+    for (const label of crash) {
+      expect(predicted, `${guard}: a crash label must be predicted`).toContain(label);
+      expect(bypass, `${guard}: a crash label is not a bypass`).not.toContain(label);
+    }
     const mod = await mutant(guard);
     const cases: Array<ReaderCase | BindingCase> = kind === "reader" ? readerCases : BINDING_CASES;
     for (const c of cases) {
@@ -631,7 +710,12 @@ test("dropping each guard makes exactly its predicted subset red, and leaves eve
         expect(matched, `${guard} mutant should make ${c.label} red`).toBe(false);
         if (bypass.includes(c.label))
           expect(error, `${guard} mutant should ACCEPT ${c.label} (a true bypass)`).toBeUndefined();
-        else expect(error, `${guard} mutant should still refuse ${c.label} by a sibling guard`).toBeInstanceOf(Error);
+        else if (crash.includes(c.label))
+          expect(error, `${guard} mutant should CRASH ${c.label} with a TypeError`).toBeInstanceOf(TypeError);
+        else {
+          expect(error, `${guard} mutant should still refuse ${c.label} by a sibling guard`).toBeInstanceOf(Error);
+          expect(error, `${guard} mutant should refuse ${c.label} by a sibling guard, not crash with a TypeError`).not.toBeInstanceOf(TypeError);
+        }
       } else expect(matched, `${guard} mutant should leave ${c.label} refusing for its own reason`).toBe(true);
     }
   }
