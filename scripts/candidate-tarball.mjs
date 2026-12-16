@@ -12,11 +12,12 @@
 // node-tar (npm's reader; pacote extracts with strip:1 and only logs warnings)
 // decides a header is INVALID from fields a reader may never use, or decodes
 // them differently, then warns, skips exactly 512 bytes and parses the entry's
-// BODY as the next header (node-tar 7.5.22 header.js:58-143, parse.js:158-198;
-// pacote file.js:19-27). A hidden `package/package.json` header inside the body
-// of an ordinary entry, after the real one, means npm extracts X and then the
-// hidden rc while a naive reader saw only X; the last one wins, and no bad
-// checksum is needed. So this reader requires a BYTE-CANONICAL header:
+// BODY as the next header (node-tar 7.5.22 in npm 12.2.3: header.js:75-183,
+// parse.js:156-202 and 585-608; pacote/lib/file.js:19-27). A hidden
+// `package/package.json` header inside the body of an ordinary entry, after the
+// real one, means npm extracts X and then the hidden rc while a naive reader saw
+// only X; the last one wins, and no bad checksum is needed. So this reader
+// requires a BYTE-CANONICAL header:
 //
 //   - every numeric field is ASCII octal digits followed by a space or NUL
 //     terminator within its own width, with only space or NUL after it (so
@@ -41,9 +42,9 @@
 // trailing-dot/space aliases, exactly one `package/package.json`, two zero
 // blocks and nothing non-zero after them. A type-0 entry whose name ends in `/`
 // is also refused: node-tar re-types it as a size-0 directory
-// (header.js:87-93), so its body is parsed as the next header — the same hidden
-// manifest shape as a non-canonical field, which is why the empty-segment guard
-// covers it and a test proves it.
+// (node-tar 7.5.22 in npm 12.2.3 header.js:123-133), so its body is parsed as
+// the next header — the same hidden manifest shape as a non-canonical field,
+// which is why the empty-segment guard covers it and a test proves it.
 //
 // Each refusal is a one-line guard marked with `// GUARD:<id>` on the line
 // above it, so the tests can drop one guard at a time from this source, import
@@ -54,6 +55,8 @@
 import { gunzipSync } from "node:zlib";
 
 const BLOCK = 512;
+/** Far above the real pack (about 100 KB uncompressed), far below a gzip bomb. */
+const MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const NUL = 0x00;
 const SPACE = 0x20;
 /** The regular-file typeflags: ASCII '0' (what npm pack emits) and NUL (legacy tar). */
@@ -160,12 +163,12 @@ export function readCandidateTarball(bytes) {
   let tar;
   let gzipError;
   try {
-    tar = gunzipSync(bytes);
+    tar = gunzipSync(bytes, { maxOutputLength: MAX_UNCOMPRESSED_BYTES });
   } catch (error) {
     gzipError = error;
   }
   // GUARD:gzip
-  if (gzipError) fail(`the candidate tarball is not gzip: ${gzipError instanceof Error ? gzipError.message : String(gzipError)}`);
+  if (gzipError) fail(`the candidate tarball is not gzip or expands past ${MAX_UNCOMPRESSED_BYTES} bytes: ${gzipError instanceof Error ? gzipError.message : String(gzipError)}`);
   // GUARD:whole-blocks
   if (tar.length % BLOCK !== 0) fail(`the decompressed candidate tarball is ${tar.length} bytes, not a whole number of 512-byte blocks; refusing`);
   const entries = [];
@@ -244,6 +247,10 @@ export function readCandidateTarball(bytes) {
     const lowered = name.toLowerCase();
     // GUARD:duplicate-name
     if (seenNames.has(lowered)) fail(`the tarball entry ${JSON.stringify(name)} duplicates another entry case-insensitively; the last one wins in npm; refusing`);
+    // One path cannot be both a file and a directory: `package/a` as a file and
+    // `package/a/b` as another entry extract inconsistently, so refuse both orders.
+    // GUARD:directory-prefix
+    if ([...seenNames].some((seen) => lowered.startsWith(`${seen}/`) || seen.startsWith(`${lowered}/`))) fail(`the tarball entry ${JSON.stringify(name)} is also a directory prefix of another entry; a path cannot be both a file and a directory; refusing`);
     seenNames.add(lowered);
     // GUARD:truncated
     if (offset + BLOCK + Math.ceil(size / BLOCK) * BLOCK > tar.length) fail(`the tarball entry ${JSON.stringify(name)} declares ${size} bytes, which runs past the end of the archive; refusing`);
