@@ -89,8 +89,8 @@ process.stdout.write(JSON.stringify({ version: "1.2.3" }) + "\\n");
   chmodSync(path, 0o755);
 }
 
-test("the accepted set names exactly context and tasks", () => {
-  expect(acceptedSet()).toBe("context, tasks");
+test("the accepted set names exactly context, tasks and tracker", () => {
+  expect(acceptedSet()).toBe("context, tasks, tracker");
 });
 
 const VALID_VERSIONS = [
@@ -209,7 +209,7 @@ test("opum add rejects an unknown module and installs nothing (AC1)", () => {
   const io = memoryIo();
   const deps = fakeDeps();
   expect(addModule("nope", io, deps)).toBe(1);
-  expect(io.err).toContain("accepted modules: context, tasks");
+  expect(io.err).toContain("accepted modules: context, tasks, tracker");
   expect(deps.runs).toEqual([]);
 });
 
