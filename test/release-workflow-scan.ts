@@ -313,7 +313,7 @@ export const RELEASE_INPUTS = {
   },
   tag: {
     description:
-      "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N or the candidate's 1.0.0; latest stages the stable 1.0.0 for promotion. Both refuse an absent prior latest. Ignored in candidate mode.",
+      "The dist-tag in release mode: release-candidate stages a 1.0.0-rc.N; latest stages the stable 1.0.0 (a stored 1.0.0 candidate, or a promotion; DEC-331 (a8)). Both refuse an absent prior latest. Ignored in candidate mode.",
     type: "choice",
     options: ["release-candidate", "latest"],
     default: "release-candidate",
