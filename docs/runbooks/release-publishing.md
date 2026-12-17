@@ -112,11 +112,14 @@ The jobs run in order:
 Staging publishes **nothing live**. The run ends with the version staged and the
 exact next command in the job summary.
 
-To stage a **stored candidate** instead of packing, pass the candidate run's id:
+To stage a **stored candidate** instead of packing, pass the candidate run's id
+with `tag=latest` (DEC-331 (a8): Core stages its stored 1.0.0 candidate with
+`tag=latest`; the npm stage and the operator's 2FA are the gate, and Core needs
+no promote route):
 
 ```
 gh workflow run release.yml --ref main \
-  -f version=1.0.0 -f tag=release-candidate -f candidate_run_id=<candidate run id>
+  -f version=1.0.0 -f tag=latest -f candidate_run_id=<candidate run id>
 ```
 
 The package job then downloads that run's `candidate-tarballs` and

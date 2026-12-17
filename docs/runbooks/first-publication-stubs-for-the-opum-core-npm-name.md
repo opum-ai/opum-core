@@ -132,9 +132,10 @@ Record, on OCORE-2, the `dist-tags` read, the `dist.integrity` match and the
 
 ## What this does not do
 
-- It does not change promotion code. `scripts/promote-release.mjs` (OCORE-7)
-  records the `0.0.0` prior exactly as DEC-325 says; the 28 December promotion
-  is the verification that it succeeds with that prior.
+- It does not change the release route. The `0.0.0` prior leaves `latest` on a
+  plain release exactly as DEC-325 says; the 28 December stage of the stored
+  `1.0.0` candidate with `tag=latest` (DEC-331 (a8)) is the verification that it
+  succeeds with that prior.
 - It does not publish any product code. The only bytes published are the stub's
   manifest, README and notice bin.
 - It does not unpublish anything. A registry name, once reserved, stays
