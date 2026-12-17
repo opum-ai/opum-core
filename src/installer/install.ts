@@ -470,7 +470,13 @@ function pairTarget(
   return { ok: true, target };
 }
 
+/**
+ * The group's name in update refusal text (OCORE-64): a multi-member version
+ * line is `pair context+tasks`; a one-member group is `module tracker`, never
+ * `pair tracker` (opum-doc ruling on OCORE-64).
+ */
 function pairName(members: readonly KnownModule[]): string {
+  if (members.length === 1 && members[0] !== undefined) return `module ${members[0].id}`;
   return `pair ${members.map((module) => module.id).sort().join("+")}`;
 }
 
