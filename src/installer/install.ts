@@ -183,10 +183,17 @@ function refuseVersion(
  * REASON as well as to the source (OCORE-52 N-6): a deprecated version is not
  * fixed by "wait for a 1.x release" when the user may already be on a 1.x
  * line, so the deprecation reason names a release the registry does not mark
- * deprecated instead.
+ * deprecated instead. A one-member version-line group has no pair-mate to
+ * name (OCORE-65), so its advice keeps only the wait wording, matching the
+ * `opum update` refusal.
  */
-function installFix(mateId: string | undefined, reason: "floor" | "deprecated"): string {
+function installFix(
+  hasMate: boolean,
+  mateId: string | undefined,
+  reason: "floor" | "deprecated",
+): string {
   const release = reason === "floor" ? "a 1.x release" : "a release the registry does not mark deprecated";
+  if (!hasMate) return `wait for ${release}`;
   return mateId === undefined
     ? `install the pair-mate first, or wait for ${release}`
     : `update ${mateId} to ${release}, or wait for one`;
@@ -270,8 +277,13 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   let deprecated = false;
   // Where the resolved version came from: a mate's pair-locked version, or the registry latest.
   let mateId: string | undefined;
+  // Whether this module shares its version line with another row at all
+  // (OCORE-65): a one-member group (tracker) has no pair-mate, so its refusal
+  // must not tell the user to install one. Separate from `mateId`, which stays
+  // undefined when a multi-member pair's mate is simply not installed.
+  const mate = mateOf(module);
+  const hasMate = mate !== undefined;
   if (ADD_USES_PAIR_MATE_VERSION) {
-    const mate = mateOf(module);
     if (mate !== undefined) {
       const mateVersion = deps.installedVersion(manager, mate.packageName);
       if (mateVersion !== null) {
@@ -318,12 +330,12 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   if (isBelowInstallFloor(version))
     return refuseBelowFloor(io, module.packageName, version, {
       verb: "install",
-      fix: installFix(mateId, "floor"),
+      fix: installFix(hasMate, mateId, "floor"),
     });
   if (deprecated)
     return refuseDeprecated(io, module.packageName, version, {
       verb: "install",
-      fix: installFix(mateId, "deprecated"),
+      fix: installFix(hasMate, mateId, "deprecated"),
     });
 
   const spec = `${module.packageName}@${version}`;
