@@ -3,8 +3,9 @@
 `0.0.0` packages that reserve Opum Core's npm names before the first `1.0.0`
 release candidate is staged (OCORE-2, DEC-325 option A). A package's first
 publish sets `latest` whatever dist-tag is used, so without a prior release the
-promotion tool refuses the rc as a prerelease prior, or leaves the rc on
-`latest` for a held launch.
+first rc could sit on `latest`; the release plan refuses an absent prior
+`latest` for either tag. Core has no promote route: its stored `1.0.0` candidate
+stages under `tag=latest` (DEC-331 (a8)).
 
 | directory | package name |
 | --- | --- |
