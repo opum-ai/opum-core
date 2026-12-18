@@ -1,11 +1,12 @@
 // OCORE-2 (DEC-325 option A): the reservation stubs that give the first 1.0.0
-// promotion a plain prior `latest`.
+// stage a plain prior `latest`.
 //
 // A package's FIRST publish sets `latest` whatever dist-tag is used, so staging
-// 1.0.0-rc.N onto a name with no prior release leaves an rc on `latest`;
-// promotion then refuses a prerelease prior. Publishing 0.0.0 first leaves
-// `latest` on a plain release, and the existing promotion path needs no change
-// (DEC-325 option A, accepted by the operator 2026-12-09).
+// 1.0.0-rc.N onto a name with no prior release would leave an rc on `latest`;
+// the release plan refuses an absent prior `latest` for either tag. Publishing
+// 0.0.0 first leaves `latest` on a plain release, and the stored 1.0.0
+// candidate stages under tag=latest (DEC-331 (a8); Core has no promote route).
+// Accepted by the operator 2026-12-09 (DEC-325 option A).
 //
 // This script packages the committed stub sources and prints the operator's
 // commands. It publishes nothing: every publish is tier 3, run first-party by

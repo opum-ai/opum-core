@@ -2,7 +2,7 @@
 # yaml-language-server: $schema=../../.lore/schemas/runbook.schema.json
 type: Runbook
 title: First-publication stub for the @opum-ai/core npm name
-summary: How the operator publishes the 0.0.0 reservation stub so the first 1.0.0 promotion has a plain prior latest (DEC-325 option A).
+summary: How the operator publishes the 0.0.0 reservation stub so @opum-ai/core has a plain prior latest before the first 1.0.0 stage (DEC-325 option A; DEC-331 (a8)).
 status: stable
 ---
 
@@ -10,12 +10,13 @@ status: stable
 
 ## Purpose
 
-Give the first `1.0.0` promotion of `@opum-ai/core` a plain prior `latest` to
-record. A package's **first** publish sets `latest` whatever dist-tag is used,
+Give `@opum-ai/core` a plain prior `latest` before its first `1.0.0` stage.
+A package's **first** publish sets `latest` whatever dist-tag is used,
 so staging `1.0.0-rc.N` onto a name with no prior release would leave an rc on
-`latest`; promotion then refuses it, because a promotion records a plain
-`X.Y.Z` prior. Publishing `0.0.0` first leaves `latest` on a plain release, and
-the existing promotion path needs no change.
+`latest`; the release plan refuses an absent prior `latest` for either tag.
+Publishing `0.0.0` first leaves `latest` on a plain release, and the stored
+`1.0.0` candidate then stages under `tag=latest` (DEC-331 (a8); Core has no
+promote route).
 
 This runbook prepares the operator's sitting (DEC-325 option A, accepted
 2026-12-09; the a2 relay to team-lead confirms it covers every name in a release
