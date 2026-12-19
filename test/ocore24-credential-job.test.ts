@@ -741,27 +741,27 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(existsSync(join(nodeWrong.temp, "ocore24-work", "manifest.json")), "NODETAR wrong node: the node script never ran").toBe(false);
 });
 
-test("BOTH environments: each wrong-node control refuses with the node sha256 text whether the host node's hash equals the pin or differs from it", () => {
-  // OCORE-68 (DEC-331 G1): the release package job runs under setup-node 22.24.0, the build the
-  // workflow pins, so there the host node's sha256 EQUALS the pin; main CI's source gates install
-  // no node, so their image's node DIFFERS from it. Force both relations on any host:
-  //   (i) rewrite each control's pin to sha256(this host's node): the release job's relation;
-  //   (ii) rewrite a pin equal to this host's node to one that differs: main CI's relation.
-  // Each control must still refuse with its OWN node sha256 text, never the later sha512 tarball
-  // text. A control that keeps a pin that can equal the host node (the OCORE-68 defect) accepts
-  // the node in arm (i) or reaches the sha512 refusal, turning this row red on every host — not
-  // only on the release runner whose node happens to be the pinned build.
-  const differingPin = NODE_PIN === NODE_B64 ? `${"B".repeat(43)}=` : NODE_PIN;
-  const controls: Array<[label: string, control: string]> = [
-    ["VERIFY_NODE", WRONG_NODE_VERIFY_RUN],
-    ["TOKEN", WRONG_NODE_TOKEN_RUN],
-    ["NODETAR", WRONG_NODE_NODETAR_RUN],
-  ];
-  const arms: Array<[label: string, relation: (step: string) => string]> = [
-    ["host node hash equals the pin (release job)", (step) => step.split(NODE_PIN).join(NODE_B64)],
-    ["host node hash differs from the pin (main CI)", (step) => step.split(NODE_B64).join(differingPin)],
-  ];
-  for (const [name, control] of controls) {
+// OCORE-68 (DEC-331 G1): one row per wrong-node control, so a mutant of one control reddens
+// exactly that control's row. The release package job runs under setup-node 22.24.0, the build
+// the workflow pins, so there the host node's sha256 EQUALS the pin; main CI's source gates
+// install no node, so their image's node DIFFERS from it. Each row forces both relations on any
+// host: (i) rewrites the control's pin to sha256(this host's node), the release job's relation;
+// (ii) rewrites a pin equal to this host's node to one that differs, main CI's relation. The
+// control must still refuse with its OWN node sha256 text, never the later sha512 tarball text.
+// A control that keeps a pin that can equal the host node (the OCORE-68 defect) accepts the node
+// in arm (i) or reaches the sha512 refusal, turning that control's row red on every host — not
+// only on the release runner whose node happens to be the pinned build.
+for (const [name, control] of [
+  ["VERIFY_NODE", WRONG_NODE_VERIFY_RUN],
+  ["TOKEN", WRONG_NODE_TOKEN_RUN],
+  ["NODETAR", WRONG_NODE_NODETAR_RUN],
+] as const) {
+  test(`BOTH environments (${name}): the wrong-node control refuses with the node sha256 text whether the host node's hash equals the pin or differs from it`, () => {
+    const differingPin = NODE_PIN === NODE_B64 ? `${"B".repeat(43)}=` : NODE_PIN;
+    const arms: Array<[label: string, relation: (step: string) => string]> = [
+      ["host node hash equals the pin (release job)", (step) => step.split(NODE_PIN).join(NODE_B64)],
+      ["host node hash differs from the pin (main CI)", (step) => step.split(NODE_B64).join(differingPin)],
+    ];
     for (const [arm, relation] of arms) {
       const r = runner(relation(control));
       const why = `${name} / ${arm}: ${out(r)}`;
@@ -769,8 +769,8 @@ test("BOTH environments: each wrong-node control refuses with the node sha256 te
       expect(r.result.stdout, why).toContain("the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch)");
       expect(r.result.stdout, why).not.toContain("sha512 mismatch");
     }
-  }
-});
+  });
+}
 
 test("the node-tar step loads only from the proven npm root when the toolcache bin is a symlink", async () => {
   // opum-doc required change: the node-tar step once reassigned npmroot="$bin/../lib/node_modules/npm",
