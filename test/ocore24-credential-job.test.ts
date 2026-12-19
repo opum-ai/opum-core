@@ -688,7 +688,9 @@ test("the install step hash-verifies the pinned node and npm 12.2.3 tree before 
 test("the node identity step is the first node-touch of this job's own steps and refuses a binary that is not the pinned build", () => {
   const good = runner(withNodePin(VERIFY_NODE_RUN));
   expect(good.result.status, out(good)).toBe(0);
-  const bad = runner(WRONG_NODE_VERIFY_RUN); // the guaranteed-wrong hash vs this host's node
+  // OCORE-68 review N2: route the control through the pin-equals-host rewrite, so a call site
+  // reverted to withNodePin(VERIFY_NODE_RUN) (the host node's own hash) fails on any host.
+  const bad = runner(withNodePin(WRONG_NODE_VERIFY_RUN));
   expect(bad.result.status).toBe(1);
   expect(bad.result.stdout).toContain("sha256 mismatch");
 });
@@ -703,7 +705,7 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(tampered.result.status, "TOKEN tampered tree").toBe(1);
   expect(tampered.result.stdout).toContain("toolchain tree");
   expect(tampered.calls.length, "TOKEN tampered tree: no npm ran").toBe(0);
-  const wrongNode = runner(WRONG_NODE_TOKEN_RUN);
+  const wrongNode = runner(withNodePin(WRONG_NODE_TOKEN_RUN));
   expect(wrongNode.result.status, "TOKEN wrong node").toBe(1);
   expect(wrongNode.result.stdout).toContain("sha256 mismatch");
   expect(wrongNode.calls.length, "TOKEN wrong node: no npm ran").toBe(0);
@@ -735,41 +737,60 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(nodeTampered.result.status, "NODETAR tampered tree").toBe(1);
   expect(nodeTampered.result.stdout).toContain("toolchain tree");
   expect(existsSync(join(nodeTampered.temp, "ocore24-work", "manifest.json")), "NODETAR tampered: the node script never ran").toBe(false);
-  const nodeWrong = realRun(WRONG_NODE_NODETAR_RUN);
+  const nodeWrong = realRun(withNodePin(WRONG_NODE_NODETAR_RUN));
   expect(nodeWrong.result.status, "NODETAR wrong node").toBe(1);
   expect(nodeWrong.result.stdout).toContain("sha256 mismatch");
   expect(existsSync(join(nodeWrong.temp, "ocore24-work", "manifest.json")), "NODETAR wrong node: the node script never ran").toBe(false);
 });
 
-// OCORE-68 (DEC-331 G1): one row per wrong-node control, so a mutant of one control reddens
-// exactly that control's row. The release package job runs under setup-node 22.24.0, the build
-// the workflow pins, so there the host node's sha256 EQUALS the pin; main CI's source gates
-// install no node, so their image's node DIFFERS from it. Each row forces both relations on any
-// host: (i) rewrites the control's pin to sha256(this host's node), the release job's relation;
-// (ii) rewrites a pin equal to this host's node to one that differs, main CI's relation. The
-// control must still refuse with its OWN node sha256 text, never the later sha512 tarball text.
-// A control that keeps a pin that can equal the host node (the OCORE-68 defect) accepts the node
-// in arm (i) or reaches the sha512 refusal, turning that control's row red on every host — not
-// only on the release runner whose node happens to be the pinned build.
-for (const [name, control] of [
+// OCORE-68 (DEC-331 G1): one row per (control, arm) pair, so each case is visible on its own and
+// a mutant of one control reddens exactly that control's pin-equals-host row (review N3). The
+// release package job runs under setup-node 22.24.0, the build the workflow pins, so there the
+// host node's sha256 EQUALS the pin; main CI's source gates install no node, so their image's
+// node DIFFERS from it. Each row forces one relation on any host: (i) rewrites the control's pin
+// to sha256(this host's node), the release job's relation; (ii) rewrites a pin equal to this
+// host's node to one that differs, main CI's relation. The control must still refuse with its
+// OWN node sha256 text, never the later sha512 tarball text. A control that keeps a pin that can
+// equal the host node (the OCORE-68 defect) accepts the node in arm (i) or reaches the sha512
+// refusal, turning that control's arm-(i) row red on every host — not only on the release runner
+// whose node happens to be the pinned build.
+const BOTH_ENVIRONMENT_CONTROLS: Array<[label: string, control: string]> = [
   ["VERIFY_NODE", WRONG_NODE_VERIFY_RUN],
   ["TOKEN", WRONG_NODE_TOKEN_RUN],
   ["NODETAR", WRONG_NODE_NODETAR_RUN],
-] as const) {
-  test(`BOTH environments (${name}): the wrong-node control refuses with the node sha256 text whether the host node's hash equals the pin or differs from it`, () => {
-    const differingPin = NODE_PIN === NODE_B64 ? `${"B".repeat(43)}=` : NODE_PIN;
-    const arms: Array<[label: string, relation: (step: string) => string]> = [
-      ["host node hash equals the pin (release job)", (step) => step.split(NODE_PIN).join(NODE_B64)],
-      ["host node hash differs from the pin (main CI)", (step) => step.split(NODE_B64).join(differingPin)],
-    ];
-    for (const [arm, relation] of arms) {
+];
+const BOTH_ENVIRONMENT_ARMS: Array<[label: string, expectsHostMatch: boolean, relation: (step: string) => string]> = [
+  ["host node hash equals the pin (release job)", true, (step) => step.split(NODE_PIN).join(NODE_B64)],
+  [
+    "host node hash differs from the pin (main CI)",
+    false,
+    (step) => step.split(NODE_B64).join(NODE_PIN === NODE_B64 ? `${"B".repeat(43)}=` : NODE_PIN),
+  ],
+];
+for (const [name, control] of BOTH_ENVIRONMENT_CONTROLS) {
+  for (const [arm, expectsHostMatch, relation] of BOTH_ENVIRONMENT_ARMS) {
+    test(`BOTH environments (${name}, ${arm}): the wrong-node control refuses with the node sha256 text`, () => {
+      // OCORE-68 review N1: prove this arm really creates the relation it names, so a broken
+      // relation lambda cannot go silently green. Arm (i) makes the unmodified node-identity
+      // step accept this host's node and lets the TOKEN step reach its npm check (its only
+      // refusal there is the later sha512 mismatch); arm (ii) makes the node-identity step
+      // refuse this host's node with the node sha256 text.
+      const probeVerify = runner(relation(VERIFY_NODE_RUN));
+      if (expectsHostMatch) {
+        expect(probeVerify.result.status, out(probeVerify)).toBe(0);
+        const probeToken = runner(relation(TOKEN_RUN));
+        expect(probeToken.result.stdout, "arm (i) passes the node check").not.toContain("sha256 mismatch");
+      } else {
+        expect(probeVerify.result.status, out(probeVerify)).toBe(1);
+        expect(probeVerify.result.stdout).toContain("sha256 mismatch");
+      }
       const r = runner(relation(control));
       const why = `${name} / ${arm}: ${out(r)}`;
       expect(r.result.status, why).toBe(1);
       expect(r.result.stdout, why).toContain("the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch)");
       expect(r.result.stdout, why).not.toContain("sha512 mismatch");
-    }
-  });
+    });
+  }
 }
 
 test("the node-tar step loads only from the proven npm root when the toolcache bin is a symlink", async () => {
@@ -1189,6 +1210,7 @@ function divergenceTarball(kind: "pax-newline" | "lone-zero" | "signed-checksum"
 function nodetarRun(bytes: Buffer, npmTgz: Buffer) {
   const run = withNodePin(NODETAR_RUN);
   expect(run).toContain(NODE_B64);
+  expect(NODE_PIN === NODE_B64 || !run.includes(NODE_PIN)).toBe(true); // N4: on a dev host the rewrite removed the original pin
   return runner(run, {
     before: ({ bin, temp, cwd }) => {
       installToolchain(temp, bin, npmTgz);
