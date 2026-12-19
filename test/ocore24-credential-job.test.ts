@@ -331,6 +331,19 @@ const NODE_B64 = createHash("sha256").update(readFileSync(REAL_NODE)).digest("ba
 /** Rewrite a step that carries TOOLCHAIN_PROOF so its node hash pin matches this host's node. */
 const withNodePin = (run: string) => run.split(NODE_PIN).join(NODE_B64);
 /**
+ * OCORE-68 (DEC-331 G1): the guaranteed-wrong node hash, the same value the scanner mutation and
+ * the install step's wrong-node case already use. The release package job runs under setup-node's
+ * 22.24.0 linux-x64 node, whose sha256 IS NODE_PIN, so there the host node's hash equals the pin
+ * and a wrong-node control that kept NODE_PIN would accept the host node. Each wrong-node control
+ * replaces its step's node pin with this value, so it refuses for the node sha256 reason in either
+ * environment: host node equal to the pin (the release job) or differing from it (main CI).
+ */
+const WRONG_NODE_HASH = `${"A".repeat(43)}=`;
+/** The wrong-node controls: each guarded step with its node hash pin replaced by the guaranteed-wrong hash. */
+const WRONG_NODE_VERIFY_RUN = VERIFY_NODE_RUN.split(NODE_PIN).join(WRONG_NODE_HASH);
+const WRONG_NODE_TOKEN_RUN = TOKEN_RUN.split(NODE_PIN).join(WRONG_NODE_HASH);
+const WRONG_NODE_NODETAR_RUN = NODETAR_RUN.split(NODE_PIN).join(WRONG_NODE_HASH);
+/**
  * Fleet finding 6: the proof re-verifies the sha512 of the copy it extracts, so a fixture that installs
  * the fake toolchain must pin that fake's sha512 too. The real-tarball fixtures keep the true NPM_PIN.
  */
@@ -675,7 +688,7 @@ test("the install step hash-verifies the pinned node and npm 12.2.3 tree before 
 test("the node identity step is the first node-touch of this job's own steps and refuses a binary that is not the pinned build", () => {
   const good = runner(withNodePin(VERIFY_NODE_RUN));
   expect(good.result.status, out(good)).toBe(0);
-  const bad = runner(VERIFY_NODE_RUN); // the linux pin vs this host's node
+  const bad = runner(WRONG_NODE_VERIFY_RUN); // the guaranteed-wrong hash vs this host's node
   expect(bad.result.status).toBe(1);
   expect(bad.result.stdout).toContain("sha256 mismatch");
 });
@@ -690,7 +703,7 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(tampered.result.status, "TOKEN tampered tree").toBe(1);
   expect(tampered.result.stdout).toContain("toolchain tree");
   expect(tampered.calls.length, "TOKEN tampered tree: no npm ran").toBe(0);
-  const wrongNode = runner(TOKEN_RUN);
+  const wrongNode = runner(WRONG_NODE_TOKEN_RUN);
   expect(wrongNode.result.status, "TOKEN wrong node").toBe(1);
   expect(wrongNode.result.stdout).toContain("sha256 mismatch");
   expect(wrongNode.calls.length, "TOKEN wrong node: no npm ran").toBe(0);
@@ -722,10 +735,41 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
   expect(nodeTampered.result.status, "NODETAR tampered tree").toBe(1);
   expect(nodeTampered.result.stdout).toContain("toolchain tree");
   expect(existsSync(join(nodeTampered.temp, "ocore24-work", "manifest.json")), "NODETAR tampered: the node script never ran").toBe(false);
-  const nodeWrong = realRun(NODETAR_RUN);
+  const nodeWrong = realRun(WRONG_NODE_NODETAR_RUN);
   expect(nodeWrong.result.status, "NODETAR wrong node").toBe(1);
   expect(nodeWrong.result.stdout).toContain("sha256 mismatch");
   expect(existsSync(join(nodeWrong.temp, "ocore24-work", "manifest.json")), "NODETAR wrong node: the node script never ran").toBe(false);
+});
+
+test("BOTH environments: each wrong-node control refuses with the node sha256 text whether the host node's hash equals the pin or differs from it", () => {
+  // OCORE-68 (DEC-331 G1): the release package job runs under setup-node 22.24.0, the build the
+  // workflow pins, so there the host node's sha256 EQUALS the pin; main CI's source gates install
+  // no node, so their image's node DIFFERS from it. Force both relations on any host:
+  //   (i) rewrite each control's pin to sha256(this host's node): the release job's relation;
+  //   (ii) rewrite a pin equal to this host's node to one that differs: main CI's relation.
+  // Each control must still refuse with its OWN node sha256 text, never the later sha512 tarball
+  // text. A control that keeps a pin that can equal the host node (the OCORE-68 defect) accepts
+  // the node in arm (i) or reaches the sha512 refusal, turning this row red on every host — not
+  // only on the release runner whose node happens to be the pinned build.
+  const differingPin = NODE_PIN === NODE_B64 ? `${"B".repeat(43)}=` : NODE_PIN;
+  const controls: Array<[label: string, control: string]> = [
+    ["VERIFY_NODE", WRONG_NODE_VERIFY_RUN],
+    ["TOKEN", WRONG_NODE_TOKEN_RUN],
+    ["NODETAR", WRONG_NODE_NODETAR_RUN],
+  ];
+  const arms: Array<[label: string, relation: (step: string) => string]> = [
+    ["host node hash equals the pin (release job)", (step) => step.split(NODE_PIN).join(NODE_B64)],
+    ["host node hash differs from the pin (main CI)", (step) => step.split(NODE_B64).join(differingPin)],
+  ];
+  for (const [name, control] of controls) {
+    for (const [arm, relation] of arms) {
+      const r = runner(relation(control));
+      const why = `${name} / ${arm}: ${out(r)}`;
+      expect(r.result.status, why).toBe(1);
+      expect(r.result.stdout, why).toContain("the toolcache Node 22.24.0 binary is not the pinned linux-x64 build (sha256 mismatch)");
+      expect(r.result.stdout, why).not.toContain("sha512 mismatch");
+    }
+  }
 });
 
 test("the node-tar step loads only from the proven npm root when the toolcache bin is a symlink", async () => {
@@ -1144,7 +1188,7 @@ function divergenceTarball(kind: "pax-newline" | "lone-zero" | "signed-checksum"
 /** Runs the node-tar parity step for real: the fixture node (a copy), the REAL npm 12.2.3 tree installed at the npm root, and the tarball at dl/. */
 function nodetarRun(bytes: Buffer, npmTgz: Buffer) {
   const run = withNodePin(NODETAR_RUN);
-  expect(run).not.toBe(NODETAR_RUN);
+  expect(run).toContain(NODE_B64);
   return runner(run, {
     before: ({ bin, temp, cwd }) => {
       installToolchain(temp, bin, npmTgz);
