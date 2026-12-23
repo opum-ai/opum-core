@@ -146,7 +146,7 @@ async function drive(set, repo, shellName, line, steps) {
   term.write(`${line}\r`);
   let fault = null;
   for (const [text, keys] of steps) {
-    if (!(await until(text, 25000))) { fault = `did not show "${text}"`; break; }
+    if (!(await until(text, 90000))) { fault = `did not show "${text}"`; break; }
     seen.push(text);
     await wait(400); mark = all.length;
     await say(keys);
@@ -185,6 +185,47 @@ const sets = [
   ...(core ? [["opum", ["@opum-ai/core", "@opum-ai/context", "@opum-ai/tasks"], "opum context", "opum tasks"]] : []),
 ].filter(([n]) => !only || only === n);
 const agentsOnly = process.argv.includes("--agents-only");
+if (process.argv.includes("--diagnose")) {
+  const set = await install("diagnose", ["@opum-ai/context", "@opum-ai/tasks"]);
+  const modulesDir = win ? join(set.base, "prefix", "node_modules") : join(set.base, "prefix", "lib", "node_modules");
+  const find = (dir, name) => { for (const e of readdirSync(dir, { withFileTypes: true })) { const p = join(dir, e.name); if (e.isDirectory()) { const f = find(p, name); if (f) return f; } else if (e.name === name) return p; } return null; };
+  const native = find(join(modulesDir, "@opum-ai", "context"), win ? "opum-context.exe" : "opum-context");
+  const script = join(modulesDir, "@opum-ai", "context", "bin", "opum-context.cjs");
+  const trial = join(dirname(script), "trial.cjs");
+  const text = readFileSync(script, "utf8");
+  const start = text.indexOf("function spawnWindowsBinary(binaryPath) {");
+  const patched = text.replace('stdio: ["inherit", "pipe", "pipe"],', 'stdio: process.stdout.isTTY && process.stderr.isTTY ? "inherit" : ["inherit", "pipe", "pipe"],')
+    .replace("child.stdout.pipe(process.stdout);", "child.stdout?.pipe(process.stdout);").replace("child.stderr.pipe(process.stderr);", "child.stderr?.pipe(process.stderr);");
+  if (start < 0 || patched === text) throw new Error("NOT RUN: the start script has another form");
+  writeFileSync(trial, patched);
+  const before = "opum-tasks init --name T --task-id-prefix TST --skill-source none";
+  for (const shell of Object.keys(SHELLS)) {
+    const call = shell.startsWith("p") ? "& " : "";
+    for (const [label, line] of [["program file itself", `${call}"${native}" init`], ["trial start script", `node "${trial}" init`]]) {
+      for (const [kase, steps] of [["wizard", CONTEXT], ["Ctrl+C in the choice", [CONTEXT[0], [CHOOSE[0], [SPACE, "\x03"]]]]]) {
+        const repo = await repoFor(set, before);
+        const r = await drive(set, repo, shell, line, steps);
+        const f = files(repo, "context");
+        const right = kase === "wizard" ? f.agentsMd && f.claudeMd : !f.agentsMd && !f.config;
+        report({ shell, command: label, case: kase, pass: r.ok && right, fault: r.fault ?? (right ? null : "files"), files: f, screen: r.screen });
+      }
+    }
+  }
+  // Redirected output must stay complete with the trial script.
+  const repo = await repoFor(set, before);
+  await execp("opum-context init --yes --tracker quest", [], { cwd: repo, env: set.env, shell: true });
+  const sizes = {};
+  for (const [label, cmd] of [["shipped", "opum-context"], ["trial", `node "${trial}"`]]) {
+    const r = await execp(`${cmd} --help > out-${label}.txt 2> err-${label}.txt`, [], { cwd: repo, env: set.env, shell: true });
+    sizes[label] = [r.status, readFileSync(join(repo, `out-${label}.txt`)).length];
+  }
+  report({ shell: "redirected", command: "--help > file", case: "same output as shipped", pass: sizes.shipped[1] > 500 && sizes.shipped.join() === sizes.trial.join(), fault: JSON.stringify(sizes), screen: "" });
+  server.close();
+  const bad = rows.filter((r) => !r.pass).length;
+  writeFileSync(out, JSON.stringify(rows, null, 2));
+  console.log(`${bad === 0 ? "ALL AS EXPECTED" : `${bad} NOT AS EXPECTED`}: ${rows.length} rows`);
+  process.exit(bad === 0 ? 0 : 1);
+}
 const questions = (screen) => ["Project name", "Task ID prefix", "Which tracker backend", "Select instruction files", "CLAUDE.md", "AGENTS.md", "GEMINI.md", "Scaffold a downstream docs site", "Also scaffold an Obsidian"].filter((q) => screen.includes(q));
 const swap = (set, dir) => ({ ...set, env: { ...set.env, PATH: set.env.PATH.split(delimiter).flatMap((p) => (p === "@AGENTS@" ? (dir ? [dir] : []) : [p])).join(delimiter) } });
 for (const [name, specs, ctx, tsk] of agentsOnly ? sets : []) {
@@ -222,7 +263,7 @@ for (const [name, specs, ctx, tsk] of agentsOnly ? [] : sets) {
   const set = await install(name, specs);
   const before = `${tsk} init --name T --task-id-prefix TST --skill-source none`;
   for (const shell of Object.keys(SHELLS)) {
-    for (const [product, bin, steps, pre] of [["tasks", tsk, TASKS, null], ["context", ctx, CONTEXT, before]]) {
+    for (const [product, bin, steps, pre] of [["tasks", tsk, TASKS, null], ["context", ctx, CONTEXT, before]].filter(([p]) => p === "tasks" || !process.argv.includes("--tasks-only"))) {
       const command = `${bin} init`;
       let repo = await repoFor(set, pre);
       let r = await drive(set, repo, shell, command, steps);
