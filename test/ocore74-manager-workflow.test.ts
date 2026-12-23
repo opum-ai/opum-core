@@ -65,7 +65,19 @@ test("after the build, node smoke packs the tarball and runs the proof with both
   expect(runnerNpm).toContain('--npm "$(command -v npm)"');
   expect(npm12).toContain("npm@12.2.3");
   expect(npm12).toContain("--ignore-scripts");
-  expect(npm12).toContain("node_modules/npm/bin/npm-cli.js");
+  // The real files npm writes: a global prefix, and its own npm command.
+  expect(npm12).toContain('npm install -g --prefix "$tool"');
+  expect(npm12).toContain('npm12="$tool/npm"');
+  expect(npm12).toContain('npm12="$tool/bin/npm"');
+  for (const run of [runnerNpm, npm12]) {
+    expect(run).toContain("grep -E '^MANAGER DETECTION: ALL [1-9][0-9]* PASS'");
+  }
+});
+
+test("the checkout's list refusal is checked by its reason, not only its exit code", () => {
+  const run = runs.find((text) => text.includes("node bin/opum.cjs list")) ?? "";
+  expect(run).toContain('"$code" -ne 6');
+  expect(run).toContain("the global folder of the npm on PATH is");
 });
 
 test("the proof script exists and every node-smoke action is SHA-pinned", () => {

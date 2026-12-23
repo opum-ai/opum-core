@@ -264,14 +264,20 @@ function installArgs(manager: PackageManager, specs: readonly string[]): string[
 type ManagerRefusal = Extract<ManagerDetection, { ok: false }>;
 
 /** The tool's own global-install command prefix in a refusal text. */
-function installCommandName(tool: "pnpm" | "yarn"): string {
+function installCommandName(tool: "pnpm" | "yarn" | "volta"): string {
+  if (tool === "volta") return "volta install";
   return tool === "pnpm" ? "pnpm add -g" : "yarn global add";
+}
+
+/** Both facts of an `other` refusal: where this opum runs from, and npm's global folder. */
+function otherFolders(refusal: Extract<ManagerRefusal, { kind: "other" }>): string {
+  return `this opum runs from ${refusal.detail}, but the global folder of the npm on PATH is ${refusal.npmRoot}`;
 }
 
 /**
  * One plain-English refusal text for `opum add`/`opum update` when detection
  * reports a manager other than a global npm or bun install (OCORE-74). It
- * starts with `opum: ` and says nothing was changed. For pnpm/yarn the install
+ * starts with `opum: ` and says nothing was changed. For pnpm/yarn/Volta the install
  * command is named; a pair member's version comes from its partner's own
  * command (never the legacy alias) when that prints one exact version, and is
  * never invented when it does not.
@@ -282,15 +288,14 @@ function managerRefusalText(
   moduleId: string | undefined,
   deps: InstallerDeps,
 ): string {
-  const { kind, detail } = refusal;
-  if (kind === "other") {
-    return `opum: this opum runs from ${detail}, which is not a global npm or bun install. Nothing was changed. Install it globally with: npm install -g @opum-ai/core\n`;
+  if (refusal.kind === "other") {
+    return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g @opum-ai/core\n`;
   }
-  if (kind === "unreadable") {
-    return `opum: this opum could not tell which package manager installed it: ${detail}. Nothing was changed. Repair npm or PATH and try again.\n`;
+  if (refusal.kind === "unreadable") {
+    return `opum: this opum could not tell which package manager installed it: ${refusal.detail}. Nothing was changed. Repair npm or PATH and try again.\n`;
   }
-  const tool = kind;
-  const command = installCommandName(kind);
+  const tool = refusal.kind;
+  const command = installCommandName(refusal.kind);
   const head = `opum: opum add and opum update work with npm and bun, but this opum was installed with ${tool}. Nothing was changed.`;
   if (operation === "update") {
     return `${head} Use ${command} to install @opum-ai/context and @opum-ai/tasks both at the same new version with ${tool}.\n`;
@@ -314,8 +319,7 @@ function managerRefusalText(
 /** Why `opum list` could not read the installed modules (OCORE-74). */
 function listUnreadableReason(refusal: ManagerRefusal): string {
   if (refusal.kind === "unreadable") return refusal.detail;
-  if (refusal.kind === "other")
-    return `this opum runs from ${refusal.detail}, which is not a global npm or bun install`;
+  if (refusal.kind === "other") return otherFolders(refusal);
   return `this opum was installed with ${refusal.kind}`;
 }
 

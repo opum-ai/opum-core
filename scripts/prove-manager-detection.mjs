@@ -6,7 +6,13 @@
 // leave the global folder byte-identical.
 //
 // Plain Node, no third-party dependency, POSIX and Windows:
-//   node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <npm-cli.js or executable>
+//   node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <the npm command>
+//
+// --npm names the npm command in its real folder (the one that also holds
+// `npm.cmd` on Windows): that folder, with every file npm writes, is on the PATH
+// of each case. There is no main guard: a guard that misreads a path spelling
+// would exit 0 having proved nothing. The exit code is 0 only after the
+// `MANAGER DETECTION: ALL <n> PASS` line.
 //
 // The registry runs in a child process because this script runs npm with
 // spawnSync: an in-process server would never answer while npm blocks the
@@ -14,7 +20,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -35,10 +40,11 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 import { readCandidateTarball } from "./candidate-tarball.mjs";
-import { isMain } from "./is-main.mjs";
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const IS_WINDOWS = process.platform === "win32";
+// What `opum` says when it is not in the global folder of the npm on PATH.
+const OTHER_REFUSAL = "the global folder of the npm on PATH is";
 
 class CheckError extends Error {}
 
@@ -325,33 +331,6 @@ function startRegistry(configPath) {
   });
 }
 
-function shellQuote(value) {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function npmShim(target) {
-  return [
-    "@ECHO off",
-    "GOTO start",
-    ":find_dp0",
-    "SET dp0=%~dp0",
-    "EXIT /b",
-    ":start",
-    "SETLOCAL",
-    "CALL :find_dp0",
-    "",
-    'IF EXIST "%dp0%\\node.exe" (',
-    '  SET "_prog=%dp0%\\node.exe"',
-    ") ELSE (",
-    '  SET "_prog=node"',
-    "  SET PATHEXT=%PATHEXT:;.JS;=;%",
-    ")",
-    "",
-    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%~dp0${target}" %*`,
-    "",
-  ].join("\r\n");
-}
-
 function isFile(path) {
   try {
     return statSync(path).isFile();
@@ -499,44 +478,31 @@ function runNpm(invocation, args, env, cwd, label = "npm") {
 }
 
 // ---------------------------------------------------------------------------
-// Tools bin (an npm shim and node on PATH, never the machine's npm folder)
+// The real folder of the npm under test
 // ---------------------------------------------------------------------------
 
-function writeToolsBin(toolsBin, npmInvocation) {
-  mkdirSync(toolsBin, { recursive: true });
-  if (IS_WINDOWS) {
-    writeFileSync(
-      join(toolsBin, "node.cmd"),
-      `@ECHO off\r\n"${process.execPath}" %*\r\n`,
-    );
-    const wrapper = join(toolsBin, "npm-wrapper.js");
-    const spawnExpression =
-      npmInvocation.kind === "node"
-        ? `spawnSync(process.execPath, [${[
-            ...npmInvocation.prefix,
-            "...process.argv.slice(2)",
-          ]
-            .map((token) => (token.startsWith("...") ? token : JSON.stringify(token)))
-            .join(", ")}], { stdio: "inherit" })`
-        : `spawnSync(${JSON.stringify(npmInvocation.file)}, process.argv.slice(2), { stdio: "inherit", shell: /\\.(?:bat|cmd)$/i.test(${JSON.stringify(npmInvocation.file)}) })`;
-    writeFileSync(
-      wrapper,
-      `"use strict";\nconst { spawnSync } = require("node:child_process");\nconst result = ${spawnExpression};\nprocess.exit(result.status ?? 1);\n`,
-    );
-    writeFileSync(join(toolsBin, "npm.cmd"), npmShim("npm-wrapper.js"));
-    return;
-  }
-  writeFileSync(
-    join(toolsBin, "node"),
-    `#!/bin/sh\nexec ${shellQuote(process.execPath)} "$@"\n`,
+/** The command Core will find for npm, in the folder --npm names. */
+function realNpmCommand(input) {
+  const npmPath = existsSync(input) ? resolve(input) : findOnPath(input);
+  requireThat(
+    npmPath !== null,
+    `--npm ${JSON.stringify(input)} does not exist and is not on PATH`,
   );
-  chmodSync(join(toolsBin, "node"), 0o755);
-  const npmLine =
-    npmInvocation.kind === "node"
-      ? `exec ${shellQuote(process.execPath)} ${shellQuote(npmInvocation.prefix[0])} "$@"`
-      : `exec ${shellQuote(npmInvocation.file)} "$@"`;
-  writeFileSync(join(toolsBin, "npm"), `#!/bin/sh\n${npmLine}\n`);
-  chmodSync(join(toolsBin, "npm"), 0o755);
+  const command = join(dirname(npmPath), IS_WINDOWS ? "npm.cmd" : "npm");
+  requireThat(
+    isFile(command),
+    `--npm must name the npm command in its real folder; there is no ${command}`,
+  );
+  return command;
+}
+
+/** Another opum* command on a case's PATH would stand in for the one under test. */
+function requireNoOpumCommands(dir) {
+  const found = readdirSync(dir).filter((name) => /^opum(?:[-.]|$)/i.test(name));
+  requireThat(
+    found.length === 0,
+    `${dir} already holds ${found.join(", ")}; stopping because it is on the PATH of each case`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -600,7 +566,7 @@ function prepareHome(home, registryUrl) {
   writeFileSync(join(home, "global-npmrc"), "");
 }
 
-function caseEnvironment(home, prefix, registryUrl, toolsBin, globalBin) {
+function caseEnvironment(home, prefix, registryUrl, npmDir, globalBin) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
@@ -633,7 +599,7 @@ function caseEnvironment(home, prefix, registryUrl, toolsBin, globalBin) {
     TMP: join(home, "tmp"),
     TEMP: join(home, "tmp"),
     TMPDIR: join(home, "tmp"),
-    PATH: [toolsBin, globalBin, ...systemDirs].join(delimiter),
+    PATH: [npmDir, globalBin, dirname(process.execPath), ...systemDirs].join(delimiter),
     npm_config_prefix: prefix,
     npm_config_cache: join(home, "npm-cache"),
     npm_config_userconfig: join(home, ".npmrc"),
@@ -698,7 +664,7 @@ async function runCase({
   registryUrl,
   npmInvocation,
   npxInvocation,
-  toolsBin,
+  npmCommand,
   coreVersion,
 }) {
   prepareHome(home, registryUrl);
@@ -714,7 +680,21 @@ async function runCase({
     prefix = kind === "case" ? otherLetterCase(link) : link;
   }
   const globalBin = IS_WINDOWS ? prefix : join(prefix, "bin");
-  const env = caseEnvironment(home, prefix, registryUrl, toolsBin, globalBin);
+  const env = caseEnvironment(home, prefix, registryUrl, dirname(npmCommand), globalBin);
+
+  // The npm the case's PATH gives, which is the one Core will run.
+  const versionResult = spawnExecutable(npmCommand, ["--version"], {
+    cwd: home,
+    env,
+    encoding: "utf8",
+  });
+  requireThat(
+    versionResult.status === 0,
+    `${npmCommand} --version exited ${versionResult.status}: ${outputOf(versionResult)}`,
+  );
+  process.stdout.write(
+    `manager detection ${name}: npm ${String(versionResult.stdout).trim()} at ${npmCommand}\n`,
+  );
 
   // Before any install: npm root -g must lie inside the temporary home.
   const rootResult = spawnInvocation(npmInvocation, ["root", "-g"], {
@@ -823,6 +803,27 @@ async function runCase({
     `opum list did not show tasks 1.0.0: ${String(listed.stdout ?? "")}`,
   );
 
+  // The stubs are the real npm's own shims: on Windows a shell script, a .cmd
+  // and a .ps1 side by side. `opum <module>` must start each, and the listing
+  // must not count the twins as further commands.
+  for (const module of ["tasks", "context"]) {
+    const names = IS_WINDOWS
+      ? [`opum-${module}`, `opum-${module}.cmd`, `opum-${module}.ps1`]
+      : [`opum-${module}`];
+    for (const file of names) {
+      requireThat(existsSync(join(globalBin, file)), `npm wrote no ${file} in ${globalBin}`);
+    }
+    const started = opum([module, "--version"]);
+    requireThat(
+      started.status === 0 && String(started.stdout ?? "").trim() === "1.0.0",
+      `opum ${module} --version exited ${started.status}, expected 1.0.0: ${outputOf(started)}`,
+    );
+  }
+  requireThat(
+    !String(listed.stdout ?? "").includes("Other opum-* commands"),
+    `opum list named further commands: ${String(listed.stdout ?? "")}`,
+  );
+
   // opum update moves the pair together to the registry latest 1.0.1.
   const updated = opum(["update"]);
   requireThat(
@@ -888,6 +889,10 @@ async function runCase({
       `local install ${label} exited ${local.status}, expected 6: ${outputOf(local)}`,
     );
     requireThat(
+      outputOf(local).includes(OTHER_REFUSAL),
+      `local install ${label} refused for another reason: ${outputOf(local)}`,
+    );
+    requireThat(
       snapshotTree(globalRoot) === beforeRefusals,
       `local install ${label} changed the global folder ${globalRoot}`,
     );
@@ -917,6 +922,10 @@ async function runCase({
       `npx install ${label} exited ${npx.status}, expected 6: ${outputOf(npx)}`,
     );
     requireThat(
+      outputOf(npx).includes(OTHER_REFUSAL),
+      `npx install ${label} refused for another reason: ${outputOf(npx)}`,
+    );
+    requireThat(
       snapshotTree(globalRoot) === beforeRefusals,
       `npx install ${label} changed the global folder ${globalRoot}`,
     );
@@ -941,7 +950,7 @@ function parseArgs(argv) {
   }
   requireThat(
     core !== null && npm !== null,
-    "usage: node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <npm-cli.js or executable>",
+    "usage: node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <the npm command>",
   );
   return { core: resolve(core), npm };
 }
@@ -961,14 +970,15 @@ async function main() {
     typeof coreManifest.version === "string" && coreManifest.version.length > 0,
     "--core tarball has no version",
   );
+  const npmCommand = realNpmCommand(args.npm);
+  requireNoOpumCommands(dirname(npmCommand));
+  requireNoOpumCommands(dirname(process.execPath));
   const npmInvocation = resolveNpm(args.npm);
   const npxInvocation = resolveNpx(args.npm, npmInvocation);
 
   const work = mkdtempSync(join(tmpdir(), "opum-manager-detection-"));
   let registry = null;
   try {
-    const toolsBin = join(work, "tools-bin");
-    writeToolsBin(toolsBin, npmInvocation);
     const configPath = join(work, "registry-config.json");
     writeFileSync(
       configPath,
@@ -1003,7 +1013,7 @@ async function main() {
         registryUrl: registry.url,
         npmInvocation,
         npxInvocation,
-        toolsBin,
+        npmCommand,
         coreVersion: coreManifest.version,
       });
       passed += 1;
@@ -1016,24 +1026,24 @@ async function main() {
   }
 }
 
-if (isMain(import.meta.url)) {
-  if (process.argv[2] === "--serve-registry") {
-    serveRegistry(process.argv[3]).catch((error) => {
+if (process.argv[2] === "--serve-registry") {
+  serveRegistry(process.argv[3]).catch((error) => {
+    process.stderr.write(
+      `manager detection registry FAILED: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+  });
+} else {
+  // Failed until the PASS line is printed, even if main never settles.
+  process.exitCode = 1;
+  main()
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error) => {
       process.stderr.write(
-        `manager detection registry FAILED: ${error instanceof Error ? error.message : String(error)}\n`,
+        `manager detection FAILED: ${error instanceof Error ? error.message : String(error)}\n`,
       );
       process.exitCode = 1;
     });
-  } else {
-    main()
-      .then((code) => {
-        process.exitCode = code;
-      })
-      .catch((error) => {
-        process.stderr.write(
-          `manager detection FAILED: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-        process.exitCode = 1;
-      });
-  }
 }

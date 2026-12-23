@@ -15,7 +15,8 @@ opum add tasks
 ```
 
 - `opum add <module>` installs `@opum-ai/<module>` with the package manager that
-  installed Core.
+  installed Core. `opum add` and `opum update` work with npm and bun; with pnpm,
+  yarn or Volta, install the modules with that tool.
 - `opum update` is pair-aware: it moves each installed pair to the registry's
   `latest` for that pair, and refuses, naming both versions, when the pair's two
   members differ (DEC-330 D2, DEC-330 (a2) Q4). Modules outside a pair keep

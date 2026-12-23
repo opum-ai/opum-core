@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -22,8 +23,10 @@ import {
   updateAll,
   type InstallerDeps,
 } from "../src/installer/install.js";
+import { findExecutable, listOpumCommandsOnPath } from "../src/launcher/presence.js";
 import {
   detectManager,
+  globalRoot,
   matchesGlobalInstall,
   type ManagerDetection,
   type ManagerEnv,
@@ -144,6 +147,10 @@ function managerEnv(
     path: commandsDir === null ? "" : commandsDir,
     pathExt: ".COM;.EXE;.BAT;.CMD",
     platform,
+    // Never the machine's own bun settings.
+    bunInstallGlobalDir: "",
+    bunInstall: "",
+    home: join(REAL_TMPDIR, "ocore74-no-home"),
   };
 }
 
@@ -203,6 +210,96 @@ test("a bun global install matches through bun pm bin -g", () => {
     ok: true,
     manager: "bun",
   });
+});
+
+test("bun's own global folders are recognised when the bin folder is elsewhere", () => {
+  const base = tempDir("ocore74-bun-dirs-");
+  const commands = tempDir("ocore74-cmd-");
+  // As with BUN_INSTALL_BIN: the bin folder says nothing about the packages.
+  writeBunStub(commands, join(base, "moved-bin", "bin"));
+  const globalDir = join(base, "global-dir");
+  const install = join(base, "bun-install");
+  const home = join(base, "home");
+  const cases: Array<[string, string, Partial<ManagerEnv>]> = [
+    ["BUN_INSTALL_GLOBAL_DIR", join(globalDir, "node_modules"), { bunInstallGlobalDir: globalDir }],
+    ["BUN_INSTALL", join(install, "install", "global", "node_modules"), { bunInstall: install }],
+    ["home", join(home, ".bun", "install", "global", "node_modules"), { home }],
+  ];
+  for (const [label, root, settings] of cases) {
+    const packageRoot = makeDir(join(root, "@opum-ai", "core"));
+    const env = { ...managerEnv(packageRoot, commands), ...settings };
+    expect({ label, result: detectManager(env) }).toEqual({
+      label,
+      result: { ok: true, manager: "bun" },
+    });
+    expect({ label, root: globalRoot("bun", env) }).toEqual({ label, root });
+  }
+});
+
+test("bun's folder derived from bun pm bin -g is the last candidate", () => {
+  const base = tempDir("ocore74-bun-derived-");
+  const commands = tempDir("ocore74-cmd-");
+  writeBunStub(commands, join(base, "bun", "bin"));
+  const root = join(base, "bun", "install", "global", "node_modules");
+  const packageRoot = makeDir(join(root, "@opum-ai", "core"));
+  const env = {
+    ...managerEnv(packageRoot, commands),
+    bunInstallGlobalDir: join(base, "other-global"),
+    bunInstall: join(base, "other-install"),
+  };
+  expect(detectManager(env)).toEqual({ ok: true, manager: "bun" });
+  expect(globalRoot("bun", env)).toBe(root);
+});
+
+test("a Volta install is refused as volta and names volta install with the pair version", () => {
+  const base = tempDir("ocore74-volta-");
+  const image = join(base, ".volta", "tools", "image", "packages", "@opum-ai", "core");
+  for (const layout of [
+    join(image, "lib", "node_modules", "@opum-ai", "core"),
+    join(image, "node_modules", "@opum-ai", "core"),
+  ]) {
+    const packageRoot = makeDir(layout);
+    expect(detectManager(managerEnv(packageRoot, null))).toEqual({
+      ok: false,
+      kind: "volta",
+      detail: realpathSync(packageRoot),
+    });
+  }
+
+  const volta: ManagerDetection = { ok: false, kind: "volta", detail: image };
+  const addIo = memoryIo();
+  const deps = refusalDeps(volta, "1.4.0");
+  expect(addModule("context", addIo, deps)).toBe(6);
+  expect(addIo.state.err).toContain("this opum was installed with volta");
+  expect(addIo.state.err).toContain("volta install @opum-ai/context@1.4.0");
+  expect(addIo.state.err).toContain("Nothing was changed.");
+  expect(deps.runs).toEqual([]);
+
+  const updateIo = memoryIo();
+  expect(updateAll(updateIo, refusalDeps(volta))).toBe(6);
+  expect(updateIo.state.err).toContain(
+    "Use volta install to install @opum-ai/context and @opum-ai/tasks both at the same new version",
+  );
+});
+
+test("on Windows the .cmd is the command, not the shell script or .ps1 npm writes beside it", () => {
+  const dir = tempDir("ocore74-windows-folder-");
+  for (const name of ["npm", "opum-tasks"]) {
+    for (const file of [name, `${name}.cmd`, `${name}.ps1`]) {
+      writeFileSync(join(dir, file), "stub\n");
+      chmodSync(join(dir, file), 0o755);
+    }
+  }
+  // Lower case so the lookup also meets these files on a case-sensitive host.
+  const env = { path: dir, platform: "win32" as const, pathExt: ".com;.exe;.bat;.cmd" };
+  for (const name of ["npm", "opum-tasks"]) {
+    expect(findExecutable(name, env)).toBe(join(dir, `${name}.cmd`));
+    expect(findExecutable(`${name}.cmd`, env)).toBe(join(dir, `${name}.cmd`));
+    expect(findExecutable(`${name}.ps1`, env)).toBeNull();
+  }
+  expect(listOpumCommandsOnPath(env)).toEqual([
+    { command: "opum-tasks", path: join(dir, "opum-tasks.cmd") },
+  ]);
 });
 
 test("pnpm 10's .pnpm layout and pnpm 12's store/v11/links layout are refused as pnpm", () => {
@@ -280,6 +377,7 @@ test("npx and local node_modules layouts are refused as other and name the packa
       ok: false,
       kind: "other",
       detail: realpathSync(packageRoot),
+      npmRoot: join(base, "global-prefix", "lib", "node_modules"),
     });
   }
 });
@@ -350,9 +448,13 @@ test("win32 comparison ignores case while a case-sensitive platform keeps the di
   writeNpmStub(commands, {
     prefix: join(base, "caseprefix", "lib", "node_modules"),
   });
-  expect(
-    detectManager(managerEnv(diskPackageRoot, commands, "win32")),
-  ).toEqual({ ok: true, manager: "npm" });
+  let diskEnv = managerEnv(diskPackageRoot, commands, "win32");
+  if (process.platform !== "win32") {
+    // Windows lookup needs an extension; this one is run directly on POSIX.
+    renameSync(join(commands, "npm"), join(commands, "npm.sh"));
+    diskEnv = { ...diskEnv, pathExt: ".sh" };
+  }
+  expect(detectManager(diskEnv)).toEqual({ ok: true, manager: "npm" });
 });
 
 // ---------------------------------------------------------------------------
@@ -561,6 +663,28 @@ test("real partner commandVersion accepts one exact version and refuses other sh
   }
 });
 
+test("the partner --version probe ends after 10 s even when the command ignores SIGTERM", () => {
+  const dir = tempDir("ocore74-stubborn-");
+  writeNodeCommand(
+    dir,
+    "opum-tasks",
+    [
+      '"use strict";',
+      'process.on("SIGTERM", () => {});',
+      // Ends by itself late, so a probe that waits for it fails instead of hanging.
+      "setTimeout(() => process.exit(0), 25_000);",
+    ].join("\n"),
+  );
+  const deps = realInstallerDeps({
+    packageRoot: tempDir("ocore74-root-"),
+    path: dir,
+    platform: process.platform,
+  });
+  const started = Date.now();
+  expect(deps.commandVersion("opum-tasks")).toBeNull();
+  expect(Date.now() - started).toBeLessThan(20_000);
+});
+
 test("update refusal names both packages at the same new version and runs nothing", () => {
   const io = memoryIo();
   const deps = refusalDeps(PNPM);
@@ -591,18 +715,20 @@ test("update refusal names both packages at the same new version and runs nothin
 test("other and unreadable refusals give the folder, npm install and the repair wording", () => {
   const folder = "/fake/checkout/node_modules/@opum-ai/core";
   const otherIo = memoryIo();
-  const other = refusalDeps({ ok: false, kind: "other", detail: folder });
+  const npmRoot = "/fake/prefix/lib/node_modules";
+  const other = refusalDeps({ ok: false, kind: "other", detail: folder, npmRoot });
   expect(addModule("context", otherIo, other)).toBe(6);
   expect(otherIo.state.err.startsWith("opum: ")).toBe(true);
-  expect(otherIo.state.err).toContain(folder);
-  expect(otherIo.state.err).toContain("not a global npm or bun install");
+  expect(otherIo.state.err).toContain(`this opum runs from ${folder}`);
+  expect(otherIo.state.err).toContain(`the global folder of the npm on PATH is ${npmRoot}`);
+  expect(otherIo.state.err).toContain("Use the npm that installed this opum");
   expect(otherIo.state.err).toContain("npm install -g @opum-ai/core");
   expect(otherIo.state.err).toContain("Nothing was changed.");
   expect(other.versionCalls).toEqual([]);
   expect(other.runs).toEqual([]);
 
   const updateIo = memoryIo();
-  const updateOther = refusalDeps({ ok: false, kind: "other", detail: folder });
+  const updateOther = refusalDeps({ ok: false, kind: "other", detail: folder, npmRoot });
   expect(updateAll(updateIo, updateOther)).toBe(6);
   expect(updateIo.state.err).toContain("npm install -g @opum-ai/core");
   expect(updateOther.versionCalls).toEqual([]);
@@ -643,8 +769,13 @@ test("opum list refuses with exit 6 and never says not installed", () => {
     ["yarn", { ok: false, kind: "yarn", detail: "/fake/core" }, "this opum was installed with yarn"],
     [
       "other",
-      { ok: false, kind: "other", detail: "/fake/checkout/node_modules/@opum-ai/core" },
-      "not a global npm or bun install",
+      {
+        ok: false,
+        kind: "other",
+        detail: "/fake/checkout/node_modules/@opum-ai/core",
+        npmRoot: "/fake/prefix/lib/node_modules",
+      },
+      "the global folder of the npm on PATH is /fake/prefix/lib/node_modules",
     ],
     [
       "unreadable",

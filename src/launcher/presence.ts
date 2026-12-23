@@ -53,11 +53,32 @@ function pathDirectories(env: PresenceEnv): string[] {
   return raw.split(delimiter).filter((dir) => dir.length > 0);
 }
 
-/** The extensions a bare command may carry on this platform ("" first). */
-function commandExtensions(env: PresenceEnv): readonly string[] {
-  if (!isWindows(env)) return [""];
+/** Windows' PATHEXT extensions, in their order. */
+function windowsExtensions(env: PresenceEnv): readonly string[] {
   const raw = env.pathExt ?? process.env.PATHEXT ?? DEFAULT_PATHEXT;
-  return ["", ...raw.split(";").filter((ext) => ext.length > 0)];
+  return raw.split(";").filter((ext) => ext.length > 0);
+}
+
+/**
+ * The suffixes to try for a command. On Windows only a PATHEXT name is a
+ * command: npm writes a shell script without an extension beside each `.cmd`,
+ * and Windows cannot start it (OCORE-74). The name as asked is tried only when
+ * it already ends in one of the extensions. Elsewhere it is the only name.
+ */
+function commandSuffixes(command: string, env: PresenceEnv): readonly string[] {
+  if (!isWindows(env)) return [""];
+  const extensions = windowsExtensions(env);
+  return matchingExtension(command, extensions) === undefined
+    ? extensions
+    : ["", ...extensions];
+}
+
+function matchingExtension(
+  name: string,
+  extensions: readonly string[],
+): string | undefined {
+  const upper = name.toUpperCase();
+  return extensions.find((ext) => upper.endsWith(ext.toUpperCase()));
 }
 
 function isExecutableFile(candidate: string, windows: boolean): boolean {
@@ -75,9 +96,9 @@ function isExecutableFile(candidate: string, windows: boolean): boolean {
 /** Find one command on PATH without running it. `null` when it is not there. */
 export function findExecutable(command: string, env: PresenceEnv = {}): string | null {
   const windows = isWindows(env);
-  const extensions = commandExtensions(env);
+  const suffixes = commandSuffixes(command, env);
   for (const dir of pathDirectories(env)) {
-    for (const ext of extensions) {
+    for (const ext of suffixes) {
       const candidate = join(dir, command + ext);
       if (isExecutableFile(candidate, windows)) return candidate;
     }
@@ -129,7 +150,7 @@ export function listOpumCommandsOnPath(
   env: PresenceEnv = {},
 ): readonly ResolvedCommand[] {
   const windows = isWindows(env);
-  const extensions = commandExtensions(env).filter((ext) => ext.length > 0);
+  const extensions = windows ? windowsExtensions(env) : [];
   const byCommand = new Map<string, string>();
   for (const dir of pathDirectories(env)) {
     let entries: string[];
@@ -140,7 +161,8 @@ export function listOpumCommandsOnPath(
     }
     for (const entry of entries) {
       const command = windows ? stripExtension(entry, extensions) : entry;
-      if (!command.startsWith("opum-") || byCommand.has(command)) continue;
+      if (command === null || !command.startsWith("opum-") || byCommand.has(command))
+        continue;
       const candidate = join(dir, entry);
       if (isExecutableFile(candidate, windows)) byCommand.set(command, candidate);
     }
@@ -150,13 +172,10 @@ export function listOpumCommandsOnPath(
     .sort((a, b) => a.command.localeCompare(b.command));
 }
 
-function stripExtension(entry: string, extensions: readonly string[]): string {
-  const upper = entry.toUpperCase();
-  for (const ext of extensions) {
-    if (upper.endsWith(ext.toUpperCase()))
-      return entry.slice(0, entry.length - ext.length);
-  }
-  return entry;
+/** The command a Windows file name provides, or null when it is not a command. */
+function stripExtension(entry: string, extensions: readonly string[]): string | null {
+  const ext = matchingExtension(entry, extensions);
+  return ext === undefined ? null : entry.slice(0, entry.length - ext.length);
 }
 
 // ---------------------------------------------------------------------------

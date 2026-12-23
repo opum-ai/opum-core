@@ -11,6 +11,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 
 import {
@@ -31,12 +32,24 @@ export type UsableManager = "npm" | "bun";
 export type PackageManager = UsableManager | "pnpm";
 
 /** Why detection refused a package root other than a global npm or bun install. */
-export type ManagerRefusalKind = "pnpm" | "yarn" | "other" | "unreadable";
+export type ManagerRefusalKind = "pnpm" | "yarn" | "volta" | "other" | "unreadable";
 
 /** The outcome of {@link detectManager}: a usable manager, or a refusal kind with its reason. */
 export type ManagerDetection =
   | { readonly ok: true; readonly manager: UsableManager }
-  | { readonly ok: false; readonly kind: ManagerRefusalKind; readonly detail: string };
+  | {
+      readonly ok: false;
+      readonly kind: Exclude<ManagerRefusalKind, "other">;
+      readonly detail: string;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: "other";
+      /** The folder this opum runs from. */
+      readonly detail: string;
+      /** The global folder of the npm on PATH. */
+      readonly npmRoot: string;
+    };
 
 /** Detection order: npm then bun. No unknown-manager npm fallback (OCORE-74). */
 export const PACKAGE_MANAGERS: readonly UsableManager[] = Object.freeze([
@@ -60,6 +73,11 @@ export interface ManagerEnv extends PresenceEnv {
   readonly packageRoot: string;
   readonly comspec?: string | undefined;
   readonly systemRoot?: string | undefined;
+  /** bun's own folder settings; default to the process environment. */
+  readonly bunInstallGlobalDir?: string | undefined;
+  readonly bunInstall?: string | undefined;
+  /** The user's home directory; defaults to the real one. */
+  readonly home?: string | undefined;
 }
 
 function pathsFor(platform: NodeJS.Platform): typeof posix {
@@ -104,11 +122,14 @@ function runPlan(
   const result = spawnSync(plan.file, [...plan.argv], {
     encoding: "utf8",
     windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
+    // A probe's time limit must hold for a command that ignores SIGTERM.
+    ...(timeoutMs === undefined
+      ? {}
+      : { timeout: timeoutMs, killSignal: "SIGKILL" as const }),
     // Pin the working directory to Core's own install dir so a checkout cannot
     // choose the registry through a cwd .npmrc/bunfig.toml (opum-doc's review
     // of #10). Detection and installs inherit the same pin.
     cwd: env.packageRoot,
-    ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
   });
   return {
     status: result.status,
@@ -159,8 +180,15 @@ function queryGlobalRoot(
   const platform = env.platform ?? process.platform;
   const paths = pathsFor(platform);
   if (manager === "bun") {
-    // `bun pm bin -g` prints <BUN_INSTALL>/bin; global packages live beside it
-    // at <BUN_INSTALL>/install/global/node_modules.
+    // The bin folder can be moved on its own (BUN_INSTALL_BIN, bunfig), so
+    // the folders bun's settings name are tried first. The one Core really
+    // lies in is the global root.
+    const own = bunGlobalRoots(env, paths).find((root) =>
+      matchesGlobalInstall(root, env.packageRoot, platform),
+    );
+    if (own !== undefined) return { onPath: true, result: null, root: own };
+    // Last: `bun pm bin -g` prints <BUN_INSTALL>/bin; global packages live
+    // beside it at <BUN_INSTALL>/install/global/node_modules.
     const result = runManager("bun", ["pm", "bin", "-g"], env);
     if (result.status !== 0) return { onPath: true, result, root: null };
     const bin = lastLine(result.stdout);
@@ -174,6 +202,19 @@ function queryGlobalRoot(
   const result = runManager(manager, ["root", "-g"], env);
   if (result.status !== 0) return { onPath: true, result, root: null };
   return { onPath: true, result, root: lastLine(result.stdout) || null };
+}
+
+/** bun's global package folders as its settings and default name them, in order. */
+function bunGlobalRoots(env: ManagerEnv, paths: typeof posix): string[] {
+  const globalDir = env.bunInstallGlobalDir ?? process.env.BUN_INSTALL_GLOBAL_DIR;
+  const install = env.bunInstall ?? process.env.BUN_INSTALL;
+  const roots: string[] = [];
+  if (globalDir) roots.push(paths.join(globalDir, "node_modules"));
+  if (install) roots.push(paths.join(install, "install", "global", "node_modules"));
+  roots.push(
+    paths.join(env.home ?? homedir(), ".bun", "install", "global", "node_modules"),
+  );
+  return roots;
 }
 
 /** The global node_modules directory a manager reports for `-g`, or null. */
@@ -281,11 +322,16 @@ export function matchesGlobalInstall(
 }
 
 /** The manager layout named by a package root's real path segments, or null. */
-function classifyPackageRoot(realPackageRoot: string): "pnpm" | "yarn" | null {
+function classifyPackageRoot(
+  realPackageRoot: string,
+): "pnpm" | "yarn" | "volta" | null {
   const segments = realPackageRoot
     .split(/[\\/]+/)
     .filter((segment) => segment.length > 0)
     .map((segment) => segment.toLowerCase());
+  // Volta: tools/image/packages/@opum-ai/core/<...>
+  if (`/${segments.join("/")}/`.includes("/tools/image/packages/@opum-ai/core/"))
+    return "volta";
   if (segments.includes(".pnpm")) return "pnpm";
   for (let index = 0; index + 2 < segments.length; index += 1) {
     if (
@@ -308,7 +354,7 @@ function classifyPackageRoot(realPackageRoot: string): "pnpm" | "yarn" | null {
  * Detect which usable package manager installed Core (OCORE-74): ask npm and
  * bun on PATH for their global folder and match it against Core's own real
  * install path. When neither matches, the refusal kind comes from the package
- * root's real path segments (pnpm, yarn), otherwise from npm's readability
+ * root's real path segments (pnpm, yarn, Volta), otherwise from npm's readability
  * (`unreadable` with the exit and first error line) or `other`. There is no
  * npm default for an unknown manager.
  */
@@ -360,5 +406,5 @@ export function detectManager(env: ManagerEnv): ManagerDetection {
       detail: "npm root -g printed nothing",
     };
   }
-  return { ok: false, kind: "other", detail: packageRootReal };
+  return { ok: false, kind: "other", detail: packageRootReal, npmRoot: npmQuery.root };
 }
