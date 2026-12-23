@@ -134,7 +134,10 @@ export function isBelowInstallFloor(version: string): boolean {
 /**
  * Parse one `versionInfo` answer. npm and pnpm are asked for `version` and
  * `deprecated` together and print an object when both exist, a bare string when
- * only the version does; bun prints the version's manifest. Anything else —
+ * only the version does; npm 12 prints that same object or string as a
+ * one-entry JSON list, which is read as its entry (OCORE-74); bun prints the
+ * version's manifest. An empty list, a list with two or more entries, a nested
+ * list, or a list holding null or a number is not that answer. Anything else —
  * empty output, another shape, an inexact version — is unreadable (null), never
  * a guess.
  */
@@ -145,6 +148,10 @@ export function parseVersionInfo(text: string): VersionInfo | null {
     parsed = JSON.parse(text);
   } catch {
     return null;
+  }
+  if (Array.isArray(parsed)) {
+    if (parsed.length !== 1) return null;
+    parsed = parsed[0];
   }
   if (typeof parsed === "string") return isExactVersion(parsed) ? { version: parsed, deprecated: false } : null;
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
