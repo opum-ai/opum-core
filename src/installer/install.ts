@@ -291,7 +291,7 @@ function managerRefusalText(
   }
   const tool = kind;
   const command = installCommandName(kind);
-  const head = `opum: this opum was installed with ${tool}, so opum add and opum update work with npm and bun, not ${tool}. Nothing was changed.`;
+  const head = `opum: opum add and opum update work with npm and bun, but this opum was installed with ${tool}. Nothing was changed.`;
   if (operation === "update") {
     return `${head} Use ${command} to install @opum-ai/context and @opum-ai/tasks both at the same new version with ${tool}.\n`;
   }
