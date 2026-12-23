@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-        part: [new, old, opum, bun-update]
+        part: [new, old, opum]
     defaults:
       run:
         shell: bash
@@ -41,7 +41,7 @@ jobs:
         run: |
           core="$(find dl/core -name '*.tgz')"
           if [ "${{ matrix.part }}" = bun-update ]; then node scripts/measure-bun-update.mjs --core "$core"
-          else node scripts/measure-wizard.mjs --modules mods --core "$core" --pty "$PWD/pty" --only "${{ matrix.part }}" --out wizard.json; fi
+          else node scripts/measure-wizard.mjs --modules mods --core "$core" --pty "$PWD/pty" --agents-only --only "${{ matrix.part }}" --out wizard.json; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

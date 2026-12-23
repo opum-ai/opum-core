@@ -76,6 +76,22 @@ for (const name of ["claude", "codex"]) {
 const noTerm = join(root, "no-terminal.cjs");
 writeFileSync(noTerm, 'const c=require("child_process").spawn(process.argv.slice(2).join(" "),{shell:true,stdio:["pipe","inherit","inherit"]});c.on("close",s=>process.exit(s));');
 
+// The forms these programs really have on Windows: npm's three files for codex,
+// and one program file claude.exe (here a copy of a system program that answers).
+const real = join(root, "agents-real");
+mkdirSync(real);
+if (win) {
+  const lib = join(real, "node_modules", "@openai", "codex", "bin");
+  mkdirSync(lib, { recursive: true });
+  writeFileSync(join(lib, "codex.js"), '#!/usr/bin/env node\nconsole.log("codex-cli 1.0.0");\n');
+  writeFileSync(join(real, "codex.cmd"), '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+  writeFileSync(join(real, "codex"), '#!/bin/sh\nexec node "$(dirname "$0")/node_modules/@openai/codex/bin/codex.js" "$@"\n');
+  writeFileSync(join(real, "codex.ps1"), '& node "$PSScriptRoot/node_modules/@openai/codex/bin/codex.js" $args\r\nexit $LASTEXITCODE\r\n');
+  writeFileSync(join(real, "claude.exe"), readFileSync(join(process.env.SystemRoot, "System32", "whoami.exe")));
+} else {
+  for (const name of ["claude", "codex"]) { writeFileSync(join(real, name), "#!/bin/sh\necho 1.0.0\n"); chmodSync(join(real, name), 0o755); }
+}
+
 const systemPath = win
   ? [join(process.env.SystemRoot, "System32"), process.env.SystemRoot, join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0"), "C:\\Program Files\\PowerShell\\7", "C:\\Program Files\\Git\\cmd"]
   : ["/usr/bin", "/bin"];
@@ -86,7 +102,7 @@ async function install(name, specs) {
   writeFileSync(rc, `@opum-ai:registry=${origin}/\nprefix=${prefix}\ncache=${join(base, "cache")}\nupdate-notifier=false\nfund=false\naudit=false\n`);
   const env = {};
   for (const k of ["SystemRoot", "ComSpec", "PATHEXT", "TEMP", "TMP", "TMPDIR", "LANG", "SystemDrive", "windir", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "OS", "ProgramFiles", "ProgramData", "PSModulePath"]) if (process.env[k]) env[k] = process.env[k];
-  Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData"), LOCALAPPDATA: join(home, "Local"), TERM: "xterm-256color", PATH: [win ? prefix : join(prefix, "bin"), agents, nodeDir, ...systemPath].join(delimiter), NPM_CONFIG_USERCONFIG: rc });
+  Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData"), LOCALAPPDATA: join(home, "Local"), TERM: "xterm-256color", PATH: [win ? prefix : join(prefix, "bin"), process.argv.includes("--agents-only") ? "@AGENTS@" : agents, opt("--node-dir") ?? nodeDir, ...systemPath].join(delimiter), NPM_CONFIG_USERCONFIG: rc });
   for (const d of [env.APPDATA, env.LOCALAPPDATA]) mkdirSync(d, { recursive: true });
   const r = await execp(process.execPath, [npmCli, "install", "-g", ...specs], { cwd: base, env });
   if (r.status !== 0) throw new Error(`NOT RUN npm install -g ${specs.join(" ")}: ${r.text}`);
@@ -168,7 +184,41 @@ const sets = [
   ["old", ["@opum-ai/lore", "@opum-ai/quest"], "lore", "quest"],
   ...(core ? [["opum", ["@opum-ai/core", "@opum-ai/context", "@opum-ai/tasks"], "opum context", "opum tasks"]] : []),
 ].filter(([n]) => !only || only === n);
-for (const [name, specs, ctx, tsk] of sets) {
+const agentsOnly = process.argv.includes("--agents-only");
+const questions = (screen) => ["Project name", "Task ID prefix", "Which tracker backend", "Select instruction files", "CLAUDE.md", "AGENTS.md", "GEMINI.md", "Scaffold a downstream docs site", "Also scaffold an Obsidian"].filter((q) => screen.includes(q));
+const swap = (set, dir) => ({ ...set, env: { ...set.env, PATH: set.env.PATH.split(delimiter).flatMap((p) => (p === "@AGENTS@" ? (dir ? [dir] : []) : [p])).join(delimiter) } });
+for (const [name, specs, ctx, tsk] of agentsOnly ? sets : []) {
+  const base = await install(name, specs);
+  const before = `${tsk} init --name T --task-id-prefix TST --skill-source none`;
+  const none = swap(base, null), found = swap(base, real);
+  for (const shell of Object.keys(SHELLS)) {
+    // 1. No agent program on PATH: what is asked, and what is said?
+    let repo = await repoFor(none, null);
+    let r = await drive(none, repo, shell, `${tsk} init`, TASKS);
+    report({ shell, command: `${tsk} init`, case: "no agent program on PATH", pass: r.ok, fault: r.fault, files: { questions: questions(r.screen), ...files(repo, "tasks") }, screen: r.screen });
+    repo = await repoFor(none, before);
+    r = await drive(none, repo, shell, `${ctx} init`, CONTEXT.filter((x) => x !== CHOOSE));
+    report({ shell, command: `${ctx} init`, case: "no agent program on PATH", pass: r.ok, fault: r.fault, files: { questions: questions(r.screen), ...files(repo, "context") }, screen: r.screen });
+    console.log(`SCREEN [${shell}] ${ctx} init, no agent program:\n${r.screen.slice(r.screen.lastIndexOf(`${ctx} init`)).slice(0, 2600)}\nEND SCREEN`);
+    // 2. The programs in their real forms.
+    repo = await repoFor(found, before);
+    r = await drive(found, repo, shell, `${ctx} init`, CONTEXT);
+    const f = files(repo, "context");
+    report({ shell, command: `${ctx} init`, case: "codex.cmd and claude.exe on PATH", pass: r.ok && f.agentsMd && f.claudeMd, fault: r.fault, files: { questions: questions(r.screen), ...f }, screen: r.screen });
+  }
+  // Every flag of the known-issue text, with nothing on PATH.
+  for (const [product, line, pre, want] of [
+    ["context", `${ctx} init --yes --tracker quest --codex`, before, ["AGENTS.md"]], ["context", `${ctx} init --yes --tracker quest --claude`, before, ["CLAUDE.md"]], ["context", `${ctx} init --yes --tracker quest --codex --claude`, before, ["AGENTS.md", "CLAUDE.md"]],
+    ["tasks", `${tsk} init --name T --task-id-prefix TST --agent-instructions --target codex`, null, ["AGENTS.md"]], ["tasks", `${tsk} init --name T --task-id-prefix TST --agent-instructions --target claude`, null, ["CLAUDE.md"]],
+  ]) {
+    const repo = await repoFor(none, pre);
+    const r = await execp(line, [], { cwd: repo, env: none.env, shell: true, limit: 60000 });
+    const f = files(repo, product);
+    const ok = r.status === 0 && ["AGENTS.md", "CLAUDE.md"].every((x) => (x === "AGENTS.md" ? f.agentsMd : f.claudeMd) === want.includes(x)) && (!want.includes("AGENTS.md") || f.agentsSkills.length > 0) && (!want.includes("CLAUDE.md") || f.claudeSkills.length > 0);
+    report({ shell: "flags", command: line, case: "nothing on PATH", pass: ok, fault: ok ? null : `exit ${r.status}`, files: f, screen: r.text });
+  }
+}
+for (const [name, specs, ctx, tsk] of agentsOnly ? [] : sets) {
   const set = await install(name, specs);
   const before = `${tsk} init --name T --task-id-prefix TST --skill-source none`;
   for (const shell of Object.keys(SHELLS)) {
