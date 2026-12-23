@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        part: [output-repaired]
+        part: [output-shipped, new, old, opum, agents-new, agents-opum, pair]
     defaults:
       run:
         shell: bash
@@ -31,7 +31,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p dl mods pty
-          gh run download 51274036346 -R opum-ai/opum-context -n candidate-tarballs -D dl/context
+          gh run download 51422690973 -R opum-ai/opum-context -n candidate-tarballs -D dl/context
           gh run download 51239468239 -R opum-ai/opum-tasks -n candidate-tarballs -D dl/tasks
           gh run download 51364816501 -R opum-ai/opum-core -n candidate-tarballs -D dl/core
           find dl/context dl/tasks -name '*.tgz' -exec cp {} mods/ \;
@@ -41,10 +41,14 @@ jobs:
         run: |
           core="$(find dl/core -name '*.tgz')"
           part="${{ matrix.part }}"; run() { node scripts/measure-wizard.mjs --modules mods --core "$core" --pty "$PWD/pty" --out wizard.json "$@"; }
-          if [ "$part" != output-shipped ]; then node scripts/swap-launcher.mjs mods scripts/opum-context-repaired.cjs; fi
           case "$part" in
+            pair)
+              fail=0
+              node scripts/measure-pair.mjs --modules mods --core "$core" --out pair-npm10.json || fail=1
+              npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/npm12" npm@12.2.3
+              node scripts/measure-pair.mjs --modules mods --core "$core" --npm-cli "$(cygpath -m "$RUNNER_TEMP")/npm12/node_modules/npm/bin/npm-cli.js" --out pair-npm12.json || fail=1
+              exit $fail ;;
             output-*) run --output ;;
-            timing) run --timing ;;
             agents-*) run --agents-only --only "${part#agents-}" ;;
             *) run --only "$part" ;;
           esac
@@ -52,5 +56,7 @@ jobs:
         if: always()
         with:
           name: wizard-${{ matrix.part }}-${{ matrix.os }}
-          path: wizard.json
+          path: |
+            wizard.json
+            pair-*.json
           if-no-files-found: ignore
