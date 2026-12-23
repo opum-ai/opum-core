@@ -74,28 +74,33 @@ jobs:
           node ../kit/measure-pair.mjs --modules "$mods" --core "$core" --managers --out pair-npm10.json || fail=1
           node ../kit/measure-pair.mjs --modules "$mods" --core "$core" --npm-cli "$(cygpath -m "$RUNNER_TEMP")/npm12/node_modules/npm/bin/npm-cli.js" --out pair-npm12.json || fail=1
           exit $fail
-      - name: npm's own default folder on Windows, as a user has it (PowerShell and cmd)
+      - name: npm as the Windows installer sets it up (built-in prefix %APPDATA%\npm), then with a newer npm in that folder
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
           Remove-Item Env:npm_config_prefix, Env:NPM_CONFIG_PREFIX -ErrorAction SilentlyContinue
-          Get-ChildItem Env: | Where-Object Name -match 'npm|prefix' | Format-Table -AutoSize
-          npm config get prefix; npm config get userconfig; npm config get globalconfig
-          # The runner image sets a prefix; a user's machine has %APPDATA%\npm.
-          Remove-Item "$env:USERPROFILE\.npmrc" -ErrorAction SilentlyContinue
           npm config delete prefix --location=global; npm config delete prefix --location=user
-          $prefix = npm config get prefix
-          "DEFAULT PREFIX $prefix"
+          $node = Split-Path (Get-Command node).Source
+          # This is the file and the text that the Windows installer writes.
+          Set-Content -Encoding ascii "$node\node_modules\npm\npmrc" 'prefix=${APPDATA}\npm'
           New-Item -ItemType Directory -Force "$env:APPDATA\npm" | Out-Null
+          $env:PATH = "$node;$env:PATH;$env:APPDATA\npm"
+          "PREFIX $(npm config get prefix)"
           $tgz = (Resolve-Path ..\pk\opum-ai-core-1.0.0.tgz).Path
           npm install -g $tgz
-          $env:PATH = "$prefix;$env:PATH"
-          opum list; "LIST EXIT $LASTEXITCODE"; $list = $LASTEXITCODE
-          opum add context; "ADD EXIT $LASTEXITCODE (6 with only 0.0.0 on npm)"; $add = $LASTEXITCODE
-          cmd /c "opum list"; "CMD LIST EXIT $LASTEXITCODE"; $cmd = $LASTEXITCODE
-          cmd /c "opum --version"; "CMD VERSION EXIT $LASTEXITCODE"
-          if ($list -ne 0 -or $cmd -ne 0 -or $add -ne 6) { exit 1 }
-          exit 0
+          "OPUM $((Get-Command opum -All).Source -join ' ; ')"
+          $bad = 0
+          foreach ($round in "npm of Node", "npm 12.2.3 in the prefix, Node's folder first", "npm 12.2.3 in the prefix, prefix first") {
+            if ($round -like "*12.2.3*") { npm install -g npm@12.2.3 | Out-Null }
+            if ($round -like "*prefix first") { $env:PATH = "$env:APPDATA\npm;$env:PATH" }
+            "ROUND $round | npm $(npm --version) | $(npm root -g)"
+            opum list; $l = $LASTEXITCODE
+            cmd /c "opum list" | Out-Null; $c = $LASTEXITCODE
+            opum add context; $a = $LASTEXITCODE
+            "RESULT list $l cmd-list $c add $a (want 0 0 6)"
+            if ($l -ne 0 -or $c -ne 0 -or $a -ne 6) { $bad = 1 }
+          }
+          exit $bad
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
