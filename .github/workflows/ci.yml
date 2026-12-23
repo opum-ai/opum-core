@@ -61,7 +61,7 @@ jobs:
     # GITHUB-HOSTED ONLY. opum-core is public, so a self-hosted label here
     # would execute fork-PR code on the fleet's own infrastructure.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -82,11 +82,48 @@ jobs:
       - name: build
         run: bun run build
         shell: bash
+      - name: pack the tarball for the manager detection proof
+        run: |
+          mkdir -p "$RUNNER_TEMP/manager-detection"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/manager-detection"
+        shell: bash
+      - name: manager detection with the runner's npm
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          log="$RUNNER_TEMP/manager-detection/runner-npm.log"
+          node scripts/prove-manager-detection.mjs --core "$RUNNER_TEMP/manager-detection/opum-ai-core-$version.tgz" --npm "$(command -v npm)" | tee "$log"
+          grep -E '^MANAGER DETECTION: ALL [1-9][0-9]* PASS' "$log"
+        shell: bash
+      - name: manager detection with npm 12.2.3
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          tool="$RUNNER_TEMP/manager-detection/npm12"
+          mkdir -p "$tool"
+          npm install -g --prefix "$tool" --ignore-scripts --no-audit --no-fund npm@12.2.3
+          # A global prefix holds the command at its top on Windows, in bin elsewhere.
+          if [ "$RUNNER_OS" = "Windows" ]; then npm12="$tool/npm"; else npm12="$tool/bin/npm"; fi
+          log="$RUNNER_TEMP/manager-detection/npm12.log"
+          node scripts/prove-manager-detection.mjs --core "$RUNNER_TEMP/manager-detection/opum-ai-core-$version.tgz" --npm "$npm12" | tee "$log"
+          grep -E '^MANAGER DETECTION: ALL [1-9][0-9]* PASS' "$log"
+        shell: bash
       - name: run the published bin under plain Node
         run: node bin/opum.cjs --version
         shell: bash
-      - name: list on a fresh install
-        run: node bin/opum.cjs list
+      - name: list from a checkout refuses cleanly (not a global npm or bun install)
+        run: |
+          set +e
+          output="$(node bin/opum.cjs list 2>&1)"
+          code=$?
+          set -e
+          echo "$output"
+          if [ "$code" -ne 6 ]; then
+            echo "::error::opum list exited $code from an uninstalled checkout, expected 6"
+            exit 1
+          fi
+          if ! grep -q 'the global folder of the npm on PATH is' <<< "$output"; then
+            echo "::error::opum list refused for another reason than not being in npm's global folder"
+            exit 1
+          fi
         shell: bash
       - name: launcher dispatch, stdio and exit passthrough (this OS)
         run: bun test test/launcher-dispatch.test.ts

@@ -75,13 +75,14 @@ function resolved(command: string): ResolvedCommand {
 /** A hermetic installer seam so `list`/`add`/`update` never touch the machine. */
 function fakeInstaller(overrides: Partial<InstallerDeps> = {}): InstallerDeps {
   return {
-    detect: () => "npm",
+    detect: () => ({ ok: true, manager: "npm" }),
     globalRoot: () => "/fake/global",
     run: () => ({ status: 0, stdout: "", stderr: "" }),
     versionInfo: () => null,
     installedVersion: () => null,
     listOnPath: () => [],
     detectPresence: () => null,
+    commandVersion: () => null,
     ...overrides,
   };
 }

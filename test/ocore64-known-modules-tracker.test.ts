@@ -48,7 +48,7 @@ function fakeLauncher(overrides: Partial<LauncherDeps> = {}): LauncherDeps {
 }
 
 interface FakeConfig {
-  manager?: PackageManager;
+  manager?: "npm" | "bun";
   installed?: Record<string, string>;
   latest?: Record<string, { version: string; deprecated?: boolean }>;
   versions?: Record<string, { deprecated?: boolean } | null>;
@@ -62,7 +62,7 @@ function fakeInstaller(
   const runs: { manager: PackageManager; args: readonly string[] }[] = [];
   return {
     runs,
-    detect: () => config.manager ?? "npm",
+    detect: () => ({ ok: true, manager: config.manager ?? "npm" }),
     globalRoot: () => "/fake/global",
     run: (manager: PackageManager, args: readonly string[]): ManagerRunResult => {
       runs.push({ manager, args });
@@ -83,6 +83,7 @@ function fakeInstaller(
     installedVersion: (_manager: PackageManager, pkg: string) => config.installed?.[pkg] ?? null,
     listOnPath: () => config.onPath ?? [],
     detectPresence: (id: string) => config.detectPresence?.(id) ?? null,
+    commandVersion: () => null,
   };
 }
 

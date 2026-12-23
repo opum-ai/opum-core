@@ -15,12 +15,20 @@
 import {
   accessSync,
   constants,
-  existsSync,
   readFileSync,
   readdirSync,
   statSync,
 } from "node:fs";
-import { delimiter, join, win32 } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  sep,
+  win32,
+} from "node:path";
 
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 
@@ -53,11 +61,32 @@ function pathDirectories(env: PresenceEnv): string[] {
   return raw.split(delimiter).filter((dir) => dir.length > 0);
 }
 
-/** The extensions a bare command may carry on this platform ("" first). */
-function commandExtensions(env: PresenceEnv): readonly string[] {
-  if (!isWindows(env)) return [""];
+/** Windows' PATHEXT extensions, in their order. */
+function windowsExtensions(env: PresenceEnv): readonly string[] {
   const raw = env.pathExt ?? process.env.PATHEXT ?? DEFAULT_PATHEXT;
-  return ["", ...raw.split(";").filter((ext) => ext.length > 0)];
+  return raw.split(";").filter((ext) => ext.length > 0);
+}
+
+/**
+ * The suffixes to try for a command. On Windows only a PATHEXT name is a
+ * command: npm writes a shell script without an extension beside each `.cmd`,
+ * and Windows cannot start it (OCORE-74). The name as asked is tried only when
+ * it already ends in one of the extensions. Elsewhere it is the only name.
+ */
+function commandSuffixes(command: string, env: PresenceEnv): readonly string[] {
+  if (!isWindows(env)) return [""];
+  const extensions = windowsExtensions(env);
+  return matchingExtension(command, extensions) === undefined
+    ? extensions
+    : ["", ...extensions];
+}
+
+function matchingExtension(
+  name: string,
+  extensions: readonly string[],
+): string | undefined {
+  const upper = name.toUpperCase();
+  return extensions.find((ext) => upper.endsWith(ext.toUpperCase()));
 }
 
 function isExecutableFile(candidate: string, windows: boolean): boolean {
@@ -75,9 +104,9 @@ function isExecutableFile(candidate: string, windows: boolean): boolean {
 /** Find one command on PATH without running it. `null` when it is not there. */
 export function findExecutable(command: string, env: PresenceEnv = {}): string | null {
   const windows = isWindows(env);
-  const extensions = commandExtensions(env);
+  const suffixes = commandSuffixes(command, env);
   for (const dir of pathDirectories(env)) {
-    for (const ext of extensions) {
+    for (const ext of suffixes) {
       const candidate = join(dir, command + ext);
       if (isExecutableFile(candidate, windows)) return candidate;
     }
@@ -129,7 +158,7 @@ export function listOpumCommandsOnPath(
   env: PresenceEnv = {},
 ): readonly ResolvedCommand[] {
   const windows = isWindows(env);
-  const extensions = commandExtensions(env).filter((ext) => ext.length > 0);
+  const extensions = windows ? windowsExtensions(env) : [];
   const byCommand = new Map<string, string>();
   for (const dir of pathDirectories(env)) {
     let entries: string[];
@@ -140,7 +169,8 @@ export function listOpumCommandsOnPath(
     }
     for (const entry of entries) {
       const command = windows ? stripExtension(entry, extensions) : entry;
-      if (!command.startsWith("opum-") || byCommand.has(command)) continue;
+      if (command === null || !command.startsWith("opum-") || byCommand.has(command))
+        continue;
       const candidate = join(dir, entry);
       if (isExecutableFile(candidate, windows)) byCommand.set(command, candidate);
     }
@@ -150,13 +180,10 @@ export function listOpumCommandsOnPath(
     .sort((a, b) => a.command.localeCompare(b.command));
 }
 
-function stripExtension(entry: string, extensions: readonly string[]): string {
-  const upper = entry.toUpperCase();
-  for (const ext of extensions) {
-    if (upper.endsWith(ext.toUpperCase()))
-      return entry.slice(0, entry.length - ext.length);
-  }
-  return entry;
+/** The command a Windows file name provides, or null when it is not a command. */
+function stripExtension(entry: string, extensions: readonly string[]): string | null {
+  const ext = matchingExtension(entry, extensions);
+  return ext === undefined ? null : entry.slice(0, entry.length - ext.length);
 }
 
 // ---------------------------------------------------------------------------
@@ -172,11 +199,15 @@ function stripExtension(entry: string, extensions: readonly string[]): string {
  * platform. On POSIX this is the command itself. On Windows it is one of three
  * shapes, in this order of preference:
  *
- * 1. an npm `.cmd` shim is resolved to the JS entry it wraps and run as
+ * 1. an npm `.cmd` shim (cmd-shim's, or a Node installation's `npm.cmd` and
+ *    `npx.cmd`) is resolved to the JS entry it wraps and run as
  *    `node <entry> <args...>` with no shell, so no cmd.exe ever sees an
  *    argument (this is the common npm-install case);
  * 2. a `.cmd`/`.bat` that cannot be resolved to a JS entry is run through
- *    cmd.exe with every argument escaped by cross-spawn's algorithm;
+ *    cmd.exe ONLY when every argument is made of {@link CMD_SAFE_ARGUMENT}'s
+ *    characters; with any other argument nothing is started and
+ *    {@link LaunchRefusedError} is thrown, because no escaping is trusted to
+ *    carry free text through cmd.exe and a batch file unchanged;
  * 3. an `.exe`/`.com` runs directly.
  */
 export interface LaunchPlan {
@@ -189,26 +220,94 @@ export interface LaunchPlan {
 /** cmd.exe metacharacters cross-spawn caret-escapes (v7.0.6 lib/util/escape.js). */
 const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
 
+/** The only arguments that may reach cmd.exe: none of them means anything to it. */
+const CMD_SAFE_ARGUMENT = /^[A-Za-z0-9@._\/:=+-]+$/;
+
+/** Thrown by {@link planLaunch} instead of handing free text to cmd.exe. */
+export class LaunchRefusedError extends Error {
+  constructor(commandPath: string) {
+    super(
+      `cannot start ${commandPath} safely with these arguments: Core found no Node program in that command file, so only cmd.exe could run it, and cmd.exe may change these arguments or run them as commands. Nothing was run.`,
+    );
+    this.name = "LaunchRefusedError";
+  }
+}
+
+/**
+ * The entry a shim names, relative to the shim's folder, or null. The folder is
+ * written `%dp0%` (cmd-shim since npm 7) or `%~dp0`, with or without a
+ * backslash after it. The entry is a `.js`, `.cjs` or `.mjs` file, or a file
+ * without an extension (a `bin` script that only has a `#!` line).
+ */
+function shimEntryReference(body: string): string | null {
+  if (!/\bnode(?:\.exe)?\b/i.test(body)) return null;
+  const match =
+    /"%(?:~dp0|dp0%)\\?((?:[^"\r\n%]*\\)?(?:[^"\r\n%\\]+\.(?:c?js|mjs)|[^"\r\n%\\.]+))"[ \t]+%\*/i.exec(
+      body,
+    );
+  return match?.[1] ?? null;
+}
+
 /**
  * Parse an npm/cmd-shim `.cmd` body for the JS entry it wraps (condition (b),
- * option (a)). Returns the entry path normalized for Windows, or `null` when
- * the body is not a recognizable node shim. Existence is NOT checked here;
- * {@link planLaunch} checks it and falls back when the entry is missing.
+ * option (a)). Returns the entry path normalized with win32 rules, or `null`
+ * when the body is not a recognizable node shim. Existence and containment are
+ * NOT checked here; {@link planLaunch} checks them.
  *
- * Recognizes the modern cmd-shim invocation
- *   ... "%_prog%"  "%~dp0\..\pkg\cli.js" %*
+ * Recognizes cmd-shim's invocation
+ *   ... "%_prog%"  "%dp0%\node_modules\pkg\cli.js" %*
  * and the older
  *   "%~dp0\node.exe"  "%~dp0\..\pkg\cli.js" %*   /   node  "%~dp0\..\pkg\cli.js" %*
- * The `%~dp0` token is the shim's own directory; it is replaced and the result
- * normalized with win32 path rules regardless of the host running this code.
  */
 export function parseNpmShimEntry(shimPath: string, body: string): string | null {
-  if (!/\bnode(?:\.exe)?\b/i.test(body)) return null;
-  const match = /"((?:%~dp0)[^"\r\n]+?\.(?:c?js|mjs))"\s+%\*/i.exec(body);
-  const reference = match?.[1];
-  if (reference === undefined) return null;
-  const shimDir = win32.dirname(shimPath);
-  return win32.normalize(reference.replace(/%~dp0/g, `${shimDir}\\`));
+  const reference = shimEntryReference(body);
+  return reference === null
+    ? null
+    : win32.join(win32.dirname(shimPath), reference);
+}
+
+/**
+ * The JS file to start in place of a command file, or null. It must be a file
+ * below the shim's folder or that folder's parent (a local `.bin` shim points
+ * one level up). Paths are the host's, so this also works on a POSIX host that
+ * injects `platform: "win32"`.
+ */
+function resolveShimEntry(shimPath: string): string | null {
+  const shimDir = dirname(shimPath);
+  // A Node installation's npm.cmd and npx.cmd name their entry through
+  // variables, so it is taken from where npm keeps it.
+  const npmTool = /^(npm|npx)\.cmd$/i.exec(basename(shimPath))?.[1];
+  if (npmTool !== undefined) {
+    const cli = join(
+      shimDir,
+      "node_modules",
+      "npm",
+      "bin",
+      `${npmTool.toLowerCase()}-cli.js`,
+    );
+    if (isFile(cli)) return cli;
+  }
+
+  let reference: string | null;
+  try {
+    reference = shimEntryReference(readFileSync(shimPath, "utf8"));
+  } catch {
+    return null;
+  }
+  if (reference === null) return null;
+  const entry = join(shimDir, ...reference.split("\\"));
+  const below = relative(dirname(shimDir), entry);
+  if (below === ".." || below.startsWith(`..${sep}`) || isAbsolute(below))
+    return null;
+  return isFile(entry) ? entry : null;
+}
+
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function escapeCommandToken(token: string): string {
@@ -231,11 +330,13 @@ function escapeArgumentToken(value: string, doubleEscape: boolean): string {
 
 /**
  * Build the cmd.exe command line for a `.cmd`/`.bat` that could not be
- * resolved to a JS entry (condition (b), option (b)). This is cross-spawn
- * v7.0.6's exact escape (lib/util/escape.js + lib/parse.js): caret-escape the
- * command, then quote-and-caret-escape every argument, doubly for a batch
- * target. The caller runs the result through `cmd.exe /d /s /c "<line>"` with
- * `windowsVerbatimArguments`, so nothing is re-quoted afterwards.
+ * resolved to a JS entry (condition (b), option (b)), with cross-spawn v7.0.6's
+ * escape (lib/util/escape.js + lib/parse.js). That escape does NOT make free
+ * text safe: a batch file expands its arguments again, and a quotation mark, a
+ * line break, `%` or `!` can change them or run them. {@link planLaunch}
+ * therefore calls this only with {@link CMD_SAFE_ARGUMENT} arguments; here it
+ * keeps the command's own path and `=` in one piece. The caller runs the result
+ * through `cmd.exe /d /s /c "<line>"` with `windowsVerbatimArguments`.
  */
 export function escapeForCmdShim(file: string, args: readonly string[]): string {
   const doubleEscape = /\.(?:bat|cmd)$/i.test(file);
@@ -279,7 +380,8 @@ export function resolveComspec(env: CmdEnv = {}): string {
 /**
  * Plan how to start one resolved command on this platform (see
  * {@link LaunchPlan}). Pure apart from reading the shim file and checking the
- * wrapped entry exists, both of which decide between options (a) and (b).
+ * wrapped entry, both of which decide between options (a) and (b). Throws
+ * {@link LaunchRefusedError} when neither is safe.
  */
 export function planLaunch(
   commandPath: string,
@@ -290,9 +392,12 @@ export function planLaunch(
   if (!isWindows(env)) return passthrough;
   if (!/\.(?:cmd|bat)$/i.test(commandPath)) return passthrough;
 
-  const entry = readShimEntry(commandPath);
-  if (entry !== null && existsSync(entry))
+  const entry = resolveShimEntry(commandPath);
+  if (entry !== null)
     return { file: env.execPath ?? process.execPath, argv: [entry, ...args] };
+
+  if (!args.every((arg) => CMD_SAFE_ARGUMENT.test(arg)))
+    throw new LaunchRefusedError(commandPath);
 
   const comspec = resolveComspec({
     comspec: env.comspec ?? process.env.ComSpec,
@@ -304,12 +409,4 @@ export function planLaunch(
     argv: ["/d", "/s", "/c", `"${escapeForCmdShim(commandPath, args)}"`],
     windowsVerbatimArguments: true,
   };
-}
-
-function readShimEntry(shimPath: string): string | null {
-  try {
-    return parseNpmShimEntry(shimPath, readFileSync(shimPath, "utf8"));
-  } catch {
-    return null;
-  }
 }

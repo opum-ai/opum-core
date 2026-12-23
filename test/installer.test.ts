@@ -39,7 +39,7 @@ function memoryIo(): InstallerIo & { out: string; err: string } {
 }
 
 interface FakeConfig {
-  manager?: PackageManager;
+  manager?: "npm" | "bun";
   installed?: Record<string, string>;
   latest?: Record<string, string>;
   deprecated?: Record<string, true>;
@@ -55,7 +55,7 @@ function fakeDeps(
   const runs: { manager: PackageManager; args: readonly string[] }[] = [];
   return {
     runs,
-    detect: () => config.manager ?? "npm",
+    detect: () => ({ ok: true, manager: config.manager ?? "npm" }),
     globalRoot: () => "/fake/global",
     run: (manager: PackageManager, args: readonly string[]): ManagerRunResult => {
       runs.push({ manager, args });
@@ -74,6 +74,7 @@ function fakeDeps(
     installedVersion: (_manager: PackageManager, pkg: string) => config.installed?.[pkg] ?? null,
     listOnPath: () => config.onPath ?? [],
     detectPresence: (id: string) => config.legacy?.[id] ?? null,
+    commandVersion: () => null,
   };
 }
 
@@ -270,8 +271,8 @@ test("opum add pair-locks to the mate's exact version when the mate is installed
   expect(deps.runs[0]?.args).not.toContain("@opum-ai/tasks@9.9.9");
 });
 
-test("--ignore-scripts is in the built command for every package manager (Q5 A)", () => {
-  for (const manager of ["npm", "bun", "pnpm"] as const) {
+test("--ignore-scripts is in the built command for every usable manager (Q5 A)", () => {
+  for (const manager of ["npm", "bun"] as const) {
     const deps = fakeDeps({ manager, latest: { "@opum-ai/tasks": "1.0.0" } });
     addModule("tasks", memoryIo(), deps);
     expect(deps.runs[0]?.args).toContain("--ignore-scripts");

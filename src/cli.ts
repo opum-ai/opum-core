@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   detectModulePresence,
   listOpumCommandsOnPath,
+  LaunchRefusedError,
   planLaunch,
   resolveLauncherCommand,
   type DetectedCommand,
@@ -80,9 +81,9 @@ const defaultDeps: LauncherDeps = {
   list: () => listOpumCommandsOnPath(),
   run: (path, args) => {
     // planLaunch resolves Windows `.cmd` shims to their JS entry (no cmd.exe),
-    // falls back to escaped cmd.exe for an unresolvable batch file, and passes
-    // a POSIX command or Windows executable straight through. `shell` is never
-    // set, so an argument can never be interpreted by a shell (OCORE-5 (b)).
+    // uses cmd.exe for an unresolvable batch file only with arguments that mean
+    // nothing to it (otherwise it throws), and passes a POSIX command or Windows
+    // executable straight through. `shell` is never set (OCORE-5 (b)).
     const plan = planLaunch(path, args);
     const result = spawnSync(plan.file, [...plan.argv], {
       stdio: "inherit",
@@ -183,9 +184,15 @@ function dispatch(
     );
     return 1;
   }
-  const { status, signal } = deps.run(resolved.path, args);
-  if (signal !== null) return deps.rethrowSignal(signal);
-  return status ?? 1;
+  try {
+    const { status, signal } = deps.run(resolved.path, args);
+    if (signal !== null) return deps.rethrowSignal(signal);
+    return status ?? 1;
+  } catch (error) {
+    if (!(error instanceof LaunchRefusedError)) throw error;
+    io.stderr.write(`opum: ${error.message}\n`);
+    return 1;
+  }
 }
 
 /**

@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { exitCodes } from "../contract/exit-codes.js";
 import {
   detectModulePresence,
+  findExecutable,
   listOpumCommandsOnPath,
   type DetectedCommand,
   type ResolvedCommand,
@@ -26,7 +27,10 @@ import { KNOWN_MODULES, type KnownModule } from "../modules/known-modules.js";
 import {
   detectManager,
   globalRoot,
+  PARTNER_VERSION_TIMEOUT_MS,
+  runExecutable,
   runManager,
+  type ManagerDetection,
   type ManagerEnv,
   type ManagerRunResult,
   type PackageManager,
@@ -46,6 +50,8 @@ export const LIST_LEGACY_ALIASES = true;
  * The public registry pnpm's version lookup is pinned to. npm and bun take
  * `-g` to ignore a cwd config; pnpm rejects `-g` (measured with pnpm 12.28.0),
  * so it gets an explicit registry and relies on runManager's cwd pin instead.
+ * detectManager never returns pnpm (OCORE-74); the pnpm branch is kept only for
+ * the version-lookup seam that installer.test.ts still tests.
  */
 export const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
 
@@ -61,13 +67,15 @@ export interface InstallerIo {
  * exact version (OCORE-47, DEC-317 (a12) item 3).
  */
 export interface InstallerDeps {
-  detect(): PackageManager;
+  detect(): ManagerDetection;
   globalRoot(manager: PackageManager): string | null;
   run(manager: PackageManager, args: readonly string[]): ManagerRunResult;
   versionInfo(manager: PackageManager, packageName: string, version?: string): VersionInfo | null;
   installedVersion(manager: PackageManager, packageName: string): string | null;
   listOnPath(): readonly ResolvedCommand[];
   detectPresence(id: string): DetectedCommand | null;
+  /** Run a module's own command with `--version` (10 s limit, no shell); one exact version or null. */
+  commandVersion(command: string): string | null;
 }
 
 /** One published version and whether the registry marks it deprecated. */
@@ -134,7 +142,10 @@ export function isBelowInstallFloor(version: string): boolean {
 /**
  * Parse one `versionInfo` answer. npm and pnpm are asked for `version` and
  * `deprecated` together and print an object when both exist, a bare string when
- * only the version does; bun prints the version's manifest. Anything else —
+ * only the version does; npm 12 prints that same object or string as a
+ * one-entry JSON list, which is read as its entry (OCORE-74); bun prints the
+ * version's manifest. An empty list, a list with two or more entries, a nested
+ * list, or a list holding null or a number is not that answer. Anything else —
  * empty output, another shape, an inexact version — is unreadable (null), never
  * a guess.
  */
@@ -145,6 +156,10 @@ export function parseVersionInfo(text: string): VersionInfo | null {
     parsed = JSON.parse(text);
   } catch {
     return null;
+  }
+  if (Array.isArray(parsed)) {
+    if (parsed.length !== 1) return null;
+    parsed = parsed[0];
   }
   if (typeof parsed === "string") return isExactVersion(parsed) ? { version: parsed, deprecated: false } : null;
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -246,6 +261,68 @@ function installArgs(manager: PackageManager, specs: readonly string[]): string[
   return [verb, "-g", ...flags, ...specs];
 }
 
+type ManagerRefusal = Extract<ManagerDetection, { ok: false }>;
+
+/** The tool's own global-install command prefix in a refusal text. */
+function installCommandName(tool: "pnpm" | "yarn" | "volta"): string {
+  if (tool === "volta") return "volta install";
+  return tool === "pnpm" ? "pnpm add -g" : "yarn global add";
+}
+
+/** Both facts of an `other` refusal: where this opum runs from, and npm's global folder. */
+function otherFolders(refusal: Extract<ManagerRefusal, { kind: "other" }>): string {
+  return `this opum runs from ${refusal.detail}, but the global folder of the npm on PATH is ${refusal.npmRoot}`;
+}
+
+/**
+ * One plain-English refusal text for `opum add`/`opum update` when detection
+ * reports a manager other than a global npm or bun install (OCORE-74). It
+ * starts with `opum: ` and says nothing was changed. For pnpm/yarn/Volta the install
+ * command is named; a pair member's version comes from its partner's own
+ * command (never the legacy alias) when that prints one exact version, and is
+ * never invented when it does not.
+ */
+function managerRefusalText(
+  refusal: ManagerRefusal,
+  operation: "add" | "update",
+  moduleId: string | undefined,
+  deps: InstallerDeps,
+): string {
+  if (refusal.kind === "other") {
+    return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g @opum-ai/core\n`;
+  }
+  if (refusal.kind === "unreadable") {
+    return `opum: this opum could not tell which package manager installed it: ${refusal.detail}. Nothing was changed. Repair npm or PATH and try again.\n`;
+  }
+  const tool = refusal.kind;
+  const command = installCommandName(refusal.kind);
+  const head = `opum: opum add and opum update work with npm and bun, but this opum was installed with ${tool}. Nothing was changed.`;
+  if (operation === "update") {
+    return `${head} Use ${command} to install @opum-ai/context and @opum-ai/tasks both at the same new version with ${tool}.\n`;
+  }
+  const module =
+    moduleId === undefined
+      ? undefined
+      : KNOWN_MODULES.find((candidate) => candidate.id === moduleId);
+  const mate = module === undefined ? undefined : mateOf(module);
+  if (module !== undefined && mate === undefined) {
+    return `${head} To install it with ${tool}, run: ${command} ${module.packageName}\n`;
+  }
+  const partnerVersion =
+    mate === undefined ? null : deps.commandVersion(mate.command);
+  if (module !== undefined && partnerVersion !== null) {
+    return `${head} To install it with ${tool}, run: ${command} ${module.packageName}@${partnerVersion}\n`;
+  }
+  return `${head} Use ${command} to install @opum-ai/context and @opum-ai/tasks both at the same version with ${tool}.\n`;
+}
+
+/** Why `opum list` could not read the installed modules (OCORE-74). */
+function listUnreadableReason(refusal: ManagerRefusal): string {
+  if (refusal.kind === "unreadable") return refusal.detail;
+  if (refusal.kind === "other") return otherFolders(refusal);
+  return `this opum was installed with ${refusal.kind}`;
+}
+
 function report(result: ManagerRunResult, io: InstallerIo): number {
   if (result.stdout.length > 0) io.stdout.write(result.stdout);
   if (result.stderr.length > 0) io.stderr.write(result.stderr);
@@ -272,7 +349,12 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
     return 1;
   }
 
-  const manager = deps.detect();
+  const detection = deps.detect();
+  if (!detection.ok) {
+    io.stderr.write(managerRefusalText(detection, "add", id, deps));
+    return exitCodes.validationOrDrift;
+  }
+  const manager = detection.manager;
   let version: string | null = null;
   let deprecated = false;
   // Where the resolved version came from: a mate's pair-locked version, or the registry latest.
@@ -358,7 +440,12 @@ export function updateAll(
   deps: InstallerDeps,
   modules: readonly KnownModule[] = KNOWN_MODULES,
 ): number {
-  const manager = deps.detect();
+  const detection = deps.detect();
+  if (!detection.ok) {
+    io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
+    return exitCodes.validationOrDrift;
+  }
+  const manager = detection.manager;
   const installed = modules.filter(
     (module) => deps.installedVersion(manager, module.packageName) !== null,
   );
@@ -498,7 +585,14 @@ function pairName(members: readonly KnownModule[]): string {
  * commands on PATH under a second.
  */
 export function listInstalled(io: InstallerIo, deps: InstallerDeps): number {
-  const manager = deps.detect();
+  const detection = deps.detect();
+  if (!detection.ok) {
+    io.stderr.write(
+      `opum: could not read the installed modules: ${listUnreadableReason(detection)}\n`,
+    );
+    return exitCodes.validationOrDrift;
+  }
+  const manager = detection.manager;
   const knownCommands = new Set(KNOWN_MODULES.map((module) => module.command));
   const lines = ["Opum modules:"];
 
@@ -580,7 +674,9 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
       // npm and pnpm answer `version` and `deprecated` in one JSON document
       // (an object when both fields exist, a bare string when only the version
       // does). bun's `pm view` prints only the first requested field, so it is
-      // asked for the version's manifest instead.
+      // asked for the version's manifest instead. The pnpm branch is kept only
+      // for the version-lookup seam (installer.test.ts); OCORE-74's detection
+      // never returns pnpm as usable.
       const args =
         manager === "bun"
           ? ["pm", "view", "-g", spec, "--json"]
@@ -599,5 +695,18 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     },
     listOnPath: () => listOpumCommandsOnPath(env),
     detectPresence: (id) => detectModulePresence(id, env),
+    commandVersion: (command) => {
+      const executable = findExecutable(command, env);
+      if (executable === null) return null;
+      const result = runExecutable(
+        executable,
+        ["--version"],
+        env,
+        PARTNER_VERSION_TIMEOUT_MS,
+      );
+      if (result.status !== 0) return null;
+      const version = trimTrailingNewline(result.stdout);
+      return isExactVersion(version) ? version : null;
+    },
   };
 }
