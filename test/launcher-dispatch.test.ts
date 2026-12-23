@@ -499,7 +499,8 @@ runTest("Windows raw .cmd (option b): safe argv runs, any other is refused and n
   });
   expect(refused.status).toBe(1);
   expect(refused.stderr).toContain("safely with these arguments");
-  expect(refused.stderr).toContain("opum-raw.cmd");
+  // PATHEXT names the extension, so Windows reports it as `.CMD`.
+  expect(refused.stderr.toLowerCase()).toContain("opum-raw.cmd");
   expect(existsSync(out)).toBe(false);
   expect(existsSync(marker)).toBe(false);
 
