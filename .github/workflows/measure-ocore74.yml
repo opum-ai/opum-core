@@ -1,4 +1,4 @@
-name: Measure OCORE-74 on Windows
+name: Measure 1.0.0 candidates on Windows
 # Temporary measurement on a branch that never merges.
 on:
   push:
@@ -10,12 +10,12 @@ jobs:
   measure:
     name: ${{ matrix.part }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: windows-latest, part: default-folder }
+        os: [windows-latest, ubuntu-latest]
+        part: [new, old, opum, bun-update]
     defaults:
       run:
         shell: bash
@@ -23,88 +23,28 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: .bun-version
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-      - name: scripts of this branch, Core of the measured commit
-        run: |
-          mkdir -p ../kit ../pk && cp scripts/measure-pair.mjs scripts/prove-manager-detection.mjs scripts/candidate-tarball.mjs ../kit/
-          case "${{ matrix.part }}" in old-*) commit="${{ matrix.part }}"; git checkout -q "${commit#old-}";; esac
-          git log -1 --format='CORE COMMIT %H'
-          bun install --frozen-lockfile --ignore-scripts
-          bun run build
-          npm pack --ignore-scripts --silent --pack-destination ../pk
-      - name: the stored 1.0.0 candidates of Context and Tasks
-        if: matrix.part == 'repaired'
+      - name: the stored candidates
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p ../dl ../mods
-          gh run download 51274036346 -R opum-ai/opum-context -n candidate-tarballs -D ../dl/context
-          gh run download 51239468239 -R opum-ai/opum-tasks -n candidate-tarballs -D ../dl/tasks
-          find ../dl -name '*.tgz' -exec cp {} ../mods/ \;
-          cd ../mods && sha256sum *.tgz
-      - name: npm 12.2.3
-        run: npm install -g --prefix "$(cygpath -m "$RUNNER_TEMP")/npm12" --ignore-scripts --no-audit --no-fund npm@12.2.3
-      - name: proof with stand-in modules, npm's real folder
-        if: always()
+          mkdir -p dl mods pty
+          gh run download 51274036346 -R opum-ai/opum-context -n candidate-tarballs -D dl/context
+          gh run download 51239468239 -R opum-ai/opum-tasks -n candidate-tarballs -D dl/tasks
+          gh run download 51364816501 -R opum-ai/opum-core -n candidate-tarballs -D dl/core
+          find dl/context dl/tasks -name '*.tgz' -exec cp {} mods/ \;
+          sha256sum mods/*.tgz dl/core/*.tgz
+          cd pty && npm init -y >/dev/null && npm install --no-audit --no-fund node-pty@1.1.0
+      - name: measure
         run: |
-          set +e
-          node ../kit/prove-manager-detection.mjs --core "$(cygpath -m "$PWD/../pk/opum-ai-core-1.0.0.tgz")" --npm "$(command -v npm)" > proof.txt 2>&1
-          code=$?; cat proof.txt; echo "PROOF EXIT $code"
-          case "${{ matrix.part }}" in
-            old-*) [ "$code" -ne 0 ] || { echo "::error::the old Core was not caught"; exit 1; } ;;
-            *) exit "$code" ;;
-          esac
-      - name: proof with the real modules (npm of Node, npm 12.2.3)
-        if: always() && matrix.part == 'repaired'
-        run: |
-          core="$(cygpath -m "$PWD/../pk/opum-ai-core-1.0.0.tgz")"; mods="$(cygpath -m "$PWD/../mods")"; fail=0
-          node ../kit/prove-manager-detection.mjs --core "$core" --npm "$(command -v npm)" --modules "$mods" || fail=1
-          node ../kit/prove-manager-detection.mjs --core "$core" --npm "$(cygpath -m "$RUNNER_TEMP")/npm12/npm" --modules "$mods" || fail=1
-          exit $fail
-      - name: Context and Tasks find each other under every set of names
-        if: always() && matrix.part == 'repaired'
-        run: |
-          core="$(cygpath -m "$PWD/../pk/opum-ai-core-1.0.0.tgz")"; mods="$(cygpath -m "$PWD/../mods")"; fail=0
-          node ../kit/measure-pair.mjs --modules "$mods" --core "$core" --managers --out pair-npm10.json || fail=1
-          node ../kit/measure-pair.mjs --modules "$mods" --core "$core" --npm-cli "$(cygpath -m "$RUNNER_TEMP")/npm12/node_modules/npm/bin/npm-cli.js" --out pair-npm12.json || fail=1
-          exit $fail
-      - name: npm as the Windows installer sets it up (built-in prefix %APPDATA%\npm), then with a newer npm in that folder
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Continue"
-          Remove-Item Env:npm_config_prefix, Env:NPM_CONFIG_PREFIX -ErrorAction SilentlyContinue
-          npm config delete prefix --location=global; npm config delete prefix --location=user
-          $node = Split-Path (Get-Command node).Source
-          # This is the file and the text that the Windows installer writes.
-          Set-Content -Encoding ascii "$node\node_modules\npm\npmrc" 'prefix=${APPDATA}\npm'
-          New-Item -ItemType Directory -Force "$env:APPDATA\npm" | Out-Null
-          $env:PATH = "$node;$env:PATH;$env:APPDATA\npm"
-          "PREFIX $(npm config get prefix)"
-          $tgz = (Resolve-Path ..\pk\opum-ai-core-1.0.0.tgz).Path
-          npm install -g $tgz
-          "OPUM $((Get-Command opum -All).Source -join ' ; ')"
-          $bad = 0
-          foreach ($round in "npm of Node", "npm 12.2.3 in the prefix, Node's folder first", "npm 12.2.3 in the prefix, prefix first") {
-            if ($round -like "*12.2.3*") { npm install -g npm@12.2.3 | Out-Null }
-            if ($round -like "*prefix first") { $env:PATH = "$env:APPDATA\npm;$env:PATH" }
-            "ROUND $round | npm $(npm --version) | $(npm root -g)"
-            opum list; $l = $LASTEXITCODE
-            cmd /c "opum list" | Out-Null; $c = $LASTEXITCODE
-            opum add context; $a = $LASTEXITCODE
-            "RESULT list $l cmd-list $c add $a (want 0 0 6)"
-            if ($l -ne 0 -or $c -ne 0 -or $a -ne 6) { $bad = 1 }
-          }
-          exit $bad
+          core="$(find dl/core -name '*.tgz')"
+          if [ "${{ matrix.part }}" = bun-update ]; then node scripts/measure-bun-update.mjs --core "$core"
+          else node scripts/measure-wizard.mjs --modules mods --core "$core" --pty "$PWD/pty" --only "${{ matrix.part }}" --out wizard.json; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: measure-${{ matrix.part }}-${{ matrix.os }}
-          path: |
-            proof.txt
-            pair-*.json
+          name: wizard-${{ matrix.part }}-${{ matrix.os }}
+          path: wizard.json
+          if-no-files-found: ignore
