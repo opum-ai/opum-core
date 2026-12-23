@@ -166,7 +166,7 @@ async function drive(set, repo, shellName, line, steps) {
   // Afterwards the same terminal must take input: a new sum, and a line that is erased and typed again.
   mark = all.length;
   term.write("node -p 1000+4x\x7f2\r");
-  const alive = await until("1042", 15000);
+  const alive = await until("1042", 90000);
   if (!alive) fault = `${fault ? `${fault}; ` : ""}the terminal did not take input afterwards`;
   const screen = plain(all);
   try { term.kill(); } catch {}

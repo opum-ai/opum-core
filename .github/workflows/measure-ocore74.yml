@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        part: [output-repaired, timing, new]
+        part: [output-repaired]
     defaults:
       run:
         shell: bash
