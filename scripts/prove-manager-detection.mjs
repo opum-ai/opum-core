@@ -4,9 +4,16 @@
 // case), is read correctly by `opum add`, `opum list` and `opum update`; and
 // that a local install and an npx cache install stop cleanly with exit 6 and
 // leave the global folder byte-identical.
+// Each case also starts a module through `opum tasks` and checks that hostile
+// arguments, the exit code and the two output streams arrive unchanged.
 //
 // Plain Node, no third-party dependency, POSIX and Windows:
-//   node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <the npm command>
+//   node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <the npm command> [--modules <dir>]
+//
+// --modules serves the real candidate tarballs in <dir> (every *.tgz) instead of
+// the stub modules, takes their third-party dependencies from the public npm,
+// and uses the real modules in a new git repository in place of the argument
+// check. It needs git on PATH.
 //
 // --npm names the npm command in its real folder (the one that also holds
 // `npm.cmd` on Windows): that folder, with every file npm writes, is on the PATH
@@ -37,7 +44,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import { readCandidateTarball } from "./candidate-tarball.mjs";
 
@@ -45,6 +52,25 @@ const SCRIPT = fileURLToPath(import.meta.url);
 const IS_WINDOWS = process.platform === "win32";
 // What `opum` says when it is not in the global folder of the npm on PATH.
 const OTHER_REFUSAL = "the global folder of the npm on PATH is";
+const PUBLIC_REGISTRY = "https://registry.npmjs.org/";
+// Arguments a module must get byte for byte; none may run as a command.
+const HOSTILE_ARGS = [
+  'a"b',
+  "x & echo INJECTED",
+  "a|b",
+  "<in>",
+  "^c",
+  "%PATH%",
+  "!x!",
+  "",
+  "two words",
+  "ends with \\",
+  "line one\nline two",
+];
+const HOSTILE_TITLE = 'He said "a & b" | <c> ^d %PATH% !e!';
+// With --echo-args a stub prints its arguments as JSON, writes one line to
+// stderr and exits with --exit's code; otherwise it prints its version.
+const STUB_STDERR = "stub stderr\n";
 
 class CheckError extends Error {}
 
@@ -102,9 +128,18 @@ function stubPackage(name, binName, versions) {
       license: "MIT",
       bin: { [binName]: "bin.js" },
     };
-    const binScript =
-      `#!/usr/bin/env node\n"use strict";\n` +
-      `process.stdout.write(${JSON.stringify(version)} + "\\n");\n`;
+    const binScript = `#!/usr/bin/env node
+"use strict";
+const args = process.argv.slice(2);
+if (args.includes("--echo-args")) {
+  process.stdout.write(JSON.stringify(args) + "\\n");
+  process.stderr.write(${JSON.stringify(STUB_STDERR)});
+  const at = args.indexOf("--exit");
+  process.exitCode = at === -1 ? 0 : Number(args[at + 1]);
+} else {
+  process.stdout.write(${JSON.stringify(version)} + "\\n");
+}
+`;
     const tarball = buildTarball([
       {
         name: "package/package.json",
@@ -116,6 +151,44 @@ function stubPackage(name, binName, versions) {
     return { version, manifest, tarball };
   });
   return { name, versions: entries };
+}
+
+/**
+ * The package.json a real module tarball packs. Not the strict candidate reader:
+ * a platform package's binary may exceed that reader's size bound.
+ */
+function packedManifest(bytes, file) {
+  const tar = gunzipSync(bytes);
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const name = header.toString("utf8", 0, 100).split("\0")[0];
+    const size = Number.parseInt(header.toString("latin1", 124, 136), 8);
+    if (name === "package/package.json") {
+      return JSON.parse(tar.toString("utf8", offset + 512, offset + 512 + size));
+    }
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  throw new CheckError(`${file} holds no package/package.json`);
+}
+
+/** Every *.tgz in the folder, one version per package, Core itself left out. */
+function readModuleTarballs(dir) {
+  const modules = new Map();
+  for (const file of readdirSync(dir).sort()) {
+    if (!file.endsWith(".tgz")) continue;
+    const tarball = readFileSync(join(dir, file));
+    const manifest = packedManifest(tarball, file);
+    if (manifest.name === "@opum-ai/core") continue;
+    requireThat(
+      String(manifest.name).startsWith("@opum-ai/"),
+      `${file} names ${JSON.stringify(manifest.name)}, outside the @opum-ai scope`,
+    );
+    requireThat(!modules.has(manifest.name), `two tarballs in ${dir} name ${manifest.name}`);
+    modules.set(manifest.name, { version: manifest.version, manifest, tarball });
+  }
+  return modules;
 }
 
 function buildRegistryState(config) {
@@ -136,6 +209,12 @@ function buildRegistryState(config) {
       },
     ],
   });
+  if (config.modulesDir !== null) {
+    for (const [name, entry] of readModuleTarballs(config.modulesDir)) {
+      packages.set(name, { name, versions: [entry] });
+    }
+    return { packages };
+  }
   packages.set(
     "@opum-ai/context",
     stubPackage("@opum-ai/context", "opum-context", ["1.0.0", "1.0.1"]),
@@ -542,7 +621,7 @@ function liesInsideHome(home, root) {
   return rootNorm.startsWith(`${homeNorm}${sep}`);
 }
 
-function prepareHome(home, registryUrl) {
+function prepareHome(home, registryUrl, defaultRegistry) {
   mkdirSync(home, { recursive: true });
   for (const dir of [
     join(home, "AppData", "Roaming"),
@@ -554,7 +633,7 @@ function prepareHome(home, registryUrl) {
   writeFileSync(
     join(home, ".npmrc"),
     [
-      `registry=${registryUrl}`,
+      `registry=${defaultRegistry}`,
       `@opum-ai:registry=${registryUrl}`,
       "audit=false",
       "fund=false",
@@ -654,6 +733,80 @@ function otherLetterCase(value) {
 }
 
 // ---------------------------------------------------------------------------
+// What a started module gets and gives back
+// ---------------------------------------------------------------------------
+
+/** Run Core under node itself, so no cmd.exe of this script touches an argument. */
+function runCore(globalRoot, args, env, cwd) {
+  return spawnSync(
+    process.execPath,
+    [join(globalRoot, "@opum-ai", "core", "bin", "opum.cjs"), ...args],
+    { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+  );
+}
+
+function checkPassthrough(globalRoot, env, cwd) {
+  for (const code of [0, 1, 7]) {
+    const sent = ["--echo-args", "--exit", String(code), ...HOSTILE_ARGS];
+    const result = runCore(globalRoot, ["tasks", ...sent], env, cwd);
+    requireThat(
+      result.status === code,
+      `opum tasks --exit ${code} exited ${result.status}: ${outputOf(result)}`,
+    );
+    requireThat(
+      result.stdout === `${JSON.stringify(sent)}\n`,
+      `opum tasks did not get the arguments unchanged: ${JSON.stringify(result.stdout)}`,
+    );
+    requireThat(
+      result.stderr === STUB_STDERR,
+      `opum tasks' stderr was ${JSON.stringify(result.stderr)}`,
+    );
+  }
+}
+
+/** The real modules, in a new git repository under the case's home. */
+function checkRealModules(globalRoot, env, home, versions) {
+  const repo = join(home, "tasks-repo");
+  mkdirSync(repo, { recursive: true });
+  const init = spawnSync(findOnPath("git"), ["init"], { cwd: repo, env, encoding: "utf8" });
+  requireThat(init.status === 0, `git init exited ${init.status}: ${outputOf(init)}`);
+  const run = (args) => {
+    const result = runCore(globalRoot, args, env, repo);
+    requireThat(
+      result.status === 0,
+      `opum ${args.join(" ")} exited ${result.status}: ${outputOf(result)}`,
+    );
+    return result.stdout;
+  };
+  run(["tasks", "init", "--name", "Manager detection proof", "--task-id-prefix", "PRF"]);
+  const created = JSON.parse(
+    run([
+      "tasks",
+      "task",
+      "create",
+      HOSTILE_TITLE,
+      "--actor",
+      "proof",
+      "--actor-kind",
+      "human",
+      "--json",
+    ]),
+  );
+  const id = created.data?.id;
+  requireThat(typeof id === "string", `opum tasks task create named no task id: ${JSON.stringify(created)}`);
+  const viewed = JSON.parse(run(["tasks", "task", "view", id, "--json"]));
+  requireThat(
+    viewed.data?.title === HOSTILE_TITLE,
+    `the task's title read back as ${JSON.stringify(viewed.data?.title)}`,
+  );
+  const context = run(["context", "--version"]);
+  requireThat(
+    context.includes(versions.context),
+    `opum context --version printed ${JSON.stringify(context)}`,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // One case: own home, own prefix; install, add, list, update, then refusals
 // ---------------------------------------------------------------------------
 
@@ -666,13 +819,18 @@ async function runCase({
   npxInvocation,
   npmCommand,
   coreVersion,
+  real,
 }) {
-  prepareHome(home, registryUrl);
+  const defaultRegistry = real === null ? registryUrl : PUBLIC_REGISTRY;
+  // The pair's version at the start and after `opum update`.
+  const from = real === null ? "1.0.0" : real.tasks;
+  const to = real === null ? "1.0.1" : real.tasks;
+  prepareHome(home, registryUrl, defaultRegistry);
   const prefixReal = join(home, "prefix-real");
   mkdirSync(prefixReal, { recursive: true });
   let prefix;
-  if (kind === "custom") {
-    prefix = join(home, "prefix-custom");
+  if (kind === "custom" || kind === "space") {
+    prefix = join(home, kind === "space" ? "My Tools" : "prefix-custom");
     mkdirSync(prefix, { recursive: true });
   } else {
     const link = join(home, "prefix-link");
@@ -680,7 +838,12 @@ async function runCase({
     prefix = kind === "case" ? otherLetterCase(link) : link;
   }
   const globalBin = IS_WINDOWS ? prefix : join(prefix, "bin");
-  const env = caseEnvironment(home, prefix, registryUrl, dirname(npmCommand), globalBin);
+  const env = caseEnvironment(home, prefix, defaultRegistry, dirname(npmCommand), globalBin);
+  if (real !== null) {
+    env.PATH = [env.PATH, dirname(findOnPath("git"))].join(delimiter);
+    env.GIT_AUTHOR_NAME = env.GIT_COMMITTER_NAME = "proof";
+    env.GIT_AUTHOR_EMAIL = env.GIT_COMMITTER_EMAIL = "proof@example.invalid";
+  }
 
   // The npm the case's PATH gives, which is the one Core will run.
   const versionResult = spawnExecutable(npmCommand, ["--version"], {
@@ -720,7 +883,8 @@ async function runCase({
     `npm root -g printed ${JSON.stringify(globalRoot)}, which is not inside the temporary home ${JSON.stringify(home)}; stopping before any install`,
   );
 
-  const registryFlag = `--registry=${registryUrl}`;
+  // The @opum-ai scope's own registry setting wins over this flag.
+  const registryFlag = `--registry=${defaultRegistry}`;
   // Install Core globally from the packed tarball served by the local registry.
   runNpm(
     npmInvocation,
@@ -736,7 +900,7 @@ async function runCase({
     env,
     home,
   );
-  // Install Tasks 1.0.0 from the registry.
+  // Install Tasks at the starting version from the registry.
   runNpm(
     npmInvocation,
     [
@@ -746,7 +910,7 @@ async function runCase({
       "--no-audit",
       "--no-fund",
       registryFlag,
-      "@opum-ai/tasks@1.0.0",
+      `@opum-ai/tasks@${from}`,
     ],
     env,
     home,
@@ -756,8 +920,8 @@ async function runCase({
     `Core ${coreVersion} was not installed at ${globalRoot}`,
   );
   requireThat(
-    installedAt(globalRoot, "@opum-ai/tasks") === "1.0.0",
-    `Tasks 1.0.0 was not installed at ${globalRoot}`,
+    installedAt(globalRoot, "@opum-ai/tasks") === from,
+    `Tasks ${from} was not installed at ${globalRoot}`,
   );
 
   const opumBin = IS_WINDOWS
@@ -773,35 +937,33 @@ async function runCase({
       maxBuffer: 16 * 1024 * 1024,
     });
 
-  // opum add context pairs to installed Tasks 1.0.0.
+  // opum add context pairs to the installed Tasks version.
   const added = opum(["add", "context"]);
   requireThat(
     added.status === 0,
     `opum add context exited ${added.status}: ${outputOf(added)}`,
   );
   requireThat(
-    installedAt(globalRoot, "@opum-ai/context") === "1.0.0",
-    `opum add context installed ${installedAt(globalRoot, "@opum-ai/context")}, expected 1.0.0`,
+    installedAt(globalRoot, "@opum-ai/context") === from,
+    `opum add context installed ${installedAt(globalRoot, "@opum-ai/context")}, expected ${from}`,
   );
   requireThat(
-    installedAt(globalRoot, "@opum-ai/tasks") === "1.0.0",
-    "opum add context changed Tasks away from 1.0.0",
+    installedAt(globalRoot, "@opum-ai/tasks") === from,
+    `opum add context changed Tasks away from ${from}`,
   );
 
-  // opum list shows both at 1.0.0.
+  // opum list shows both at that version.
   const listed = opum(["list"]);
   requireThat(
     listed.status === 0,
     `opum list exited ${listed.status}: ${outputOf(listed)}`,
   );
-  requireThat(
-    /context \(opum-context\)\s+1\.0\.0/.test(String(listed.stdout ?? "")),
-    `opum list did not show context 1.0.0: ${String(listed.stdout ?? "")}`,
-  );
-  requireThat(
-    /tasks \(opum-tasks\)\s+1\.0\.0/.test(String(listed.stdout ?? "")),
-    `opum list did not show tasks 1.0.0: ${String(listed.stdout ?? "")}`,
-  );
+  for (const module of ["context", "tasks"]) {
+    requireThat(
+      String(listed.stdout ?? "").includes(`${module} (opum-${module})  ${from}`),
+      `opum list did not show ${module} ${from}: ${String(listed.stdout ?? "")}`,
+    );
+  }
 
   // The stubs are the real npm's own shims: on Windows a shell script, a .cmd
   // and a .ps1 side by side. `opum <module>` must start each, and the listing
@@ -814,9 +976,10 @@ async function runCase({
       requireThat(existsSync(join(globalBin, file)), `npm wrote no ${file} in ${globalBin}`);
     }
     const started = opum([module, "--version"]);
+    const printed = String(started.stdout ?? "").trim();
     requireThat(
-      started.status === 0 && String(started.stdout ?? "").trim() === "1.0.0",
-      `opum ${module} --version exited ${started.status}, expected 1.0.0: ${outputOf(started)}`,
+      started.status === 0 && (real === null ? printed === from : printed.includes(from)),
+      `opum ${module} --version exited ${started.status}, expected ${from}: ${outputOf(started)}`,
     );
   }
   requireThat(
@@ -824,19 +987,23 @@ async function runCase({
     `opum list named further commands: ${String(listed.stdout ?? "")}`,
   );
 
-  // opum update moves the pair together to the registry latest 1.0.1.
+  if (real === null) checkPassthrough(globalRoot, env, home);
+  else checkRealModules(globalRoot, env, home, real);
+
+  // opum update moves the pair together to the registry latest (the real
+  // modules are already there).
   const updated = opum(["update"]);
   requireThat(
     updated.status === 0,
     `opum update exited ${updated.status}: ${outputOf(updated)}`,
   );
   requireThat(
-    installedAt(globalRoot, "@opum-ai/context") === "1.0.1",
-    `opum update left context at ${installedAt(globalRoot, "@opum-ai/context")}, expected 1.0.1`,
+    installedAt(globalRoot, "@opum-ai/context") === to,
+    `opum update left context at ${installedAt(globalRoot, "@opum-ai/context")}, expected ${to}`,
   );
   requireThat(
-    installedAt(globalRoot, "@opum-ai/tasks") === "1.0.1",
-    `opum update left tasks at ${installedAt(globalRoot, "@opum-ai/tasks")}, expected 1.0.1`,
+    installedAt(globalRoot, "@opum-ai/tasks") === to,
+    `opum update left tasks at ${installedAt(globalRoot, "@opum-ai/tasks")}, expected ${to}`,
   );
 
   const beforeRefusals = snapshotTree(globalRoot);
@@ -941,18 +1108,40 @@ async function runCase({
 function parseArgs(argv) {
   let core = null;
   let npm = null;
+  let modules = null;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--core") core = argv[index + 1] ?? null;
     else if (arg === "--npm") npm = argv[index + 1] ?? null;
+    else if (arg === "--modules" && argv[index + 1] !== undefined) modules = argv[index + 1];
     else throw new CheckError(`unknown argument ${JSON.stringify(arg)}`);
     index += 1;
   }
   requireThat(
     core !== null && npm !== null,
-    "usage: node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <the npm command>",
+    "usage: node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <the npm command> [--modules <dir>]",
   );
-  return { core: resolve(core), npm };
+  return { core: resolve(core), npm, modules: modules === null ? null : resolve(modules) };
+}
+
+/** The real pair's versions from --modules, or null without it. */
+function realVersions(dir) {
+  if (dir === null) return null;
+  const modules = readModuleTarballs(dir);
+  const tasks = modules.get("@opum-ai/tasks")?.version;
+  const context = modules.get("@opum-ai/context")?.version;
+  requireThat(
+    typeof tasks === "string" && typeof context === "string",
+    `--modules ${dir} holds no tarball of @opum-ai/tasks or of @opum-ai/context`,
+  );
+  requireThat(
+    tasks === context,
+    `--modules holds Tasks ${tasks} and Context ${context}; the pair must be one version`,
+  );
+  const git = findOnPath("git");
+  requireThat(git !== null, "--modules needs git on PATH");
+  requireNoOpumCommands(dirname(git));
+  return { tasks, context };
 }
 
 async function main() {
@@ -975,6 +1164,7 @@ async function main() {
   requireNoOpumCommands(dirname(process.execPath));
   const npmInvocation = resolveNpm(args.npm);
   const npxInvocation = resolveNpx(args.npm, npmInvocation);
+  const real = realVersions(args.modules);
 
   const work = mkdtempSync(join(tmpdir(), "opum-manager-detection-"));
   let registry = null;
@@ -982,12 +1172,13 @@ async function main() {
     const configPath = join(work, "registry-config.json");
     writeFileSync(
       configPath,
-      JSON.stringify({ coreTarball: args.core, coreManifest }, null, 2),
+      JSON.stringify({ coreTarball: args.core, coreManifest, modulesDir: args.modules }, null, 2),
     );
     registry = await startRegistry(configPath);
 
     const cases = [
       { name: "custom prefix", kind: "custom" },
+      { name: "prefix with a space", kind: "space" },
       {
         name: IS_WINDOWS
           ? "prefix through a junction"
@@ -1015,6 +1206,7 @@ async function main() {
         npxInvocation,
         npmCommand,
         coreVersion: coreManifest.version,
+        real,
       });
       passed += 1;
     }

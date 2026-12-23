@@ -16,8 +16,10 @@ import { posix, win32 } from "node:path";
 
 import {
   findExecutable,
+  LaunchRefusedError,
   planLaunch,
   type LaunchEnv,
+  type LaunchPlan,
   type PresenceEnv,
 } from "../launcher/presence.js";
 
@@ -118,7 +120,13 @@ function runPlan(
     comspec: env.comspec,
     systemRoot: env.systemRoot,
   };
-  const plan = planLaunch(executable, args, launch);
+  let plan: LaunchPlan;
+  try {
+    plan = planLaunch(executable, args, launch);
+  } catch (error) {
+    if (!(error instanceof LaunchRefusedError)) throw error;
+    return { status: 1, stdout: "", stderr: `opum: ${error.message}\n` };
+  }
   const result = spawnSync(plan.file, [...plan.argv], {
     encoding: "utf8",
     windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
