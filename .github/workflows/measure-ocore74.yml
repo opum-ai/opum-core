@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        part: [diagnose, tasks-again-old, tasks-again-opum]
+        part: [output-shipped, output-repaired, new, old, opum, agents-new, agents-opum]
     defaults:
       run:
         shell: bash
@@ -40,9 +40,13 @@ jobs:
       - name: measure
         run: |
           core="$(find dl/core -name '*.tgz')"
-          if [ "${{ matrix.part }}" = bun-update ]; then node scripts/measure-bun-update.mjs --core "$core"
-          elif [ "${{ matrix.part }}" = diagnose ]; then node scripts/measure-wizard.mjs --diagnose --modules mods --core "$core" --pty "$PWD/pty" --out wizard.json
-          else part="${{ matrix.part }}"; node scripts/measure-wizard.mjs --modules mods --core "$core" --pty "$PWD/pty" --only "${part#tasks-again-}" --tasks-only --out wizard.json; fi
+          part="${{ matrix.part }}"; run() { node scripts/measure-wizard.mjs --modules mods --core "$core" --pty "$PWD/pty" --out wizard.json "$@"; }
+          if [ "$part" != output-shipped ]; then node scripts/swap-launcher.mjs mods scripts/opum-context-repaired.cjs; fi
+          case "$part" in
+            output-*) run --output ;;
+            agents-*) run --agents-only --only "${part#agents-}" ;;
+            *) run --only "$part" ;;
+          esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

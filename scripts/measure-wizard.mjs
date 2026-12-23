@@ -136,7 +136,7 @@ async function drive(set, repo, shellName, line, steps) {
     }
     return false;
   };
-  const seen = [];
+  const seen = [], times = [];
   const say = async (keys) => { for (const k of keys) { term.write(k); await wait(250); } };
   // The shell itself is ready when it answers a sum.
   let ready = false;
@@ -146,7 +146,10 @@ async function drive(set, repo, shellName, line, steps) {
   term.write(`${line}\r`);
   let fault = null;
   for (const [text, keys] of steps) {
-    if (!(await until(text, 90000))) { fault = `did not show "${text}"`; break; }
+    const asked = Date.now();
+    const came = await until(text, 90000);
+    times.push(((Date.now() - asked) / 1000).toFixed(1));
+    if (!came) { fault = `did not show "${text}"`; break; }
     seen.push(text);
     await wait(400); mark = all.length;
     await say(keys);
@@ -159,7 +162,7 @@ async function drive(set, repo, shellName, line, steps) {
   if (!alive) fault = `${fault ? `${fault}; ` : ""}the terminal did not take input afterwards`;
   const screen = plain(all);
   try { term.kill(); } catch {}
-  return { ok: fault === null, fault, screen, seen };
+  return { ok: fault === null, fault, screen, seen, times, raw: all };
 }
 const UP = "\x1b[A", DOWN = "\x1b[B", SPACE = " ", ENTER = "\r";
 // CLAUDE.md is the first entry, AGENTS.md the second. Up and down again proves both arrows.
@@ -185,6 +188,73 @@ const sets = [
   ...(core ? [["opum", ["@opum-ai/core", "@opum-ai/context", "@opum-ai/tasks"], "opum context", "opum tasks"]] : []),
 ].filter(([n]) => !only || only === n);
 const agentsOnly = process.argv.includes("--agents-only");
+if (process.argv.includes("--output")) {
+  // What the start script must keep: complete redirected output, each stream alone, exit codes; and what a terminal shows.
+  const { createHash } = await import("node:crypto");
+  const sha = (b) => createHash("sha256").update(b).digest("hex").slice(0, 16);
+  const set = await install("output", ["@opum-ai/context", "@opum-ai/tasks"]);
+  const repo = await repoFor(set, "opum-tasks init --name T --task-id-prefix TST --skill-source none");
+  const run = (line) => execp(line, [], { cwd: repo, env: set.env, shell: true, limit: 120000 });
+  const first = await run("opum-context init --yes --tracker quest --codex");
+  if (first.status !== 0) throw new Error(`NOT RUN init: ${first.text}`);
+  mkdirSync(join(repo, "docs", "reference"), { recursive: true });
+  const page = (title, body) => `---\ntype: Reference\ntitle: ${title}\ndescription: A page for the terminal test.\n---\n\n# ${title}\n\n${body}\n`;
+  writeFileSync(join(repo, "docs", "reference", "small.md"), page("Small", "One small page with a [broken link](nowhere.md)."));
+  writeFileSync(join(repo, "docs", "reference", "big.md"), page("Big", Array.from({ length: 30000 }, (_, i) => `Line ${i} of a large page: the output must arrive complete, to the last byte of the last line.`).join("\n")));
+  writeFileSync(join(repo, "count.cjs"), 'const c=[];process.stdin.on("data",(d)=>c.push(d)).on("end",()=>{const b=Buffer.concat(c);require("node:fs").writeFileSync(process.argv[2],b)});');
+  const big = "opum-context read reference/big";
+  const want = {}, times = Number(opt("--times") ?? 40);
+  for (const [label, line] of [["to a file", (i) => `${big} > f${i}.txt`], ["through a pipe", (i) => `${big} | node count.cjs f${i}.txt`], ["both to one file", (i) => `${big} > f${i}.txt 2>&1`]]) {
+    const seen = new Map();
+    for (let i = 0; i < times; i++) {
+      const r = await run(line(i)); const b = readFileSync(join(repo, `f${i}.txt`));
+      const key = `exit ${r.status}, ${b.length} bytes, ${sha(b)}, last line ${b.includes("Line 29999 of")}`; seen.set(key, (seen.get(key) ?? 0) + 1);
+    }
+    want[label] = [...seen.keys()][0];
+    report({ shell: "no terminal", command: big, case: `${times} times ${label}`, pass: seen.size === 1 && want[label].includes("exit 0") && want[label].endsWith("true") && want[label] === want["to a file"], fault: JSON.stringify([...seen]), screen: "" });
+  }
+  const code = { pwsh7: "echo EXIT=$LASTEXITCODE", powershell51: "echo EXIT=$LASTEXITCODE", cmd: "echo EXIT=%ERRORLEVEL%", "git-bash-in-conpty": "echo EXIT=$?", sh: "echo EXIT=$?" };
+  for (const shell of Object.keys(SHELLS)) {
+    const one = async (line, expected, kase, more = () => true) => {
+      const r = await drive(set, repo, shell, line, []);
+      // the exit code in a second line of the same terminal is asked by its own call below
+      const ok = r.ok && expected.every((t) => r.screen.includes(t)) && more(r);
+      report({ shell, command: line, case: kase, pass: ok, fault: ok ? null : r.fault ?? "other text than expected", files: { colour: /\x1b\[[0-9;]*3[0-9]m|\x1b\[[0-9;]*9[0-9]m/.test(r.raw) }, screen: r.screen });
+      console.log(`RAW [${shell}] ${line}: ${JSON.stringify(r.raw.slice(Math.max(0, r.raw.lastIndexOf("EXIT=") - 500), r.raw.lastIndexOf("EXIT=")))}`);
+      console.log(`SCREEN [${shell}] ${line}\n${r.screen.slice(r.screen.lastIndexOf("1011") + 4).slice(0, 2200)}\nEND SCREEN`);
+    };
+    const sep = shell === "cmd" ? " & " : "; ";
+    const last = shell === "cmd" ? ` & call echo EXIT=^%ERRORLEVEL^%` : `${sep}${code[shell]}`;
+    await one(`opum-context check${last}`, ["broken-link", "EXIT=6"], "terminal: check with a broken link, exit code");
+    await one(`opum-context query small${last}`, ["EXIT=0"], "terminal: query");
+    await one(`opum-context read reference/small${last}`, ["One small page", "EXIT=0"], "terminal: read");
+    await one(`opum-context read reference/nosuch${last}`, ["nosuch"], "terminal: an error, exit code", (r) => /EXIT=[1-9]/.test(r.screen));
+    for (const f of ["one.txt", "two.txt"]) writeFileSync(join(repo, f), "");
+    await one(`opum-context read reference/small > one.txt`, [], "only stdout redirected", () => /O\0?n\0?e\0? \0?s\0?m\0?a\0?l\0?l/.test(readFileSync(join(repo, "one.txt"), "latin1")));
+    await one(`opum-context read reference/nosuch 2> two.txt`, [], "only stderr redirected", () => readFileSync(join(repo, "two.txt"), "latin1").replaceAll("\0", "").includes("nosuch"));
+    if (shell === "cmd" || shell === "sh" || shell === "git-bash-in-conpty") {
+      writeFileSync(join(repo, "one.txt"), "");
+      await one(`${big} > one.txt`, [], "large output from a terminal to a file", () => sha(readFileSync(join(repo, "one.txt"))) === want["to a file"].split(", ")[2]);
+    }
+    const before = "opum-tasks init --name T --task-id-prefix TST --skill-source none";
+    let r2 = await repoFor(set, before);
+    let r = await drive(set, r2, shell, "opum-context init > one.txt", CONTEXT);
+    let f = files(r2, "context");
+    report({ shell, command: "opum-context init > one.txt", case: "wizard with only stdout redirected", pass: r.ok && f.agentsMd && f.claudeMd, fault: r.fault, files: f, screen: r.screen });
+    r2 = await repoFor(set, before);
+    r = await drive(set, r2, shell, "opum-context init 2> two.txt", []);
+    f = files(r2, "context");
+    report({ shell, command: "opum-context init 2> two.txt", case: "notice with only stderr redirected", pass: r.ok && !f.agentsMd && readFileSync(join(r2, "two.txt"), "latin1").replaceAll("\0", "").includes("no interactive terminal"), fault: r.fault, files: f, screen: r.screen });
+    // Ctrl+C in a long output: the terminal must be usable afterwards.
+    r = await drive(set, repo, shell, big, [["Line 1", ["\x03"]]]);
+    report({ shell, command: big, case: "Ctrl+C in a long output", pass: r.ok, fault: r.fault, files: { reachedTheEnd: r.screen.includes("Line 29999 of") }, screen: r.screen.slice(-1500) });
+  }
+  server.close();
+  const bad = rows.filter((r) => !r.pass).length;
+  writeFileSync(out, JSON.stringify(rows, null, 2));
+  console.log(`${bad === 0 ? "ALL AS EXPECTED" : `${bad} NOT AS EXPECTED`}: ${rows.length} rows, ${process.platform}-${process.arch}`);
+  process.exit(bad === 0 ? 0 : 1);
+}
 if (process.argv.includes("--diagnose")) {
   const set = await install("diagnose", ["@opum-ai/context", "@opum-ai/tasks"]);
   const modulesDir = win ? join(set.base, "prefix", "node_modules") : join(set.base, "prefix", "lib", "node_modules");
@@ -269,7 +339,7 @@ for (const [name, specs, ctx, tsk] of agentsOnly ? [] : sets) {
       let r = await drive(set, repo, shell, command, steps);
       let f = files(repo, product);
       const good = f.agentsMd && f.claudeMd && f.config && f.agentsSkills.length > 0 && f.prefix !== false;
-      report({ shell, command, case: "wizard, both agents chosen", pass: r.ok && good, fault: r.fault ?? (good ? null : "files are missing"), files: f, screen: r.screen });
+      report({ shell, command, case: "wizard, both agents chosen", pass: r.ok && good, fault: r.fault ?? (good ? null : "files are missing"), files: f, screen: `${r.times}\n${r.screen}` }); console.log(`SECONDS [${shell}] ${command}: ${r.times}`);
       // Ctrl+C in the choice, then in the first question.
       const at = steps.findIndex((s) => s === CHOOSE);
       for (const [label, some] of [["Ctrl+C in the choice", [...steps.slice(0, at), [CHOOSE[0], [SPACE, "\x03"]]]], ["Ctrl+C in the first question", [[steps[0][0], ["\x03"]]]]]) {
