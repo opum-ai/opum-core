@@ -25,7 +25,7 @@ const io = () => {
 };
 
 function deps(config: {
-  manager?: PackageManager;
+  manager?: "npm" | "bun";
   installed?: Record<string, string>;
   latest?: Record<string, { version: string; deprecated?: boolean } | null>;
 } = {}): InstallerDeps & {
@@ -37,7 +37,7 @@ function deps(config: {
   return {
     runs,
     versionCalls,
-    detect: () => config.manager ?? "npm",
+    detect: () => ({ ok: true, manager: config.manager ?? "npm" }),
     globalRoot: () => "/fake/global",
     run: (manager: PackageManager, args: readonly string[]): ManagerRunResult => {
       runs.push({ manager, args });
@@ -56,6 +56,7 @@ function deps(config: {
     installedVersion: (_manager: PackageManager, pkg: string) => config.installed?.[pkg] ?? null,
     listOnPath: () => [],
     detectPresence: () => null,
+    commandVersion: () => null,
   };
 }
 
@@ -199,8 +200,8 @@ test("an unreadable registry answer is exit 1 and never installs, even when only
   expect(second.state.err).toContain(TASKS);
 });
 
-test("update passes the detected manager to the same version seam for npm, bun and pnpm", () => {
-  for (const manager of ["npm", "bun", "pnpm"] as const) {
+test("update passes the detected manager to the same version seam for npm and bun", () => {
+  for (const manager of ["npm", "bun"] as const) {
     // A below-floor target refuses identically under every manager, so the
     // version/deprecation metadata is read the same way for all three.
     const refused = io();

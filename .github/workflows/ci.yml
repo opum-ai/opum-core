@@ -61,7 +61,7 @@ jobs:
     # GITHUB-HOSTED ONLY. opum-core is public, so a self-hosted label here
     # would execute fork-PR code on the fleet's own infrastructure.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -82,11 +82,37 @@ jobs:
       - name: build
         run: bun run build
         shell: bash
+      - name: pack the tarball for the manager detection proof
+        run: |
+          mkdir -p "$RUNNER_TEMP/manager-detection"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/manager-detection"
+        shell: bash
+      - name: manager detection with the runner's npm
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          node scripts/prove-manager-detection.mjs --core "$RUNNER_TEMP/manager-detection/opum-ai-core-$version.tgz" --npm "$(command -v npm)"
+        shell: bash
+      - name: manager detection with npm 12.2.3
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          tool="$RUNNER_TEMP/manager-detection/npm12"
+          mkdir -p "$tool"
+          npm install --prefix "$tool" --ignore-scripts --no-audit --no-fund npm@12.2.3
+          node scripts/prove-manager-detection.mjs --core "$RUNNER_TEMP/manager-detection/opum-ai-core-$version.tgz" --npm "$tool/node_modules/npm/bin/npm-cli.js"
+        shell: bash
       - name: run the published bin under plain Node
         run: node bin/opum.cjs --version
         shell: bash
-      - name: list on a fresh install
-        run: node bin/opum.cjs list
+      - name: list from a checkout refuses cleanly (not a global npm or bun install)
+        run: |
+          set +e
+          node bin/opum.cjs list
+          code=$?
+          set -e
+          if [ "$code" -ne 6 ]; then
+            echo "::error::opum list exited $code from an uninstalled checkout, expected 6"
+            exit 1
+          fi
         shell: bash
       - name: launcher dispatch, stdio and exit passthrough (this OS)
         run: bun test test/launcher-dispatch.test.ts

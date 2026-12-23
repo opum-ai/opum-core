@@ -1,0 +1,1039 @@
+// OCORE-74 (part 2): prove, with a real npm and a local registry, that a
+// global npm install of @opum-ai/core at a custom prefix, through a symbolic
+// link (junction on Windows, plus a run with the prefix in the other letter
+// case), is read correctly by `opum add`, `opum list` and `opum update`; and
+// that a local install and an npx cache install stop cleanly with exit 6 and
+// leave the global folder byte-identical.
+//
+// Plain Node, no third-party dependency, POSIX and Windows:
+//   node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <npm-cli.js or executable>
+//
+// The registry runs in a child process because this script runs npm with
+// spawnSync: an in-process server would never answer while npm blocks the
+// event loop.
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+
+import { readCandidateTarball } from "./candidate-tarball.mjs";
+import { isMain } from "./is-main.mjs";
+
+const SCRIPT = fileURLToPath(import.meta.url);
+const IS_WINDOWS = process.platform === "win32";
+
+class CheckError extends Error {}
+
+function requireThat(condition, message) {
+  if (!condition) throw new CheckError(message);
+}
+
+// ---------------------------------------------------------------------------
+// Registry: packuments and tarballs over 127.0.0.1 only, scope @opum-ai only.
+// ---------------------------------------------------------------------------
+
+function octal(value, width) {
+  return `${value.toString(8).padStart(width - 1, "0")}\0`;
+}
+
+function tarHeader(name, size, mode) {
+  const header = Buffer.alloc(512, 0);
+  header.write(name, 0, 100, "latin1");
+  header.write(octal(mode, 8), 100, 8, "latin1");
+  header.write(octal(0, 8), 108, 8, "latin1");
+  header.write(octal(0, 8), 116, 8, "latin1");
+  header.write(octal(size, 12), 124, 12, "latin1");
+  header.write(octal(0, 12), 136, 12, "latin1");
+  header.write("        ", 148, 8, "latin1");
+  header.write("0", 156, 1, "latin1");
+  header.write("ustar\0", 257, 6, "latin1");
+  header.write("00", 263, 2, "latin1");
+  header.write(octal(0, 8), 329, 8, "latin1");
+  header.write(octal(0, 8), 337, 8, "latin1");
+  let sum = 0;
+  for (let index = 0; index < 512; index += 1) sum += header[index];
+  header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+  return header;
+}
+
+function buildTarball(entries) {
+  const blocks = [];
+  for (const { name, data, mode = 0o644 } of entries) {
+    const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+    blocks.push(tarHeader(name, bytes.length, mode));
+    blocks.push(bytes);
+    const pad = (512 - (bytes.length % 512)) % 512;
+    if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(blocks));
+}
+
+function stubPackage(name, binName, versions) {
+  const entries = versions.map((version) => {
+    const manifest = {
+      name,
+      version,
+      description: "OCORE-74 manager detection proof stub",
+      license: "MIT",
+      bin: { [binName]: "bin.js" },
+    };
+    const binScript =
+      `#!/usr/bin/env node\n"use strict";\n` +
+      `process.stdout.write(${JSON.stringify(version)} + "\\n");\n`;
+    const tarball = buildTarball([
+      {
+        name: "package/package.json",
+        data: `${JSON.stringify(manifest, null, 2)}\n`,
+        mode: 0o644,
+      },
+      { name: "package/bin.js", data: binScript, mode: 0o755 },
+    ]);
+    return { version, manifest, tarball };
+  });
+  return { name, versions: entries };
+}
+
+function buildRegistryState(config) {
+  const coreTarball = readFileSync(config.coreTarball);
+  const coreManifest = config.coreManifest;
+  requireThat(
+    coreManifest?.name === "@opum-ai/core",
+    `--core tarball names ${JSON.stringify(coreManifest?.name)}, not @opum-ai/core`,
+  );
+  const packages = new Map();
+  packages.set("@opum-ai/core", {
+    name: "@opum-ai/core",
+    versions: [
+      {
+        version: coreManifest.version,
+        manifest: coreManifest,
+        tarball: coreTarball,
+      },
+    ],
+  });
+  packages.set(
+    "@opum-ai/context",
+    stubPackage("@opum-ai/context", "opum-context", ["1.0.0", "1.0.1"]),
+  );
+  packages.set(
+    "@opum-ai/tasks",
+    stubPackage("@opum-ai/tasks", "opum-tasks", ["1.0.0", "1.0.1"]),
+  );
+  return { packages };
+}
+
+function buildPackument(baseUrl, pkg) {
+  const unscoped = pkg.name.slice("@opum-ai/".length);
+  const versions = {};
+  for (const entry of pkg.versions) {
+    const filename = `${unscoped}-${entry.version}.tgz`;
+    const tarballUrl = `${baseUrl}@opum-ai/${unscoped}/-/${filename}`;
+    const shasum = createHash("sha1").update(entry.tarball).digest("hex");
+    const integrity = `sha512-${createHash("sha512")
+      .update(entry.tarball)
+      .digest("base64")}`;
+    versions[entry.version] = {
+      ...entry.manifest,
+      dist: { tarball: tarballUrl, shasum, integrity },
+    };
+  }
+  const latest = pkg.versions[pkg.versions.length - 1]?.version;
+  return {
+    name: pkg.name,
+    "dist-tags": { latest },
+    versions,
+  };
+}
+
+async function serveRegistry(configPath) {
+  const config = JSON.parse(readFileSync(configPath, "utf8"));
+  const state = buildRegistryState(config);
+  let baseUrl = "";
+  const notFound = (res) => {
+    res.statusCode = 404;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: "Not found" }));
+  };
+  const server = createServer((req, res) => {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.statusCode = 405;
+      res.end();
+      return;
+    }
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, baseUrl).pathname);
+    } catch {
+      notFound(res);
+      return;
+    }
+    if (!pathname.startsWith("/@opum-ai/")) {
+      notFound(res);
+      return;
+    }
+    const rest = pathname.slice("/@opum-ai/".length);
+    const separator = rest.indexOf("/-/");
+    if (separator !== -1) {
+      const name = rest.slice(0, separator);
+      const file = rest.slice(separator + 3);
+      const pkg = state.packages.get(`@opum-ai/${name}`);
+      const entry = pkg?.versions.find(
+        (candidate) => `${name}-${candidate.version}.tgz` === file,
+      );
+      if (entry === undefined) {
+        notFound(res);
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Content-Length", entry.tarball.length);
+      res.end(req.method === "HEAD" ? undefined : entry.tarball);
+      return;
+    }
+    if (rest.includes("/")) {
+      const slash = rest.indexOf("/");
+      const name = rest.slice(0, slash);
+      const version = rest.slice(slash + 1);
+      const pkg = state.packages.get(`@opum-ai/${name}`);
+      const document =
+        pkg === undefined
+          ? undefined
+          : buildPackument(baseUrl, pkg).versions[version];
+      if (document === undefined) {
+        notFound(res);
+        return;
+      }
+      const body = Buffer.from(JSON.stringify(document), "utf8");
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Content-Length", body.length);
+      res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
+    const pkg = state.packages.get(`@opum-ai/${rest}`);
+    if (pkg === undefined) {
+      notFound(res);
+      return;
+    }
+    const body = Buffer.from(JSON.stringify(buildPackument(baseUrl, pkg)), "utf8");
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Content-Length", body.length);
+    res.end(req.method === "HEAD" ? undefined : body);
+  });
+  await new Promise((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  const address = server.address();
+  requireThat(
+    address !== null && typeof address === "object",
+    "the registry did not bind a TCP port",
+  );
+  const port = address.port;
+  baseUrl = `http://127.0.0.1:${port}/`;
+  const stop = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 500).unref();
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.stdout.write(`READY ${port}\n`);
+}
+
+// ---------------------------------------------------------------------------
+// Child-process helpers
+// ---------------------------------------------------------------------------
+
+function startRegistry(configPath) {
+  return new Promise((resolveStart, rejectStart) => {
+    const child = spawn(
+      process.execPath,
+      [SCRIPT, "--serve-registry", configPath],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    let buffer = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      rejectStart(new CheckError("the local registry did not start within 10 s"));
+    }, 10_000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      if (settled) return;
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) return;
+      const line = buffer.slice(0, newline).trim();
+      clearTimeout(timer);
+      settled = true;
+      if (!line.startsWith("READY ")) {
+        child.kill();
+        rejectStart(new CheckError(`the local registry printed ${JSON.stringify(line)}`));
+        return;
+      }
+      const port = line.slice("READY ".length);
+      resolveStart({
+        child,
+        url: `http://127.0.0.1:${port}/`,
+        async stop() {
+          if (child.exitCode !== null) return;
+          child.kill();
+          await new Promise((resolveExit) => {
+            const exitTimer = setTimeout(resolveExit, 2000);
+            child.once("exit", () => {
+              clearTimeout(exitTimer);
+              resolveExit();
+            });
+          });
+        },
+      });
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectStart(new CheckError(`the local registry could not start: ${error.message}`));
+    });
+    child.on("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectStart(new CheckError(`the local registry exited early with code ${code}`));
+    });
+  });
+}
+
+function shellQuote(value) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function npmShim(target) {
+  return [
+    "@ECHO off",
+    "GOTO start",
+    ":find_dp0",
+    "SET dp0=%~dp0",
+    "EXIT /b",
+    ":start",
+    "SETLOCAL",
+    "CALL :find_dp0",
+    "",
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ") ELSE (",
+    '  SET "_prog=node"',
+    "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+    ")",
+    "",
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%~dp0${target}" %*`,
+    "",
+  ].join("\r\n");
+}
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function findOnPath(command) {
+  const extensions = IS_WINDOWS
+    ? ["", ...(process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";")]
+    : [""];
+  for (const dir of (process.env.PATH || "").split(delimiter)) {
+    if (dir === "") continue;
+    for (const ext of extensions) {
+      const candidate = join(dir, command + ext);
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function safeRealpath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** The npm invocation: node <cli.js> when a JS entry can be found, else the executable. */
+function resolveNpm(input) {
+  const npmPath = existsSync(input) ? resolve(input) : findOnPath(input);
+  requireThat(
+    npmPath !== null && existsSync(npmPath),
+    `--npm ${JSON.stringify(input)} does not exist and is not on PATH`,
+  );
+  const dir = dirname(npmPath);
+  const candidates = [];
+  const add = (path) => {
+    if (isFile(path) && /\.(?:c?m?js)$/i.test(path)) candidates.push(path);
+  };
+  add(npmPath);
+  const real = safeRealpath(npmPath);
+  if (real !== null) add(real);
+  add(join(dir, "npm-cli.js"));
+  add(join(dir, "node_modules", "npm", "bin", "npm-cli.js"));
+  add(join(dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"));
+  add(join(dir, "..", "node_modules", "npm", "bin", "npm-cli.js"));
+  try {
+    const text = readFileSync(npmPath, "utf8");
+    for (const match of text.matchAll(/([^\s"']*npm-cli\.js)/di)) {
+      let reference = match[1];
+      if (!reference) continue;
+      reference = reference
+        .replace(/%~dp0/gi, `${dir}/`)
+        .replace(/%dp0%/gi, `${dir}/`)
+        .replace(/\$basedir/gi, dir);
+      if (/[$%]/.test(reference)) continue;
+      add(resolve(dir, reference));
+    }
+  } catch {
+    // Not a text wrapper; the candidates above govern.
+  }
+  if (candidates.length > 0) {
+    return { kind: "node", file: process.execPath, prefix: [candidates[0]] };
+  }
+  return { kind: "exec", file: npmPath };
+}
+
+function resolveNpx(npmInput, npmInvocation) {
+  const baseDir =
+    npmInvocation.kind === "node"
+      ? dirname(npmInvocation.prefix[0])
+      : dirname(resolve(npmInput));
+  const candidates = [];
+  const add = (path) => {
+    if (isFile(path)) candidates.push(path);
+  };
+  add(join(baseDir, "npx-cli.js"));
+  add(join(baseDir, "npx"));
+  add(join(baseDir, "npx.cmd"));
+  add(join(baseDir, "node_modules", "npm", "bin", "npx-cli.js"));
+  add(join(baseDir, "..", "lib", "node_modules", "npm", "bin", "npx-cli.js"));
+  add(join(baseDir, "..", "node_modules", "npm", "bin", "npx-cli.js"));
+  const js = candidates.find((path) => /\.(?:c?m?js)$/i.test(path));
+  if (js !== undefined)
+    return { kind: "node", file: process.execPath, prefix: [js] };
+  const executable = candidates[0];
+  requireThat(
+    executable !== undefined,
+    `could not locate npx next to --npm ${JSON.stringify(npmInput)}; needed for the npx refusal case`,
+  );
+  return { kind: "exec", file: executable };
+}
+
+function runCmdLine(file, args, options) {
+  const line = [file, ...args]
+    .map((token) => `"${String(token).replace(/"/g, '\\"')}"`)
+    .join(" ");
+  const comspec = process.env.ComSpec || "cmd.exe";
+  return spawnSync(comspec, ["/d", "/s", "/c", `"${line}"`], {
+    ...options,
+    windowsVerbatimArguments: true,
+  });
+}
+
+function spawnInvocation(invocation, args, options) {
+  if (invocation.kind === "node") {
+    return spawnSync(invocation.file, [...invocation.prefix, ...args], options);
+  }
+  if (IS_WINDOWS && /\.(?:cmd|bat)$/i.test(invocation.file)) {
+    return runCmdLine(invocation.file, args, options);
+  }
+  return spawnSync(invocation.file, args, options);
+}
+
+function spawnExecutable(file, args, options) {
+  if (IS_WINDOWS && /\.(?:cmd|bat)$/i.test(file)) {
+    return runCmdLine(file, args, options);
+  }
+  return spawnSync(file, args, options);
+}
+
+function outputOf(result) {
+  return `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+}
+
+function runNpm(invocation, args, env, cwd, label = "npm") {
+  const result = spawnInvocation(invocation, args, {
+    cwd,
+    env,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  requireThat(
+    result.error === undefined,
+    `${label} ${args.join(" ")} could not start: ${result.error?.message}`,
+  );
+  requireThat(
+    result.status === 0,
+    `${label} ${args.join(" ")} exited ${result.status}: ${outputOf(result)}`,
+  );
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Tools bin (an npm shim and node on PATH, never the machine's npm folder)
+// ---------------------------------------------------------------------------
+
+function writeToolsBin(toolsBin, npmInvocation) {
+  mkdirSync(toolsBin, { recursive: true });
+  if (IS_WINDOWS) {
+    writeFileSync(
+      join(toolsBin, "node.cmd"),
+      `@ECHO off\r\n"${process.execPath}" %*\r\n`,
+    );
+    const wrapper = join(toolsBin, "npm-wrapper.js");
+    const spawnExpression =
+      npmInvocation.kind === "node"
+        ? `spawnSync(process.execPath, [${[
+            ...npmInvocation.prefix,
+            "...process.argv.slice(2)",
+          ]
+            .map((token) => (token.startsWith("...") ? token : JSON.stringify(token)))
+            .join(", ")}], { stdio: "inherit" })`
+        : `spawnSync(${JSON.stringify(npmInvocation.file)}, process.argv.slice(2), { stdio: "inherit", shell: /\\.(?:bat|cmd)$/i.test(${JSON.stringify(npmInvocation.file)}) })`;
+    writeFileSync(
+      wrapper,
+      `"use strict";\nconst { spawnSync } = require("node:child_process");\nconst result = ${spawnExpression};\nprocess.exit(result.status ?? 1);\n`,
+    );
+    writeFileSync(join(toolsBin, "npm.cmd"), npmShim("npm-wrapper.js"));
+    return;
+  }
+  writeFileSync(
+    join(toolsBin, "node"),
+    `#!/bin/sh\nexec ${shellQuote(process.execPath)} "$@"\n`,
+  );
+  chmodSync(join(toolsBin, "node"), 0o755);
+  const npmLine =
+    npmInvocation.kind === "node"
+      ? `exec ${shellQuote(process.execPath)} ${shellQuote(npmInvocation.prefix[0])} "$@"`
+      : `exec ${shellQuote(npmInvocation.file)} "$@"`;
+  writeFileSync(join(toolsBin, "npm"), `#!/bin/sh\n${npmLine}\n`);
+  chmodSync(join(toolsBin, "npm"), 0o755);
+}
+
+// ---------------------------------------------------------------------------
+// Temporary home, real paths, snapshots
+// ---------------------------------------------------------------------------
+
+function realish(value) {
+  let current = resolve(value);
+  const tail = [];
+  for (;;) {
+    try {
+      let combined = realpathSync.native(current);
+      for (let index = tail.length - 1; index >= 0; index -= 1) {
+        combined = join(combined, tail[index]);
+      }
+      return combined;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(value);
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function normalizedForCompare(value) {
+  let normalized = realish(value);
+  if (IS_WINDOWS) normalized = normalized.toLowerCase();
+  return normalized.replace(/[\\/]+$/, "");
+}
+
+function liesInsideHome(home, root) {
+  const homeNorm = normalizedForCompare(home);
+  const rootNorm = normalizedForCompare(root);
+  if (rootNorm === homeNorm) return true;
+  const sep = IS_WINDOWS ? "\\" : "/";
+  return rootNorm.startsWith(`${homeNorm}${sep}`);
+}
+
+function prepareHome(home, registryUrl) {
+  mkdirSync(home, { recursive: true });
+  for (const dir of [
+    join(home, "AppData", "Roaming"),
+    join(home, "AppData", "Local"),
+    join(home, "npm-cache"),
+    join(home, "tmp"),
+  ])
+    mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(home, ".npmrc"),
+    [
+      `registry=${registryUrl}`,
+      `@opum-ai:registry=${registryUrl}`,
+      "audit=false",
+      "fund=false",
+      "update-notifier=false",
+      "ignore-scripts=true",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(join(home, "global-npmrc"), "");
+}
+
+function caseEnvironment(home, prefix, registryUrl, toolsBin, globalBin) {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const lower = key.toLowerCase();
+    if (
+      lower.startsWith("npm_config_") ||
+      lower.startsWith("npm_package_") ||
+      lower.startsWith("npm_lifecycle_")
+    )
+      continue;
+    if (
+      ["home", "userprofile", "appdata", "localappdata", "path", "prefix", "tmp", "temp", "tmpdir"].includes(
+        lower,
+      )
+    )
+      continue;
+    env[key] = value;
+  }
+  const systemDirs = IS_WINDOWS
+    ? [
+        join(process.env.SystemRoot || "C:\\Windows", "System32"),
+        process.env.SystemRoot || "C:\\Windows",
+      ]
+    : ["/usr/bin", "/bin"];
+  Object.assign(env, {
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, "AppData", "Roaming"),
+    LOCALAPPDATA: join(home, "AppData", "Local"),
+    TMP: join(home, "tmp"),
+    TEMP: join(home, "tmp"),
+    TMPDIR: join(home, "tmp"),
+    PATH: [toolsBin, globalBin, ...systemDirs].join(delimiter),
+    npm_config_prefix: prefix,
+    npm_config_cache: join(home, "npm-cache"),
+    npm_config_userconfig: join(home, ".npmrc"),
+    npm_config_globalconfig: join(home, "global-npmrc"),
+    npm_config_registry: registryUrl,
+    npm_config_audit: "false",
+    npm_config_fund: "false",
+    npm_config_update_notifier: "false",
+    npm_config_ignore_scripts: "true",
+  });
+  return env;
+}
+
+function installedAt(globalRoot, packageName) {
+  const path = join(globalRoot, ...packageName.split("/"), "package.json");
+  try {
+    return JSON.parse(readFileSync(path, "utf8")).version;
+  } catch {
+    return null;
+  }
+}
+
+function snapshotTree(root) {
+  const entries = [];
+  const walk = (relative) => {
+    const dir = relative === "" ? root : join(root, relative);
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name);
+      const rel = relative === "" ? name : `${relative}/${name}`;
+      const stats = lstatSync(full);
+      if (stats.isSymbolicLink()) {
+        entries.push(`${rel}\0link\0${readlinkSync(full)}`);
+      } else if (stats.isDirectory()) {
+        entries.push(`${rel}\0dir`);
+        walk(rel);
+      } else if (stats.isFile()) {
+        const hash = createHash("sha256").update(readFileSync(full)).digest("hex");
+        entries.push(`${rel}\0file\0${stats.size}\0${hash}`);
+      } else {
+        entries.push(`${rel}\0other`);
+      }
+    }
+  };
+  walk("");
+  return entries.join("\n");
+}
+
+function otherLetterCase(value) {
+  return value.replace(/[A-Za-z]/g, (letter) =>
+    letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase(),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// One case: own home, own prefix; install, add, list, update, then refusals
+// ---------------------------------------------------------------------------
+
+async function runCase({
+  name,
+  kind,
+  home,
+  registryUrl,
+  npmInvocation,
+  npxInvocation,
+  toolsBin,
+  coreVersion,
+}) {
+  prepareHome(home, registryUrl);
+  const prefixReal = join(home, "prefix-real");
+  mkdirSync(prefixReal, { recursive: true });
+  let prefix;
+  if (kind === "custom") {
+    prefix = join(home, "prefix-custom");
+    mkdirSync(prefix, { recursive: true });
+  } else {
+    const link = join(home, "prefix-link");
+    symlinkSync(prefixReal, link, IS_WINDOWS ? "junction" : "dir");
+    prefix = kind === "case" ? otherLetterCase(link) : link;
+  }
+  const globalBin = IS_WINDOWS ? prefix : join(prefix, "bin");
+  const env = caseEnvironment(home, prefix, registryUrl, toolsBin, globalBin);
+
+  // Before any install: npm root -g must lie inside the temporary home.
+  const rootResult = spawnInvocation(npmInvocation, ["root", "-g"], {
+    cwd: home,
+    env,
+    encoding: "utf8",
+  });
+  requireThat(
+    rootResult.status === 0,
+    `npm root -g exited ${rootResult.status} in ${home}: ${outputOf(rootResult)}`,
+  );
+  const rootLines = String(rootResult.stdout ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const globalRoot = rootLines[rootLines.length - 1] ?? "";
+  requireThat(
+    globalRoot.length > 0,
+    `npm root -g printed nothing in ${home}; stopping before any install`,
+  );
+  requireThat(
+    liesInsideHome(home, globalRoot),
+    `npm root -g printed ${JSON.stringify(globalRoot)}, which is not inside the temporary home ${JSON.stringify(home)}; stopping before any install`,
+  );
+
+  const registryFlag = `--registry=${registryUrl}`;
+  // Install Core globally from the packed tarball served by the local registry.
+  runNpm(
+    npmInvocation,
+    [
+      "install",
+      "-g",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      registryFlag,
+      `@opum-ai/core@${coreVersion}`,
+    ],
+    env,
+    home,
+  );
+  // Install Tasks 1.0.0 from the registry.
+  runNpm(
+    npmInvocation,
+    [
+      "install",
+      "-g",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      registryFlag,
+      "@opum-ai/tasks@1.0.0",
+    ],
+    env,
+    home,
+  );
+  requireThat(
+    installedAt(globalRoot, "@opum-ai/core") === coreVersion,
+    `Core ${coreVersion} was not installed at ${globalRoot}`,
+  );
+  requireThat(
+    installedAt(globalRoot, "@opum-ai/tasks") === "1.0.0",
+    `Tasks 1.0.0 was not installed at ${globalRoot}`,
+  );
+
+  const opumBin = IS_WINDOWS
+    ? join(prefix, "opum.cmd")
+    : join(prefix, "bin", "opum");
+  requireThat(existsSync(opumBin), `the installed opum bin is missing at ${opumBin}`);
+
+  const opum = (args) =>
+    spawnExecutable(opumBin, args, {
+      cwd: home,
+      env,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+
+  // opum add context pairs to installed Tasks 1.0.0.
+  const added = opum(["add", "context"]);
+  requireThat(
+    added.status === 0,
+    `opum add context exited ${added.status}: ${outputOf(added)}`,
+  );
+  requireThat(
+    installedAt(globalRoot, "@opum-ai/context") === "1.0.0",
+    `opum add context installed ${installedAt(globalRoot, "@opum-ai/context")}, expected 1.0.0`,
+  );
+  requireThat(
+    installedAt(globalRoot, "@opum-ai/tasks") === "1.0.0",
+    "opum add context changed Tasks away from 1.0.0",
+  );
+
+  // opum list shows both at 1.0.0.
+  const listed = opum(["list"]);
+  requireThat(
+    listed.status === 0,
+    `opum list exited ${listed.status}: ${outputOf(listed)}`,
+  );
+  requireThat(
+    /context \(opum-context\)\s+1\.0\.0/.test(String(listed.stdout ?? "")),
+    `opum list did not show context 1.0.0: ${String(listed.stdout ?? "")}`,
+  );
+  requireThat(
+    /tasks \(opum-tasks\)\s+1\.0\.0/.test(String(listed.stdout ?? "")),
+    `opum list did not show tasks 1.0.0: ${String(listed.stdout ?? "")}`,
+  );
+
+  // opum update moves the pair together to the registry latest 1.0.1.
+  const updated = opum(["update"]);
+  requireThat(
+    updated.status === 0,
+    `opum update exited ${updated.status}: ${outputOf(updated)}`,
+  );
+  requireThat(
+    installedAt(globalRoot, "@opum-ai/context") === "1.0.1",
+    `opum update left context at ${installedAt(globalRoot, "@opum-ai/context")}, expected 1.0.1`,
+  );
+  requireThat(
+    installedAt(globalRoot, "@opum-ai/tasks") === "1.0.1",
+    `opum update left tasks at ${installedAt(globalRoot, "@opum-ai/tasks")}, expected 1.0.1`,
+  );
+
+  const beforeRefusals = snapshotTree(globalRoot);
+
+  // Refusal 1: a local install (project/node_modules/@opum-ai/core).
+  const project = join(home, "local-project");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(
+    join(project, "package.json"),
+    `${JSON.stringify(
+      { name: "ocore74-local-project", version: "0.0.0", private: true },
+      null,
+      2,
+    )}\n`,
+  );
+  runNpm(
+    npmInvocation,
+    [
+      "install",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      registryFlag,
+      `@opum-ai/core@${coreVersion}`,
+    ],
+    env,
+    project,
+  );
+  const localBin = join(
+    project,
+    "node_modules",
+    "@opum-ai",
+    "core",
+    "bin",
+    "opum.cjs",
+  );
+  requireThat(existsSync(localBin), `the local install has no bin at ${localBin}`);
+  for (const [label, args] of [
+    ["opum add context", ["add", "context"]],
+    ["opum update", ["update"]],
+  ]) {
+    const local = spawnSync(process.execPath, [localBin, ...args], {
+      cwd: home,
+      env,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    requireThat(
+      local.status === 6,
+      `local install ${label} exited ${local.status}, expected 6: ${outputOf(local)}`,
+    );
+    requireThat(
+      snapshotTree(globalRoot) === beforeRefusals,
+      `local install ${label} changed the global folder ${globalRoot}`,
+    );
+  }
+
+  // Refusal 2: an npx cache install (npm-cache/_npx/<hash>/node_modules/@opum-ai/core).
+  requireThat(
+    npxInvocation !== null,
+    "npx was not found for the npx refusal case",
+  );
+  for (const [label, args] of [
+    ["opum add context", ["add", "context"]],
+    ["opum update", ["update"]],
+  ]) {
+    const npx = spawnInvocation(
+      npxInvocation,
+      ["--yes", "--package=@opum-ai/core", "--", "opum", ...args],
+      {
+        cwd: home,
+        env,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    requireThat(
+      npx.status === 6,
+      `npx install ${label} exited ${npx.status}, expected 6: ${outputOf(npx)}`,
+    );
+    requireThat(
+      snapshotTree(globalRoot) === beforeRefusals,
+      `npx install ${label} changed the global folder ${globalRoot}`,
+    );
+  }
+
+  process.stdout.write(`manager detection ${name}: PASS\n`);
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  let core = null;
+  let npm = null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--core") core = argv[index + 1] ?? null;
+    else if (arg === "--npm") npm = argv[index + 1] ?? null;
+    else throw new CheckError(`unknown argument ${JSON.stringify(arg)}`);
+    index += 1;
+  }
+  requireThat(
+    core !== null && npm !== null,
+    "usage: node scripts/prove-manager-detection.mjs --core <packed tarball> --npm <npm-cli.js or executable>",
+  );
+  return { core: resolve(core), npm };
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  requireThat(
+    existsSync(args.core),
+    `--core ${JSON.stringify(args.core)} does not exist`,
+  );
+  const { manifest: coreManifest } = readCandidateTarball(readFileSync(args.core));
+  requireThat(
+    coreManifest.name === "@opum-ai/core",
+    `--core tarball names ${JSON.stringify(coreManifest.name)}, not @opum-ai/core`,
+  );
+  requireThat(
+    typeof coreManifest.version === "string" && coreManifest.version.length > 0,
+    "--core tarball has no version",
+  );
+  const npmInvocation = resolveNpm(args.npm);
+  const npxInvocation = resolveNpx(args.npm, npmInvocation);
+
+  const work = mkdtempSync(join(tmpdir(), "opum-manager-detection-"));
+  let registry = null;
+  try {
+    const toolsBin = join(work, "tools-bin");
+    writeToolsBin(toolsBin, npmInvocation);
+    const configPath = join(work, "registry-config.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({ coreTarball: args.core, coreManifest }, null, 2),
+    );
+    registry = await startRegistry(configPath);
+
+    const cases = [
+      { name: "custom prefix", kind: "custom" },
+      {
+        name: IS_WINDOWS
+          ? "prefix through a junction"
+          : "prefix through a symlink",
+        kind: "link",
+      },
+    ];
+    if (IS_WINDOWS) {
+      cases.push({
+        name: "prefix through a junction (other letter case)",
+        kind: "case",
+      });
+    }
+
+    let passed = 0;
+    for (let index = 0; index < cases.length; index += 1) {
+      const entry = cases[index];
+      const home = join(work, `case-${index}-home`);
+      await runCase({
+        name: entry.name,
+        kind: entry.kind,
+        home,
+        registryUrl: registry.url,
+        npmInvocation,
+        npxInvocation,
+        toolsBin,
+        coreVersion: coreManifest.version,
+      });
+      passed += 1;
+    }
+    process.stdout.write(`MANAGER DETECTION: ALL ${passed} PASS\n`);
+    return 0;
+  } finally {
+    if (registry !== null) await registry.stop();
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+if (isMain(import.meta.url)) {
+  if (process.argv[2] === "--serve-registry") {
+    serveRegistry(process.argv[3]).catch((error) => {
+      process.stderr.write(
+        `manager detection registry FAILED: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+    });
+  } else {
+    main()
+      .then((code) => {
+        process.exitCode = code;
+      })
+      .catch((error) => {
+        process.stderr.write(
+          `manager detection FAILED: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        process.exitCode = 1;
+      });
+  }
+}

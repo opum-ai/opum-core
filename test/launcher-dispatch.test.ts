@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
 import {
   parseNpmShimEntry,
@@ -342,7 +342,9 @@ runTest("Windows opum add reaches the package manager through the shell-free pat
     ["add", "tasks"],
     {
       OPUM_PM_OUT: out,
-      OPUM_PM_PREFIX: join(dir, "global", "node_modules"),
+      // OCORE-74: a fake prefix matches only when it contains Core's own
+      // package root (this checkout); detection no longer defaults to npm.
+      OPUM_PM_PREFIX: dirname(repoRoot),
       OPUM_PM_LATEST: "9.9.9",
     },
     hostile,

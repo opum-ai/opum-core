@@ -36,7 +36,7 @@ function deps(config: {
   const runs: { manager: PackageManager; args: readonly string[] }[] = [];
   return {
     runs,
-    detect: () => "npm",
+    detect: () => ({ ok: true, manager: "npm" }),
     globalRoot: () => "/fake/global",
     run: (_manager: PackageManager, args: readonly string[]): ManagerRunResult => {
       runs.push({ manager: "npm", args });
@@ -55,6 +55,7 @@ function deps(config: {
     installedVersion: (_manager: PackageManager, pkg: string) => config.installed?.[pkg] ?? null,
     listOnPath: () => [],
     detectPresence: () => null,
+    commandVersion: () => null,
   };
 }
 
