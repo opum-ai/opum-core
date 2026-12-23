@@ -125,6 +125,7 @@ async function drive(set, repo, shellName, line, steps) {
   const [file, args] = SHELLS[shellName];
   const term = pty.spawn(file, args, { cwd: repo, cols: 170, rows: 60, env: set.env });
   let all = "", mark = 0, exited = null;
+  const seen = [], times = [];
   term.onData((d) => { all += d; });
   term.onExit((e) => { exited = e; });
   const until = async (text, ms) => {
@@ -136,12 +137,19 @@ async function drive(set, repo, shellName, line, steps) {
     }
     return false;
   };
-  const seen = [], times = [];
   const say = async (keys) => { for (const k of keys) { term.write(k); await wait(250); } };
   // The shell itself is ready when it answers a sum.
   let ready = false;
   for (let i = 0; i < 6 && !ready; i++) { term.write("node -p 1000+11\r"); ready = await until("1011", 8000); }
   if (!ready) { try { term.kill(); } catch {} return { ok: false, fault: "NOT RUN: the shell did not answer", screen: plain(all) }; }
+  await wait(400); mark = all.length;
+  // Control for every time below: how long a plain Node program needs in this shell.
+  const plainStart = Date.now();
+  if (!process.argv.includes("--timing")) {
+  term.write("node -p 2000+22\r"); await until("2022", 90000);
+  times.push(`plain node ${((Date.now() - plainStart) / 1000).toFixed(1)}`);
+  mark = all.length;
+  }
   await wait(400); mark = all.length;
   term.write(`${line}\r`);
   let fault = null;
@@ -188,6 +196,25 @@ const sets = [
   ...(core ? [["opum", ["@opum-ai/core", "@opum-ai/context", "@opum-ai/tasks"], "opum context", "opum tasks"]] : []),
 ].filter(([n]) => !only || only === n);
 const agentsOnly = process.argv.includes("--agents-only");
+if (process.argv.includes("--timing")) {
+  // Is the slow first command ours? Each command is the first one of a fresh shell; `claude` is a stand-in of one line.
+  const set = await install("timing", ["@opum-ai/context", "@opum-ai/tasks"]);
+  const realProfile = { ...set, env: { ...set.env, APPDATA: process.env.APPDATA ?? "", LOCALAPPDATA: process.env.LOCALAPPDATA ?? "", USERPROFILE: process.env.USERPROFILE ?? "" } };
+  const repo = await repoFor(set, null);
+  const npmVersion = JSON.parse(readFileSync(join(dirname(npmCli), "..", "package.json"), "utf8")).version;
+  for (const [label, use] of [["empty profile", set], ["real profile", realProfile]]) {
+    for (const shell of win ? ["powershell51", "pwsh7"] : ["sh"]) for (let i = 0; i < 3; i++) {
+      for (const [line, text] of [["claude --version", "1.0.0"], ["npm --version", npmVersion], ["opum-tasks --version", "1.0.0"], ["opum-context --version", "1.0.0"]]) {
+        const r = await drive(use, repo, shell, line, [[text, []]]);
+        report({ shell, command: line, case: `${label}, first command, try ${i + 1}`, pass: r.ok, fault: r.fault, files: { seconds: r.times }, screen: r.screen });
+      }
+    }
+  }
+  server.close();
+  console.log(`${rows.every((r) => r.pass) ? "ALL AS EXPECTED" : "NOT AS EXPECTED"}: ${rows.length} rows`);
+  writeFileSync(out, JSON.stringify(rows, null, 2));
+  process.exit(0);
+}
 if (process.argv.includes("--output")) {
   // What the start script must keep: complete redirected output, each stream alone, exit codes; and what a terminal shows.
   const { createHash } = await import("node:crypto");
@@ -245,6 +272,12 @@ if (process.argv.includes("--output")) {
     r = await drive(set, r2, shell, "opum-context init 2> two.txt", []);
     f = files(r2, "context");
     report({ shell, command: "opum-context init 2> two.txt", case: "notice with only stderr redirected", pass: r.ok && !f.agentsMd && readFileSync(join(r2, "two.txt"), "latin1").replaceAll("\0", "").includes("no interactive terminal"), fault: r.fault, files: f, screen: r.screen });
+    // stdin from the null device in a terminal: no question may appear, exit 0.
+    const nul = { pwsh7: `cmd /c "opum-context init < NUL"`, powershell51: `cmd /c "opum-context init < NUL"`, cmd: "opum-context init < NUL" }[shell] ?? "opum-context init < /dev/null";
+    r2 = await repoFor(set, before);
+    r = await drive(set, r2, shell, `${nul}${last}`, []);
+    f = files(r2, "context");
+    report({ shell, command: nul, case: "stdin from the null device: no question, exit 0", pass: r.ok && f.config && r.screen.includes("EXIT=0") && !r.screen.includes("Which tracker backend"), fault: r.fault, files: f, screen: r.screen });
     // Ctrl+C in a long output: the terminal must be usable afterwards.
     r = await drive(set, repo, shell, big, [["Line 1", ["\x03"]]]);
     report({ shell, command: big, case: "Ctrl+C in a long output", pass: r.ok, fault: r.fault, files: { reachedTheEnd: r.screen.includes("Line 29999 of") }, screen: r.screen.slice(-1500) });

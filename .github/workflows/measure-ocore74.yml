@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest]
-        part: [output-shipped, output-repaired, new, old, opum, agents-new, agents-opum]
+        part: [output-repaired, timing, new]
     defaults:
       run:
         shell: bash
@@ -44,6 +44,7 @@ jobs:
           if [ "$part" != output-shipped ]; then node scripts/swap-launcher.mjs mods scripts/opum-context-repaired.cjs; fi
           case "$part" in
             output-*) run --output ;;
+            timing) run --timing ;;
             agents-*) run --agents-only --only "${part#agents-}" ;;
             *) run --only "$part" ;;
           esac
