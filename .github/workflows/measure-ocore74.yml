@@ -31,9 +31,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p dl mods pty
-          gh run download 51422690973 -R opum-ai/opum-context -n candidate-tarballs -D dl/context
-          gh run download 51239468239 -R opum-ai/opum-tasks -n candidate-tarballs -D dl/tasks
-          gh run download 51364816501 -R opum-ai/opum-core -n candidate-tarballs -D dl/core
+          gh run download 51493980717 -R opum-ai/opum-context -n candidate-tarballs -D dl/context
+          gh run download 51495790693 -R opum-ai/opum-tasks -n candidate-tarballs -D dl/tasks
+          gh run download 51476923806 -R opum-ai/opum-core -n candidate-tarballs -D dl/core
           find dl/context dl/tasks -name '*.tgz' -exec cp {} mods/ \;
           sha256sum mods/*.tgz dl/core/*.tgz
           cd pty && npm init -y >/dev/null && npm install --no-audit --no-fund node-pty@1.1.0
