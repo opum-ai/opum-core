@@ -19,8 +19,8 @@ opum add context
 ```
 
 - `opum add <module>` installs `@opum-ai/<module>` with the package manager that
-  installed Core. `opum add` and `opum update` work with npm and bun; with pnpm,
-  yarn or Volta, install the modules with that tool.
+  installed Core. `opum add`, `opum update` and `opum list` work with npm and bun;
+  with pnpm, yarn or Volta, install the modules with that tool.
 - `opum update` is pair-aware: it moves each installed pair to the registry's
   `latest` for that pair, and refuses, naming both versions, when the pair's two
   members differ. Opum Context and Opum Tasks are a pair; Opum Tracker has its
@@ -28,7 +28,8 @@ opum add context
 - `opum list` names the modules Core knows and lists any other `opum-*` command
   on `PATH` under a separate heading.
 - `opum <name>` runs the installed `opum-<name>` command, passing its arguments,
-  streams and exit code through unchanged.
+  streams and exit code through. On Windows it refuses an argument that it cannot
+  pass on safely to a command file, and says so.
 
 `opum` needs Node 22 or newer. Opum Tasks and Opum Context need no other
 runtime; Opum Tracker also needs [Bun](https://bun.sh) 1.3.14 or newer.
@@ -51,8 +52,8 @@ answer in the same form:
   thrown value to its code — an `OpumError` by its `type`, anything else to 1 —
   and `envelopeFor(thrown)` is the one dispatch seam a catch block uses: it
   returns `{ envelope, exitCode }` and never throws, so no module re-implements
-  the typed-vs-uncaught split. Both envelope projectors never throw, whatever
-  value they are handed.
+  the typed-vs-uncaught split. `toUncaughtEnvelope` never throws either, whatever
+  value it is handed.
 - **Presence detection** — `findExecutable`,
   `detectModulePresence`, `PresenceEnv`, `DetectedCommand`: a `PATH` lookup only,
   new command first then the legacy alias, never a version comparison.
