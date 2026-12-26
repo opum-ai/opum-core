@@ -47,6 +47,8 @@ interface FakeConfig {
   onPath?: ResolvedCommand[];
   legacy?: Record<string, DetectedCommand | null>;
   runStatus?: number;
+  /** Agent CLIs (`claude`, `codex`) reported as on PATH; a lookup only, nothing is started. */
+  agentCommands?: string[];
 }
 
 function fakeDeps(
@@ -75,6 +77,7 @@ function fakeDeps(
     listOnPath: () => config.onPath ?? [],
     detectPresence: (id: string) => config.legacy?.[id] ?? null,
     commandVersion: () => null,
+    executableOnPath: (command: string) => config.agentCommands?.includes(command) ?? false,
   };
 }
 
@@ -343,4 +346,143 @@ test("opum list shows versions, legacy aliases and both headings (AC3, Q6 A)", (
   expect(io.out).toContain("context (opum-context)  legacy lore (version unknown)");
   expect(io.out).toContain("Other opum-* commands on PATH:");
   expect(io.out).toContain("opum-foo  /bin/opum-foo");
+});
+
+// ---------------------------------------------------------------------------
+// OCORE-77 A: after a successful add, the plugin commands of each agent on PATH
+// ---------------------------------------------------------------------------
+
+test("opum add names the Claude Code plugin commands after a successful install (OCORE-77 A)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    latest: { "@opum-ai/tasks": "1.2.3" },
+    agentCommands: ["claude"],
+  });
+  expect(addModule("tasks", io, deps)).toBe(0);
+  expect(io.out).toBe(
+    "To use Opum Tasks in Claude Code, run (skip this if the plugin is already installed):\n" +
+      "claude plugin marketplace add opum-ai/opum-marketplace\n" +
+      "claude plugin install opum-tasks@opum\n",
+  );
+});
+
+test("opum add names the Codex plugin commands and the context plugin (OCORE-77 A)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    latest: { "@opum-ai/context": "1.2.3" },
+    agentCommands: ["codex"],
+  });
+  expect(addModule("context", io, deps)).toBe(0);
+  expect(io.out).toBe(
+    "To use Opum Context in Codex, run (skip this if the plugin is already installed):\n" +
+      "codex plugin marketplace add opum-ai/opum-marketplace\n" +
+      "codex plugin add opum-context@opum\n",
+  );
+});
+
+test("opum add names both agents when both are on PATH (OCORE-77 A)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    latest: { "@opum-ai/tasks": "1.2.3" },
+    agentCommands: ["claude", "codex"],
+  });
+  expect(addModule("tasks", io, deps)).toBe(0);
+  expect(io.out).toBe(
+    "To use Opum Tasks in Claude Code, run (skip this if the plugin is already installed):\n" +
+      "claude plugin marketplace add opum-ai/opum-marketplace\n" +
+      "claude plugin install opum-tasks@opum\n" +
+      "\n" +
+      "To use Opum Tasks in Codex, run (skip this if the plugin is already installed):\n" +
+      "codex plugin marketplace add opum-ai/opum-marketplace\n" +
+      "codex plugin add opum-tasks@opum\n",
+  );
+});
+
+test("opum add prints nothing when no agent is on PATH (OCORE-77 A)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({ latest: { "@opum-ai/tasks": "1.2.3" } });
+  expect(addModule("tasks", io, deps)).toBe(0);
+  expect(io.out).toBe("");
+});
+
+test("opum add prints nothing after a failed install, whatever agents are on PATH (OCORE-77 A)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    latest: { "@opum-ai/tasks": "1.2.3" },
+    agentCommands: ["claude", "codex"],
+    runStatus: 1,
+  });
+  expect(addModule("tasks", io, deps)).toBe(1);
+  expect(io.out).toBe("");
+});
+
+test("opum add tracker never names plugin commands (OCORE-77 A)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    latest: { "@opum-ai/tracker": "1.2.3" },
+    agentCommands: ["claude", "codex"],
+  });
+  expect(addModule("tracker", io, deps)).toBe(0);
+  expect(deps.runs).toHaveLength(1);
+  expect(io.out).toBe("");
+});
+
+// ---------------------------------------------------------------------------
+// OCORE-77 B: opum update points from the pre-rebrand packages to the new ones
+// ---------------------------------------------------------------------------
+
+test("opum update names lore and its add command when only lore is installed (OCORE-77 B)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({ installed: { "@opum-ai/lore": "0.6.0" } });
+  expect(updateAll(io, deps)).toBe(0);
+  expect(deps.runs).toEqual([]);
+  expect(io.out).toBe(
+    "opum: no Core-known modules are installed, but the old package @opum-ai/lore is installed (version 0.6.0). Run `opum add context` to install its successor @opum-ai/context.\n",
+  );
+});
+
+test("opum update names quest and its add command when only quest is installed (OCORE-77 B)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({ installed: { "@opum-ai/quest": "0.15.1" } });
+  expect(updateAll(io, deps)).toBe(0);
+  expect(deps.runs).toEqual([]);
+  expect(io.out).toBe(
+    "opum: no Core-known modules are installed, but the old package @opum-ai/quest is installed (version 0.15.1). Run `opum add tasks` to install its successor @opum-ai/tasks.\n",
+  );
+});
+
+test("opum update names both old packages when both are installed (OCORE-77 B)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    installed: { "@opum-ai/lore": "0.6.0", "@opum-ai/quest": "0.15.1" },
+  });
+  expect(updateAll(io, deps)).toBe(0);
+  expect(deps.runs).toEqual([]);
+  expect(io.out).toBe(
+    "opum: no Core-known modules are installed, but the old package @opum-ai/lore is installed (version 0.6.0). Run `opum add context` to install its successor @opum-ai/context.\n" +
+      "opum: no Core-known modules are installed, but the old package @opum-ai/quest is installed (version 0.15.1). Run `opum add tasks` to install its successor @opum-ai/tasks.\n",
+  );
+});
+
+test("opum update updates normally and says nothing about lore when one old and one new package are installed (OCORE-77 B)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({
+    installed: { "@opum-ai/lore": "0.6.0", "@opum-ai/tasks": "1.0.0" },
+    latest: { "@opum-ai/context": "2.0.0", "@opum-ai/tasks": "2.0.0" },
+  });
+  expect(updateAll(io, deps)).toBe(0);
+  expect(deps.runs).toEqual([
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", "@opum-ai/tasks@2.0.0"] },
+  ]);
+  expect(io.out).not.toContain("lore");
+});
+
+test("the old-package sentence names the version, so it stays true for a 1.0.x alias package (OCORE-77 B)", () => {
+  const io = memoryIo();
+  const deps = fakeDeps({ installed: { "@opum-ai/lore": "1.0.0" } });
+  expect(updateAll(io, deps)).toBe(0);
+  expect(deps.runs).toEqual([]);
+  expect(io.out).toBe(
+    "opum: no Core-known modules are installed, but the old package @opum-ai/lore is installed (version 1.0.0). Run `opum add context` to install its successor @opum-ai/context.\n",
+  );
 });

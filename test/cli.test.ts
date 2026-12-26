@@ -83,6 +83,7 @@ function fakeInstaller(overrides: Partial<InstallerDeps> = {}): InstallerDeps {
     listOnPath: () => [],
     detectPresence: () => null,
     commandVersion: () => null,
+    executableOnPath: () => false,
     ...overrides,
   };
 }

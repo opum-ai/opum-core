@@ -84,6 +84,7 @@ function fakeInstaller(
     listOnPath: () => config.onPath ?? [],
     detectPresence: (id: string) => config.detectPresence?.(id) ?? null,
     commandVersion: () => null,
+    executableOnPath: () => false,
   };
 }
 

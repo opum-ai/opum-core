@@ -117,6 +117,7 @@ function depsFromStdout(
     listOnPath: () => [],
     detectPresence: () => null,
     commandVersion: () => null,
+    executableOnPath: () => false,
   };
 }
 

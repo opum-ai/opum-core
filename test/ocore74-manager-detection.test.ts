@@ -508,6 +508,7 @@ function refusalDeps(
       commandVersionCalls.push(command);
       return partnerVersion;
     },
+    executableOnPath: () => false,
   };
 }
 

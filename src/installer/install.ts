@@ -76,6 +76,8 @@ export interface InstallerDeps {
   detectPresence(id: string): DetectedCommand | null;
   /** Run a module's own command with `--version` (10 s limit, no shell); one exact version or null. */
   commandVersion(command: string): string | null;
+  /** Whether one agent CLI (`claude`, `codex`) is on PATH; a lookup only, nothing is started. */
+  executableOnPath(command: string): boolean;
 }
 
 /** One published version and whether the registry marks it deprecated. */
@@ -213,6 +215,93 @@ function installFix(
     ? `install the pair-mate first, or wait for ${release}`
     : `update ${mateId} to ${release}, or wait for one`;
 }
+
+/**
+ * The agent CLIs whose plugin commands `opum add` names after a successful
+ * install of context or tasks (OCORE-77 A). Finding one is a PATH lookup only:
+ * nothing is started, and whether the plugin is already installed is not
+ * known, so the printed sentence says to skip the commands when it is.
+ * `install` is per-module because the two CLIs name the same plugin
+ * differently (`plugin install` vs `plugin add`).
+ */
+const AGENT_PLUGINS: readonly {
+  readonly command: string;
+  readonly displayName: string;
+  readonly marketplace: string;
+  readonly install: (moduleId: string) => string;
+}[] = Object.freeze([
+  Object.freeze({
+    command: "claude",
+    displayName: "Claude Code",
+    marketplace: "claude plugin marketplace add opum-ai/opum-marketplace",
+    install: (moduleId: string) => `claude plugin install opum-${moduleId}@opum`,
+  }),
+  Object.freeze({
+    command: "codex",
+    displayName: "Codex",
+    marketplace: "codex plugin marketplace add opum-ai/opum-marketplace",
+    install: (moduleId: string) => `codex plugin add opum-${moduleId}@opum`,
+  }),
+]);
+
+/** The module's display name for the plugin sentence, or null when it has none (tracker). */
+function pluginModuleName(module: KnownModule): string | null {
+  if (module.id === "tasks") return "Opum Tasks";
+  if (module.id === "context") return "Opum Context";
+  return null;
+}
+
+/**
+ * OCORE-77 A: after a successful `opum add`, name the plugin commands for each
+ * agent CLI found on PATH, after the package manager's own output. Nothing for
+ * tracker, nothing when no agent is found, and nothing when the install
+ * failed; exit codes are unchanged.
+ */
+function printPluginCommands(
+  module: KnownModule,
+  io: InstallerIo,
+  deps: InstallerDeps,
+): void {
+  const display = pluginModuleName(module);
+  if (display === null) return;
+  const blocks: string[] = [];
+  for (const agent of AGENT_PLUGINS) {
+    if (!deps.executableOnPath(agent.command)) continue;
+    blocks.push(
+      `To use ${display} in ${agent.displayName}, run (skip this if the plugin is already installed):\n${agent.marketplace}\n${agent.install(module.id)}`,
+    );
+  }
+  if (blocks.length > 0) io.stdout.write(`${blocks.join("\n\n")}\n`);
+}
+
+/**
+ * The pre-rebrand packages (OCORE-77 B). When `opum update` finds none of the
+ * Core-known modules installed but one of these is, it names the old package
+ * and the `opum add` command that installs its successor. The lookup is the
+ * package manager's global-root list — the same list update uses to decide
+ * what is installed — never the PATH legacy-alias lookup: this sentence must
+ * report the same facts update itself used, and the manifest list also sees a
+ * 1.0.x alias package that a PATH scan for a `lore`/`quest` command could
+ * miss. The printed version is read from the same manifest, so the sentence
+ * makes no claim about what the installed package contains. Nothing is
+ * installed or removed here, and the exit code stays 0.
+ */
+const LEGACY_PACKAGES: readonly {
+  readonly packageName: string;
+  readonly successorId: string;
+  readonly successorPackage: string;
+}[] = Object.freeze([
+  Object.freeze({
+    packageName: "@opum-ai/lore",
+    successorId: "context",
+    successorPackage: "@opum-ai/context",
+  }),
+  Object.freeze({
+    packageName: "@opum-ai/quest",
+    successorId: "tasks",
+    successorPackage: "@opum-ai/tasks",
+  }),
+]);
 
 /**
  * The refusal wording shared by `add` and `update`. `add` refuses a package
@@ -421,7 +510,9 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
     });
 
   const spec = `${module.packageName}@${version}`;
-  return report(deps.run(manager, installArgs(manager, [spec])), io);
+  const code = report(deps.run(manager, installArgs(manager, [spec])), io);
+  if (code === 0) printPluginCommands(module, io, deps);
+  return code;
 }
 
 /**
@@ -450,7 +541,23 @@ export function updateAll(
     (module) => deps.installedVersion(manager, module.packageName) !== null,
   );
   if (installed.length === 0) {
-    io.stdout.write("opum: no Core-known modules are installed\n");
+    // OCORE-77 B: when only a pre-rebrand package is installed, say which one
+    // and which command installs its successor. The installed version is
+    // printed exactly as the manifest reads, so the sentence is true for the
+    // 0.x CLIs and for the 1.0.x alias packages alike.
+    const legacy = LEGACY_PACKAGES.flatMap((legacyPackage) => {
+      const version = deps.installedVersion(manager, legacyPackage.packageName);
+      return version === null ? [] : [{ legacyPackage, version }];
+    });
+    if (legacy.length === 0) {
+      io.stdout.write("opum: no Core-known modules are installed\n");
+      return 0;
+    }
+    for (const { legacyPackage, version } of legacy) {
+      io.stdout.write(
+        `opum: no Core-known modules are installed, but the old package ${legacyPackage.packageName} is installed (version ${version}). Run \`opum add ${legacyPackage.successorId}\` to install its successor ${legacyPackage.successorPackage}.\n`,
+      );
+    }
     return 0;
   }
 
@@ -708,5 +815,6 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
       const version = trimTrailingNewline(result.stdout);
       return isExactVersion(version) ? version : null;
     },
+    executableOnPath: (command) => findExecutable(command, env) !== null,
   };
 }
