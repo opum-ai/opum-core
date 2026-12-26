@@ -12,10 +12,14 @@ We will acknowledge your report and work with you on a fix and coordinated discl
 
 ## Secrets & tokens
 
-`@opum-ai/core` stores and reads no credentials. The programs `opum` starts are
-the package manager that installed it — npm or bun, for `opum add`, `opum
-update` and `opum list` — and the installed modules (`opum-context`,
-`opum-tasks`, `opum-tracker`) when you run `opum <name>`. Nothing else runs.
+`@opum-ai/core` stores and reads no credentials. `opum add`, `opum update` and
+`opum list` run npm or bun, and opum also runs them to find out which of them
+holds the installation. `opum <name>` runs the `opum-<name>` command on PATH —
+`opum-context`, `opum-tasks` and `opum-tracker` when the modules are installed, or
+any other `opum-` command, whoever published it. When `opum add` refuses because
+this opum was installed with pnpm, yarn or Volta, it runs the pair-mate module's
+command with `--version`. On Windows, some `.cmd` and `.bat` command files run
+through cmd.exe.
 
 ## Scope & supported versions
 
