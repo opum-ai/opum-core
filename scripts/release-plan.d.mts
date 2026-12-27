@@ -13,6 +13,7 @@ export function planRelease(input: {
   tag?: unknown;
   status?: unknown;
   distTags?: unknown;
+  versions?: unknown;
 }): void;
 export function checkNotStaged(staged: unknown, version: string): void;
 export function checkTarballManifest(manifest: unknown, version: string): void;

@@ -18,7 +18,7 @@
 // Exit codes: 0 verified, 1 refused, 2 usage.
 import { isMain } from "./is-main.mjs";
 import { escapeCommand } from "./release-plan.mjs";
-import { RELEASE_VERSION } from "./prepare-release-manifest.mjs";
+import { RELEASE_VERSION, VERSION_FORM } from "./release-version.mjs";
 
 export const RELEASE_PACKAGE = "@opum-ai/core";
 export const RELEASE_REPOSITORY = "opum-ai/opum-core";
@@ -205,7 +205,7 @@ export async function verify({ releaseSpec, provenSha, fetchJson = fetchRegistry
     return { code: 2, lines: [`::error::${escapeCommand(`the proven SHA ${JSON.stringify(provenSha)} is not 40 lowercase hex`)}`] };
   const match = typeof releaseSpec === "string" ? SPEC.exec(releaseSpec) : null;
   if (!match || match[1] !== RELEASE_PACKAGE || !RELEASE_VERSION.test(match[2]))
-    return { code: 2, lines: [`::error::${escapeCommand(`the release spec ${JSON.stringify(releaseSpec)} is not ${RELEASE_PACKAGE}@<1.0.0 or 1.0.0-rc.N>`)}`] };
+    return { code: 2, lines: [`::error::${escapeCommand(`the release spec ${JSON.stringify(releaseSpec)} is not ${RELEASE_PACKAGE}@<${VERSION_FORM}>`)}`] };
 
   // The release, against the releaser and the proven SHA.
   const release = await readSpec(releaseSpec, fetchJson);

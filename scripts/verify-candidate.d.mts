@@ -1,6 +1,5 @@
 // Types for the release-from-candidate stage path (OCORE-43).
 export const CANDIDATE_WORKFLOW_PATH: string;
-export const QUALIFYING_VERSION: string;
 export interface CandidateStagingInput {
   tarball?: unknown;
   repository?: unknown;
