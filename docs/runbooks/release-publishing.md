@@ -33,6 +33,15 @@ change to it is made in all three places and in
 | --- | --- | --- |
 | `@opum-ai/core` | `0.0.0` stub (operator, 18 December), then `1.0.0-rc.N`, then `1.0.0` | `release.yml`, then `release-verify.yml` |
 
+## Versions
+
+A release version is `X.Y.Z` or `X.Y.Z-rc.N`, with no leading zeros and N from 1.
+`X.Y.Z` is the `version` in `package.json` of the commit that is packed or
+released, so raise it there first. `X.Y.Z` goes to `latest`; `X.Y.Z-rc.N` is for
+trying out, goes to `release-candidate` and can never qualify. Planning refuses a
+version that is already live or is not higher than the one at `latest`, and the
+staging step refuses one that is already staged.
+
 ## Current state of the route
 
 The route is live. `release.yml` stages a release and publishes nothing live;
@@ -50,13 +59,14 @@ the guards) present and red when removed or softened (OCORE-24 AC 9).
 
 The **candidate** mode (OCORE-40, OCORE-43; DEC-317 (a13)) packs and attests a
 tarball from a named branch without any registry step. Its qualifying form packs
-the **exact release version, `1.0.0`**, so its bytes are the bytes that ship; a
-`1.0.0-rc.N` candidate is plumbing only and can never qualify. The candidate run
+the **exact release version, `X.Y.Z`**, so its bytes are the bytes that ship; an
+`X.Y.Z-rc.N` candidate is for trying out and can never qualify. The candidate run
 signs a build-provenance attestation for the bytes it uploads, and its
 `candidate-receipt.json` records the ref, SHA, filename, sha512 and attestation
 id. **Release-from-candidate** (`mode: release` with `candidate_run_id`) then
-stages those stored bytes after checking the receipt, the attestation and the
-candidate commit's reachability from `main`; it does not re-pack.
+stages those stored bytes after checking the receipt, the attestation and that
+the candidate's commit is the commit the release run is dispatched at; it does
+not re-pack. Pack the candidate from the release commit (DEC-317 (a47)).
 
 The guards, the preflight and the finalize push authentication fail closed, and
 only a real runner proves them: the first staging run after launch is that
@@ -91,12 +101,12 @@ shows an approved release whose attestation binds to the proven commit.
 
 ### 1. Stage (`release.yml`)
 
-Dispatch **Release** from `main`, with `version` (`1.0.0-rc.N`, or `1.0.0` for
+Dispatch **Release** from `main`, with `version` (`X.Y.Z-rc.N`, or `X.Y.Z` for
 promotion) and `tag` (`release-candidate` for an rc, `latest` for the stable
 version):
 
 ```
-gh workflow run release.yml --ref main -f version=1.0.0-rc.1 -f tag=release-candidate
+gh workflow run release.yml --ref main -f version=X.Y.Z-rc.N -f tag=release-candidate
 ```
 
 The jobs run in order:
@@ -105,7 +115,7 @@ The jobs run in order:
 | --- | --- | --- |
 | gate | proves which `ci.yml` run built the dispatched commit and fixes the proven SHA (G1) | a dispatch not from `main`, a malformed version, no green CI run for this exact commit |
 | package | builds at the proven SHA, runs the source gates, removes `"private": true` and sets the version in its own checkout, packs once, records the sha512 and uploads the tarball with its artifact id | a failed gate (typecheck, test, build, packed-bytes smoke) |
-| plan | holds no secret: checks out the proven SHA and proves it is the dispatched SHA that provenance will sign, re-verifies the tarball against the producer's artifact id and sha512, plans against the registry, runs the `npm-release` environment preflight, and outputs the validated version, tag and sha512 | a tarball that is not the package job's bytes or holds a member outside `package/`, a version already live, an absent prior `latest`, a missing or wider environment policy |
+| plan | holds no secret: checks out the proven SHA and proves it is the dispatched SHA that provenance will sign, re-verifies the tarball against the producer's artifact id and sha512, plans against the registry, runs the `npm-release` environment preflight, and outputs the validated version, tag and sha512 | a tarball that is not the package job's bytes or holds a member outside `package/`, a version already live or not higher than `latest`, an absent prior `latest`, a missing or wider environment policy |
 | publish | the credential job: no checkout, no repository code. Re-checks the values it received inline, verifies the pinned node binary and the pinned npm tarball, verifies the downloaded tarball against the producer's digest, runs the guards, then `npm stage publish` with provenance | a malformed or mismatched input, node or npm bytes that are not the pinned build, a `BASH_ENV`, `ENV`, `NODE_OPTIONS` or `LD_*` variable, a committed `.npmrc`, npm config other than setup-node's, an empty or placeholder `NPM_STAGE_TOKEN`, an already-staged unapproved version |
 | next-step | prints the exact post-approval dispatch; holds no credential | nothing |
 
@@ -113,13 +123,13 @@ Staging publishes **nothing live**. The run ends with the version staged and the
 exact next command in the job summary.
 
 To stage a **stored candidate** instead of packing, pass the candidate run's id
-with `tag=latest` (DEC-331 (a8): Core stages its stored 1.0.0 candidate with
+with `tag=latest` (DEC-331 (a8): a stored qualifying candidate is staged with
 `tag=latest`; the npm stage and the operator's 2FA are the gate, and Core needs
 no promote route):
 
 ```
 gh workflow run release.yml --ref main \
-  -f version=1.0.0 -f tag=latest -f candidate_run_id=<candidate run id>
+  -f version=X.Y.Z -f tag=latest -f candidate_run_id=<candidate run id>
 ```
 
 The package job then downloads that run's `candidate-tarballs` and
@@ -127,26 +137,28 @@ The package job then downloads that run's `candidate-tarballs` and
 staged:
 
 - the receipt names this repository, this workflow file, that run id, a named
-  branch ref, and exactly one `@opum-ai/core` tarball at version `1.0.0`;
+  branch ref, and exactly one `@opum-ai/core` tarball at version `X.Y.Z`;
 - the stored tarball's recomputed sha512 equals the receipt's integrity, and the
   candidate directory holds that tarball alone;
-- the candidate's commit is an ancestor of `main`, or `main`'s head;
+- `X.Y.Z` is the `version` in `package.json` of that commit;
+- the candidate's commit is the release run's own commit, and that commit is on
+  `main`;
 - `gh attestation verify` accepts the stored tarball's signed attestation, signed
   by this repository's `release.yml` at that commit and ref.
 
 It stages the stored bytes and re-uploads them as the package job's own
 artifact, so plan and publish run unchanged. An rc receipt is refused: only the
-qualifying `1.0.0` candidate can be staged from storage.
+qualifying `X.Y.Z` candidate can be staged from storage.
 
 ### 1a. Pack and attest a candidate (`release.yml`, `mode: candidate`)
 
 Dispatch **Release** from the branch (a named branch ref, never a tag) with
-`mode: candidate`, the exact release version `1.0.0` (or `1.0.0-rc.N` for
-plumbing that can never qualify), and optionally a label:
+`mode: candidate`, the exact release version `X.Y.Z` (or `X.Y.Z-rc.N` for
+trying out, which can never qualify), and optionally a label:
 
 ```
 gh workflow run release.yml --ref <branch> \
-  -f mode=candidate -f version=1.0.0 -f candidate_n=<label>
+  -f mode=candidate -f version=X.Y.Z -f candidate_n=<label>
 ```
 
 The candidate job builds, packs with the same pinned `npm@12.2.3` the release
@@ -191,12 +203,12 @@ git ls-remote https://github.com/opum-ai/opum-core refs/tags/v<version>
 ```
 
 The version is on its intended dist-tag, and the tag resolves to the `tag_sha`
-the verify run printed: the candidate's own commit S for release-from-candidate,
-or the staging run's SHA otherwise. Record both on OCORE-7.
+the verify run printed: the staging run's SHA (for release-from-candidate this
+is also the candidate's commit). Record both on OCORE-7.
 
 ### 5. Promote
 
-When an rc is accepted, repeat steps 1 to 4 with `version=1.0.0` and
+When an rc is accepted, repeat steps 1 to 4 with `version=X.Y.Z` and
 `tag=latest`. Promotion refuses a prerelease and an absent prior `latest`.
 
 ## If a step refuses
@@ -208,11 +220,11 @@ When an rc is accepted, repeat steps 1 to 4 with `version=1.0.0` and
 | publish: "the staged list is unreadable or already holds this version" | the version is already staged and unapproved, or the stage list cannot be read with the token in effect | if it is staged, approve or reject it on npmjs.com, because staging again is not a resume. Otherwise check that `NPM_STAGE_TOKEN` is the stage-only token for `@opum-ai/core`, then stop and report |
 | plan: "not the package job's bytes" | the downloaded tarball is not the producer's artifact | stop; report the run; do not repack by hand |
 | package: "release-out must hold exactly" the release tarball | the staged directory holds an extra or a missing file | stop; report the run. The artifact holds the tarball alone |
-| package: "the candidate's SHA … is not reachable from" | the candidate's own commit is not in the staging head's history, so the bytes were not built from what ships | stop; the candidate must be packed at a commit inside the staging head. Do not rewrite history to force it |
+| package: "S != M: the candidate was packed at" | the candidate's commit is not the commit the release run is at | stop; pack a new candidate from the release commit. Do not rewrite history to force it |
 | package: "M, the staging head, … is not reachable from origin/main" | the dispatched main commit is no longer on a fresh read of main | stop; the release must be dispatched from main's current head |
 | package: "the attestation's certificate does not name the candidate run" | the stored bytes' attestation was not signed by the declared candidate run and attempt | stop; report the run; do not repack by hand |
 | package: "is not the receipt's integrity" or "attestation verify" refuses | the stored bytes are not the candidate's, or their attestation is not this repository's `release.yml` at that commit | stop; report the run; do not repack by hand |
-| verify: the tag's commit is an rc candidate | an rc receipt can never qualify | use the `1.0.0` candidate |
+| verify: the tag's commit is an rc candidate | an rc receipt can never qualify | use the `X.Y.Z` candidate |
 | publish: guard refuses | the runner carried a code-running variable or foreign npm config | stop; report the run, do not retry blindly |
 | verify: no attestation | the version is not approved and live | approve it (step 2), then dispatch again |
 | finalize: peel refused | the remote tag is not at the proven SHA | stop; report. Do not move or delete the tag by hand without a decision |

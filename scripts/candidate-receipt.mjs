@@ -14,7 +14,7 @@
 // attestation_id is the id of the signed build-provenance attestation the
 // candidate run created for the bytes it uploaded (DEC-317 (a13), OCORE-43).
 //
-// The qualifying candidate is packed at the EXACT release version (1.0.0), so its
+// The qualifying candidate is packed at the EXACT release version (X.Y.Z), so its
 // bytes are the bytes that ship; an rc version is plumbing only and can never
 // qualify. N is not part of the version (DEC-317 (a13) Q1 A).
 //
@@ -31,6 +31,7 @@ import { basename } from "node:path";
 import { isMain } from "./is-main.mjs";
 import { bindCandidateManifest, candidateFilename, readCandidateTarball } from "./candidate-tarball.mjs";
 import { escapeCommand } from "./release-plan.mjs";
+import { RELEASE_VERSION, VERSION_FORM } from "./release-version.mjs";
 
 // Kept as a re-export so verify-candidate.mjs and the tests can keep importing the
 // filename helper from this module; the implementation now lives beside the strict
@@ -52,11 +53,6 @@ const WORKFLOW_REF_SUFFIX = /^@refs\/[^\s\x00-\x1f\x7f]+$/;
 const COUNT = /^[1-9][0-9]{0,17}$/;
 /** The candidate contract's package name is scoped (@opum-ai/core). */
 const NAME = /^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
-/**
- * The candidate version: the exact release version (the qualifying candidate, whose bytes are
- * the bytes that ship) or a 1.0.0-rc.N for a plumbing run, which can never qualify.
- */
-const CANDIDATE_VERSION = /^1\.0\.0(-rc\.[1-9][0-9]*)?$/;
 /** The exact form of npm's dist.integrity for a sha512 digest. */
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
 /** A GitHub attestation id, recorded as an opaque string (numeric today, never parsed). */
@@ -120,8 +116,8 @@ export function buildCandidateReceipt(input) {
   const name = string(input.name, "name");
   if (!NAME.test(name)) fail(`name ${JSON.stringify(name)} is not a scoped package name`);
   const version = string(input.version, "version");
-  if (!CANDIDATE_VERSION.test(version))
-    fail(`version ${JSON.stringify(version)} is not 1.0.0 (the exact release version a qualifying candidate packs) or 1.0.0-rc.N (plumbing only)`);
+  if (!RELEASE_VERSION.test(version))
+    fail(`version ${JSON.stringify(version)} is not ${VERSION_FORM} (only X.Y.Z qualifies; an rc is for trying out)`);
   const tarball = string(input.tarball, "tarball");
   const filename = basename(tarball);
   const expected = candidateFilename(name, version);
@@ -182,7 +178,7 @@ function main(argv) {
       rc: flag("rc"),
     });
     if (out === undefined || out === "") {
-      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <1.0.0|1.0.0-rc.N> --tarball <file> --integrity <sha512-...> --attestation-id <id> --rc <n> --out <file>");
+      console.error("usage: candidate-receipt.mjs --repository <owner/name> --workflow-ref <owner/name/.github/workflows/file.yml@refs/...> --run-id <id> --run-attempt <n> --ref <refs/heads/...> --sha <40-hex> --name <@scope/name> --version <X.Y.Z|X.Y.Z-rc.N> --tarball <file> --integrity <sha512-...> --attestation-id <id> --rc <n> --out <file>");
       return 2;
     }
     writeFileSync(out, `${JSON.stringify(receipt, null, 2)}\n`);

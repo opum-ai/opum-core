@@ -34,7 +34,7 @@ setDefaultTimeout(60_000);
 
 const root = join(__dirname, "..");
 const NAME = "@opum-ai/core";
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const FILENAME = candidateFilename(NAME, VERSION);
 /** npm 12.2.3 is the release path's pinned toolchain (ocore24); it bundles node-tar 7.5.22. */
 const NPM_VERSION = "12.2.3";
@@ -350,7 +350,7 @@ test("verify-candidate re-reads the stored manifest, so a receipt from an old ru
   };
   const ok = stage(candidateTarball({ name: NAME, version: VERSION }));
   expect(candidateStagingProblems(ok.receipt, ok.input)).toEqual([]);
-  // An old receipt, produced when the version came from the flags, names 1.0.0 while the stored
+  // An old receipt, produced when the version came from the flags, names 1.0.1 while the stored
   // tarball's own manifest says 2.0.0: the structural checks pass and the re-read refuses it.
   const mismatch = stage(candidateTarball({ manifest: { name: NAME, version: "2.0.0" } }));
   expect(candidateStagingProblems(mismatch.receipt, mismatch.input).join("\n")).toMatch(/does not bind to the receipt's manifest/);

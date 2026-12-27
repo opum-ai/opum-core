@@ -66,9 +66,9 @@ export function assertFileList(files) {
 
 export function assertManifest(manifest, { release } = {}) {
   if (release === undefined) {
-    // OCORE-11: the dev publish guard. This package declares version 1.0.0 but is
-    // not released, so it must stay `private` on dev: a manual `npm publish` from
-    // dev is then refused instead of pushing an untested 1.0.0 straight to
+    // OCORE-11: the dev publish guard. The version on dev is not
+    // released from dev, so the package must stay `private` there: a manual `npm publish` from
+    // dev is then refused instead of pushing an untested build straight to
     // `latest` and skipping the rc path (opum-doc's review of PR opum-ai/opum-core#4).
     // The release workflow (OCORE-17) never edits dev: it removes the flag from a
     // COPY in its package job and re-checks that copy in release mode below.

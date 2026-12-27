@@ -29,7 +29,7 @@ afterAll(() => {
 
 const SHA = "a".repeat(40);
 const SHA512 = `sha512-${"A".repeat(86)}==`;
-const VERSION = "1.0.0-rc.1";
+const VERSION = "1.0.1-rc.1";
 const NAME = "@opum-ai/core";
 
 /** A fixture tarball named as `npm pack` names it; OCORE-55 makes the receipt read its manifest. */
@@ -44,12 +44,12 @@ function goodInput(over: Record<string, unknown> = {}) {
   const { file, integrity } = tarball();
   return {
     repository: "opum-ai/opum-core",
-    workflowRef: "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
+    workflowRef: "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.1-rc.1",
     attestationId: "1234567",
     rc: "1",
     runId: "4242",
     runAttempt: "1",
-    ref: "refs/heads/release/1.0.0-rc.1",
+    ref: "refs/heads/release/1.0.1-rc.1",
     sha: SHA,
     name: NAME,
     version: VERSION,
@@ -62,7 +62,7 @@ function goodInput(over: Record<string, unknown> = {}) {
 test("the integrity is npm's dist.integrity form and is computed from the bytes", () => {
   expect(sha512Integrity("abc")).toBe(`sha512-${createHash("sha512").update("abc").digest("base64")}`);
   expect(sha512Integrity("abc")).toMatch(/^sha512-[A-Za-z0-9+/]{86}==$/);
-  expect(candidateFilename(NAME, VERSION)).toBe("opum-ai-core-1.0.0-rc.1.tgz");
+  expect(candidateFilename(NAME, VERSION)).toBe("opum-ai-core-1.0.1-rc.1.tgz");
 });
 
 test("the receipt has exactly the contract's keys and carries the recomputed integrity", () => {
@@ -73,10 +73,10 @@ test("the receipt has exactly the contract's keys and carries the recomputed int
   expect(receipt.workflow).toBe(".github/workflows/release.yml");
   expect(receipt.run_id).toBe(4242);
   expect(receipt.run_attempt).toBe(1);
-  expect(receipt.ref).toBe("refs/heads/release/1.0.0-rc.1");
+  expect(receipt.ref).toBe("refs/heads/release/1.0.1-rc.1");
   expect(receipt.sha).toBe(SHA);
   expect(receipt.rc).toBe(1);
-  expect(receipt.tarballs).toEqual([{ name: NAME, version: VERSION, filename: "opum-ai-core-1.0.0-rc.1.tgz", integrity: input.integrity, attestation_id: "1234567" }]);
+  expect(receipt.tarballs).toEqual([{ name: NAME, version: VERSION, filename: "opum-ai-core-1.0.1-rc.1.tgz", integrity: input.integrity, attestation_id: "1234567" }]);
   // A JSON round trip keeps the shape a consumer reads.
   expect(JSON.parse(JSON.stringify(receipt))).toEqual(receipt);
 });
@@ -93,17 +93,17 @@ test("every malformed receipt input refuses, beside the clean case", () => {
     ["run_id text", { runId: "x" }, /run_id/],
     ["run_attempt zero", { runAttempt: "0" }, /run_attempt/],
     ["run_attempt text", { runAttempt: "x" }, /run_attempt/],
-    ["a tag ref", { ref: "refs/tags/v1.0.0-rc.1" }, /tag/],
+    ["a tag ref", { ref: "refs/tags/v1.0.1-rc.1" }, /tag/],
     ["a pull-request ref", { ref: "refs/pull/1/merge" }, /named branch/],
     ["an empty ref", { ref: "" }, /ref/],
     ["an uppercase sha", { sha: "A".repeat(40) }, /40 lowercase hex/],
     ["a short sha", { sha: "a".repeat(39) }, /40 lowercase hex/],
     ["an unscoped name", { name: "@opum-ai" }, /scoped package name/],
     ["an uppercase name", { name: "@Opum-AI/core" }, /scoped package name/],
-    ["rc.0", { version: "1.0.0-rc.0" }, /1\.0\.0-rc\.N/],
-    ["rc.01", { version: "1.0.0-rc.01" }, /1\.0\.0-rc\.N/],
-    ["a version below the release", { version: "0.9.9" }, /1\.0\.0/],
-    ["a wrong filename", { version: "1.0.0-rc.2" }, /is not .* for/],
+    ["rc.0", { version: "1.0.1-rc.0" }, /X\.Y\.Z-rc\.N/],
+    ["rc.01", { version: "1.0.1-rc.01" }, /X\.Y\.Z-rc\.N/],
+    ["a leading zero", { version: "1.0.01" }, /X\.Y\.Z/],
+    ["a wrong filename", { version: "1.0.1-rc.2" }, /is not .* for/],
     ["a malformed integrity", { integrity: "sha512-short" }, /sha512-<base64>/],
     ["an empty integrity", { integrity: "" }, /integrity/],
     ["an empty attestation id", { attestationId: "" }, /attestation_id/],
@@ -118,7 +118,7 @@ test("every malformed receipt input refuses, beside the clean case", () => {
   }
   // The gate admits any `refs/heads/*`, so git-legal punctuation such as `@` and `+` must survive
   // the receipt too (it used to refuse them after the pack had already run).
-  for (const ref of ["refs/heads/foo@bar", "refs/heads/a+b", "refs/heads/release/1.0.0-rc.1"])
+  for (const ref of ["refs/heads/foo@bar", "refs/heads/a+b", "refs/heads/release/1.0.1-rc.1"])
     expect(() => buildCandidateReceipt(goodInput({ ref })), ref).not.toThrow();
   // A missing file, and a well-formed digest of different bytes, each refuse. The absent path is
   // CORRECTLY NAMED, so it reaches readFileSync instead of failing the filename check first.
@@ -132,9 +132,9 @@ test("the CLI writes the receipt, and refuses a digest mismatch without writing 
   const out = join(dir, "candidate-receipt.json");
   const args = [
     "--repository", "opum-ai/opum-core",
-    "--workflow-ref", "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.0-rc.1",
+    "--workflow-ref", "opum-ai/opum-core/.github/workflows/release.yml@refs/heads/release/1.0.1-rc.1",
     "--run-id", "4242", "--run-attempt", "1",
-    "--ref", "refs/heads/release/1.0.0-rc.1", "--sha", SHA,
+    "--ref", "refs/heads/release/1.0.1-rc.1", "--sha", SHA,
     "--name", NAME, "--version", VERSION, "--tarball", file, "--attestation-id", "1234567", "--rc", "1",
   ];
   const run = (...extra: string[]) =>
@@ -238,8 +238,8 @@ test("each candidate rule goes red when its line is mutated", () => {
   }
 });
 
-test("the gate resolver admits a candidate only from a named branch, at 1.0.0 or a 1.0.0-rc.N plumbing version", () => {
+test("the gate resolver admits a candidate only from a named branch, at 1.0.1 or a 1.0.1-rc.N plumbing version", () => {
   const doc = Bun.YAML.parse(release) as any;
   const run = String(doc.jobs.gate.steps[0].run ?? "");
-  for (const needle of ["refs/tags/*", "refs/heads/*", "refs/heads/main", "^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$"]) expect(run, needle).toContain(needle);
+  for (const needle of ["refs/tags/*", "refs/heads/*", "refs/heads/main", "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-rc\\.[1-9][0-9]*)?$"]) expect(run, needle).toContain(needle);
 });

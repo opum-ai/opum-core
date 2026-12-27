@@ -23,7 +23,7 @@ on:
         type: string
         required: true
       version:
-        description: "The version that run staged: 1.0.0 or 1.0.0-rc.N."
+        description: "The version that run staged: X.Y.Z or X.Y.Z-rc.N."
         type: string
         required: true
       candidate_run_id:
@@ -65,8 +65,8 @@ jobs:
             echo "::error::run_id $(safe "$RUN_ID") is not a plain positive integer"
             exit 1
           fi
-          if ! [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]]; then
-            echo "::error::version $(safe "$VERSION") is not 1.0.0 or 1.0.0-rc.N"
+          if ! [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::version $(safe "$VERSION") is not X.Y.Z or X.Y.Z-rc.N"
             exit 1
           fi
           if [ -n "$CANDIDATE_RUN_ID" ] && ! [[ $CANDIDATE_RUN_ID =~ ^[1-9][0-9]{0,17}$ ]]; then
@@ -120,7 +120,7 @@ jobs:
             mkdir -p release-receipt
             gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" > release-receipt.zip
             unzip -q release-receipt.zip -d release-receipt
-            tag_sha="$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec "@opum-ai/core@$VERSION" --candidate-run-id "$CANDIDATE_RUN_ID" | grep -E '^tag_sha=' | cut -d= -f2)"
+            tag_sha="$(node scripts/verify-release-receipt.mjs --receipt release-receipt/candidate-receipt.json --spec "@opum-ai/core@$VERSION" --candidate-run-id "$CANDIDATE_RUN_ID" --staging-sha "$PROVEN" | grep -E '^tag_sha=' | cut -d= -f2)"
             echo "tag_sha=$tag_sha" >> "$GITHUB_OUTPUT"
             echo "the tag is at the candidate's commit $tag_sha; npm provenance documents the publish run at $PROVEN" >> "$GITHUB_STEP_SUMMARY"
           else
@@ -155,7 +155,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           PROVEN: ${{ needs.verify.outputs.tag_sha }}
         run: |
-          [[ $VERSION =~ ^1\.0\.0(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version is not 1.0.0 or 1.0.0-rc.N"; exit 1; }
+          [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] || { echo "::error::version is not X.Y.Z or X.Y.Z-rc.N"; exit 1; }
           git tag "v$VERSION" "$PROVEN"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::$auth"

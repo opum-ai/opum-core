@@ -57,7 +57,7 @@ const mutations: Array<[string, string, RegExp]> = [
   ["an expression interpolated into run", text.replace('--run-id "$RUN_ID" --repo "$REPO"', '--run-id "${{ inputs.run_id }}" --repo "$REPO"'), /interpolates/],
   ["no main refusal", text.replace('"$REF" != "refs/heads/main"', '"$REF" != "refs/heads/dev"'), /main refusal/],
   ["a loosened run_id grammar", text.replace("^[1-9][0-9]{0,17}$", "^[0-9]+$"), /run_id grammar/],
-  ["a loosened version grammar", text.replace("^1\\.0\\.0(-rc\\.[1-9][0-9]*)?$", "^1\\..*$"), /version grammar/],
+  ["a loosened version grammar", text.replace("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-rc\\.[1-9][0-9]*)?$", "^1\\..*$"), /version grammar/],
   ["a checkout that persists credentials", text.replace("          persist-credentials: false\n", ""), /persist-credentials/],
   ["the proof after G3", text.replace("prove-staging-run.mjs", "true"), /proof does not come before G3|proof step/],
   ["the proof not bound to the run id", text.replace('--run-id "$RUN_ID" ', ""), /proof step does not bind/],
@@ -68,7 +68,7 @@ const mutations: Array<[string, string, RegExp]> = [
   ["a second job holding contents: write", text + "\n  tagger:\n    name: x\n    runs-on: ubuntu-latest\n    needs: verify\n    permissions:\n      contents: write\n    steps:\n      - name: x\n        shell: bash\n        run: true\n", /non-read permission/],
   ["the real finalize without needs verify", text.replace("    needs: verify\n    runs-on", "    runs-on"), /non-read permission/],
   ["step 0's exit 1 changed to exit 0", text.replace('release-verify.yml must be dispatched from main, not $(safe "$REF")"\n            exit 1', 'release-verify.yml must be dispatched from main, not $(safe "$REF")"\n            exit 0'), /first step is not byte for byte/],
-  ["|| true appended to step 0's version refusal", text.replace('is not 1.0.0 or 1.0.0-rc.N"\n            exit 1', 'is not 1.0.0 or 1.0.0-rc.N"\n            exit 1 || true'), /first step is not byte for byte/],
+  ["|| true appended to step 0's version refusal", text.replace('is not X.Y.Z or X.Y.Z-rc.N"\n            exit 1', 'is not X.Y.Z or X.Y.Z-rc.N"\n            exit 1 || true'), /first step is not byte for byte/],
   ["a ref under checkout's with", text.replace("          persist-credentials: false\n", "          persist-credentials: false\n          ref: dev\n"), /checkout `with`/],
   ["a repository under checkout's with", text.replace("          persist-credentials: false\n", "          persist-credentials: false\n          repository: evil/opum-core\n"), /checkout `with`/],
   ["setup-node with changed", text.replace("          node-version: 22\n", "          node-version: 22\n          registry-url: https://evil.example\n"), /setup-node `with`/],
@@ -104,13 +104,13 @@ function refusal(env: Record<string, string>) {
 }
 
 test("the first step refuses a ref but main, a malformed run id and a malformed version, and passes good values", () => {
-  const good = { REF: "refs/heads/main", RUN_ID: "123456789", VERSION: "1.0.0-rc.1", CANDIDATE_RUN_ID: "" };
+  const good = { REF: "refs/heads/main", RUN_ID: "123456789", VERSION: "1.0.1-rc.1", CANDIDATE_RUN_ID: "" };
   expect(refusal(good).status).toBe(0);
-  expect(refusal({ ...good, VERSION: "1.0.0" }).status).toBe(0);
+  expect(refusal({ ...good, VERSION: "1.0.1" }).status).toBe(0);
   for (const bad of [
     { REF: "refs/heads/dev" }, { REF: "refs/tags/v1" }, { REF: "" },
     { RUN_ID: "" }, { RUN_ID: "0" }, { RUN_ID: "012" }, { RUN_ID: "12a" }, { RUN_ID: "1\n2" }, { RUN_ID: "9".repeat(19) },
-    { VERSION: "" }, { VERSION: "1.0.0\nx" }, { VERSION: "1.0.0-rc.0" }, { VERSION: "2.0.0" },
+    { VERSION: "" }, { VERSION: "1.0.1\nx" }, { VERSION: "1.0.1-rc.0" }, { VERSION: "1.0.01" },
     { CANDIDATE_RUN_ID: "0" }, { CANDIDATE_RUN_ID: "12a" },
   ])
     expect(refusal({ ...good, ...bad }).status, JSON.stringify(bad)).toBe(1);
@@ -205,10 +205,10 @@ test("release.yml prints the exact dispatch after staging, from a non-credential
   const summary = join(dir, "summary.md");
   const out = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", next.steps[0].run], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.0-rc.1", GITHUB_STEP_SUMMARY: summary },
+    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.1-rc.1", GITHUB_STEP_SUMMARY: summary },
   });
   expect(out.status).toBe(0);
-  const command = "gh workflow run release-verify.yml --ref main -f run_id=4242 -f version=1.0.0-rc.1";
+  const command = "gh workflow run release-verify.yml --ref main -f run_id=4242 -f version=1.0.1-rc.1";
   expect(out.stdout).toContain(command);
   expect(readFileSync(summary, "utf8")).toContain(command);
   // The printed command names the inputs the workflow declares, and nothing else.
@@ -216,7 +216,7 @@ test("release.yml prints the exact dispatch after staging, from a non-credential
   // A release staged from a stored candidate prints the declaration, so verify tags the candidate's commit.
   const withCandidate = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", next.steps[0].run], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.0", CANDIDATE_RUN_ID: "777", GITHUB_STEP_SUMMARY: join(tmp(), "summary.md") },
+    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.1", CANDIDATE_RUN_ID: "777", GITHUB_STEP_SUMMARY: join(tmp(), "summary.md") },
   });
   expect(withCandidate.stdout).toContain("-f candidate_run_id=777");
   // A secret in that job is refused by the release scanner.

@@ -6,10 +6,10 @@
 //
 // This script is the release side of that contract. It re-reads the receipt, binds every field
 // that identifies the run and the bytes, RECOMPUTES the sha512 of the stored tarball, requires the
-// candidate's commit to be reachable from main (or to BE main's head), and only then copies the
-// stored bytes into the release output directory. Nothing downstream can stage bytes this script
+// release run's head M to EQUAL the candidate's commit S (DEC-317 (a47)) and to be reachable from
+// main, and only then copies the stored bytes into the release output directory. Nothing downstream can stage bytes this script
 // did not hash, and no rc receipt can be staged: the qualifying candidate is packed at the exact
-// release version (DEC-317 (a13) Q1 A), so the version is 1.0.0 with no prerelease.
+// release version (DEC-317 (a13) Q1 A): X.Y.Z with no prerelease, the version in package.json.
 //
 // The second binding, the signed attestation, is checked by `gh attestation verify` in the
 // workflow step that runs this script: the attestation must be signed by the workflow at S, for
@@ -25,17 +25,15 @@ import { candidateFilename } from "./candidate-receipt.mjs";
 import { bindCandidateManifest, readCandidateTarball } from "./candidate-tarball.mjs";
 import { isMain } from "./is-main.mjs";
 import { escapeCommand } from "./release-plan.mjs";
+import { VERSION_FORM, committedVersionProblems, isRc, isReleaseVersion } from "./release-version.mjs";
 
 /** The candidate producer: the file release.yml packs a candidate from (never a display name). */
 export const CANDIDATE_WORKFLOW_PATH = ".github/workflows/release.yml";
-/** The exact release version a qualifying candidate packs, and the only version release-from-candidate accepts. */
-export const QUALIFYING_VERSION = "1.0.0";
 const SHA = /^[0-9a-f]{40}$/;
 const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BRANCH = /^refs\/heads\/[^\s\x00-\x1f\x7f]+$/;
 const COUNT = /^[1-9][0-9]{0,17}$/;
 const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
-const VERSION = /^1\.0\.0(-rc\.[1-9][0-9]*)?$/;
 const NAME = "@opum-ai/core";
 const ATTESTATION_ID = /^[A-Za-z0-9._:-]{1,200}$/;
 /** The candidate's own run record (B1): the fields a swapped-in run could not match. */
@@ -67,9 +65,9 @@ export function candidateStagingProblems(receipt, { tarball, repository, runId, 
   if (!Number.isSafeInteger(receipt.rc) || receipt.rc < 1) problems.push(`the receipt's rc ${JSON.stringify(receipt.rc)} is not a positive integer (the candidate label N)`);
   if (!BRANCH.test(str(receipt.ref))) problems.push(`the receipt's ref ${JSON.stringify(receipt.ref)} is not a named branch ref (refs/heads/<name>)`);
   if (!SHA.test(str(sha))) problems.push(`the release's proven sha ${JSON.stringify(sha)} is not 40 lowercase hex characters`);
-  if (!VERSION.test(str(version))) problems.push(`the release version ${JSON.stringify(version)} is not 1.0.0 or 1.0.0-rc.N`);
-  else if (version !== QUALIFYING_VERSION)
-    problems.push(`the release version is ${JSON.stringify(version)}; a stored candidate stages its own bytes, and only the qualifying ${QUALIFYING_VERSION} candidate (no prerelease) is staged`);
+  if (!isReleaseVersion(version)) problems.push(`the release version ${JSON.stringify(version)} is not ${VERSION_FORM}`);
+  else if (isRc(version))
+    problems.push(`the release version is ${JSON.stringify(version)}; a stored candidate stages its own bytes, and only a qualifying X.Y.Z candidate (no prerelease) is staged`);
   const tarballs = receipt.tarballs;
   if (!Array.isArray(tarballs) || tarballs.length !== 1) {
     problems.push(`the receipt carries ${Array.isArray(tarballs) ? tarballs.length : 0} tarballs, expected exactly 1`);
@@ -146,13 +144,25 @@ export function candidateRunProblems(run, { repository, receipt } = {}) {
 }
 
 /**
- * `git merge-base --is-ancestor <sha> <ref>` over the checkout: the candidate's commit must be
- * reachable from main (or be main's head), so dev may keep moving after the candidate was packed
- * (DEC-317 (a13) Q2 A). `run` throws on a non-ancestor; tests inject it.
+ * DEC-317 (a47): the release run's head M must EQUAL the candidate's commit S. The tag names S and
+ * the provenance names M, and the packaged files are S's, so any difference refuses.
  */
-export function reachableProblems(sha, ref, run = (a, b) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { stdio: "ignore" }), label = "the candidate's SHA") {
-  if (typeof ref !== "string" || ref === "") return ["no reachability ref was given; the candidate's commit cannot be checked against main"];
-  if (!SHA.test(str(sha))) return [`the candidate's SHA ${JSON.stringify(sha)} is not 40 lowercase hex characters`];
+export function candidateShaProblems(candidateSha, stagingSha) {
+  if (!SHA.test(str(candidateSha))) return [`the candidate receipt's sha ${JSON.stringify(candidateSha)} is not 40 lowercase hex characters; it cannot be compared with the release commit`];
+  if (!SHA.test(str(stagingSha))) return [`the release commit ${JSON.stringify(stagingSha)} is not 40 lowercase hex characters; it cannot be compared with the candidate's commit`];
+  if (candidateSha !== stagingSha)
+    return [`S != M: the candidate was packed at ${candidateSha}, but this release run is at ${stagingSha}. Pack a new candidate from the release commit.`];
+  return [];
+}
+
+/**
+ * `git merge-base --is-ancestor <sha> <ref>` over the checkout: M, the staging head, must be
+ * reachable from a fresh read of main (or be its head). `run` throws on a non-ancestor; tests
+ * inject it.
+ */
+export function reachableProblems(sha, ref, run = (a, b) => spawnSync("git", ["merge-base", "--is-ancestor", a, b], { stdio: "ignore" })) {
+  if (typeof ref !== "string" || ref === "") return ["no reachability ref was given; M, the staging head, cannot be checked against main"];
+  if (!SHA.test(str(sha))) return [`M, the staging head, ${JSON.stringify(sha)} is not 40 lowercase hex characters`];
   let result;
   try {
     result = run(sha, ref);
@@ -162,7 +172,7 @@ export function reachableProblems(sha, ref, run = (a, b) => spawnSync("git", ["m
   // Fail closed (N4): an undefined or unreadable result proves nothing.
   if (result === undefined || result === null) return [`the reachability check for ${sha} against ${ref} returned no result; refusing`];
   const status = typeof result === "number" ? result : result.status;
-  if (status !== 0) return [`${label} ${sha} is not reachable from ${ref}; a release stages a candidate whose commit is in the release run's history (or is its head)`];
+  if (status !== 0) return [`M, the staging head, ${sha} is not reachable from ${ref}; a release is dispatched from main`];
   return [];
 }
 
@@ -171,10 +181,10 @@ function main(argv) {
     const at = argv.indexOf(`--${name}`);
     return at === -1 ? undefined : argv[at + 1];
   };
-  const known = new Set(["--receipt", "--run-json", "--tarball", "--repository", "--run-id", "--sha", "--version", "--reachable-from", "--head-reachable-from", "--out"]);
+  const known = new Set(["--receipt", "--run-json", "--tarball", "--repository", "--run-id", "--sha", "--version", "--head-reachable-from", "--manifest", "--out"]);
   const stray = argv.filter((arg, index) => !known.has(arg) && !known.has(argv[index - 1] ?? ""));
-  if (stray.length || argv.length !== 20 || ["receipt", "run-json", "tarball", "repository", "run-id", "sha", "version", "reachable-from", "head-reachable-from", "out"].some((name) => !flag(name))) {
-    console.error("usage: verify-candidate.mjs --receipt <file> --run-json <file> --tarball <file> --repository <owner/name> --run-id <digits> --sha <40-hex> --version <1.0.0> --reachable-from <the staging head M> --head-reachable-from <fresh origin/main> --out <dir>");
+  if (stray.length || argv.length !== 20 || ["receipt", "run-json", "tarball", "repository", "run-id", "sha", "version", "head-reachable-from", "manifest", "out"].some((name) => !flag(name))) {
+    console.error("usage: verify-candidate.mjs --receipt <file> --run-json <file> --tarball <file> --repository <owner/name> --run-id <digits> --sha <40-hex> --version <X.Y.Z> --head-reachable-from <fresh origin/main> --manifest <package.json> --out <dir>");
     return 2;
   }
   let receipt;
@@ -191,6 +201,13 @@ function main(argv) {
     console.error(`::error::${escapeCommand(`the candidate run record is unreadable: ${error instanceof Error ? error.message : error}`)}`);
     return 1;
   }
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(flag("manifest"), "utf8"));
+  } catch (error) {
+    console.error(`::error::${escapeCommand(`package.json is unreadable: ${error instanceof Error ? error.message : error}`)}`);
+    return 1;
+  }
   const tarball = flag("tarball");
   const sha = flag("sha");
   const problems = candidateStagingProblems(receipt, {
@@ -200,18 +217,15 @@ function main(argv) {
     sha,
     version: flag("version"),
   });
+  // A version that is no release version at all is already named above.
+  if (isReleaseVersion(flag("version"))) problems.push(...committedVersionProblems(flag("version"), manifest));
   problems.push(...candidateRunProblems(run, { repository: flag("repository"), receipt }));
-  // (i) S is inside the staging head M (what ships), and (ii) M is on a fresh read of main.
-  problems.push(...reachableProblems(receipt?.sha, flag("reachable-from")));
-  problems.push(...reachableProblems(sha, flag("head-reachable-from"), undefined, "M, the staging head,"));
+  // (i) M, the release commit, is S, and (ii) M is on a fresh read of main.
+  problems.push(...candidateShaProblems(receipt?.sha, sha));
+  problems.push(...reachableProblems(sha, flag("head-reachable-from")));
   if (problems.length) {
     for (const problem of problems) console.error(`::error::${escapeCommand(problem)}`);
     return 1;
-  }
-  if (receipt.sha !== sha) {
-    // The stored bytes are from S; the release run's own sha is M. They differ by design (Q2 A),
-    // so this is not a mismatch; what must hold is that S is in main's history, checked above.
-    console.log(`staging the candidate packed at ${receipt.sha} (release run at ${sha})`);
   }
   const out = flag("out");
   try {
