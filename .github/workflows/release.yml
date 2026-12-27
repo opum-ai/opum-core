@@ -21,8 +21,8 @@ name: Release
 #          uploads the tarball with its sha512 and exports the artifact id. With
 #          candidate_run_id set it does NOT pack: it downloads the candidate run's
 #          stored tarball and receipt, verifies the sha512, the attestation and
-#          the candidate commit's reachability from main, and stages those exact
-#          bytes (OCORE-43, DEC-317 (a13) Q2 A).
+#          that the candidate's commit IS the dispatched commit (DEC-317 (a47)),
+#          which is on main, and stages those exact bytes (OCORE-43).
 # plan:    checks out the proven SHA, re-proves it is the dispatched SHA, re-verifies
 #          the tarball by the producer's artifact id, runs the registry plan and the
 #          environment preflight, and outputs the validated values (no secret).
@@ -194,8 +194,8 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.proven_sha }}
           persist-credentials: false
-          # Full history: release-from-candidate proves the candidate's commit is
-          # reachable from main (git merge-base --is-ancestor), which a shallow clone cannot.
+          # Full history: release-from-candidate proves the dispatched commit is
+          # reachable from a fresh main (git merge-base --is-ancestor), which a shallow clone cannot.
           fetch-depth: 0
       - name: Check out the proven SHA, not a moved ref
         shell: bash
@@ -286,7 +286,6 @@ jobs:
             --run-id "$CANDIDATE_RUN_ID" \
             --sha "$PROVEN" \
             --version "$VERSION" \
-            --reachable-from "$PROVEN" \
             --head-reachable-from origin/main \
             --out release-out
       - name: Verify the stored bytes' signed attestation (signed by a run that ran at the candidate's SHA)

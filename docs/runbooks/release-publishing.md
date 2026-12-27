@@ -55,8 +55,9 @@ the **exact release version, `1.0.0`**, so its bytes are the bytes that ship; a
 signs a build-provenance attestation for the bytes it uploads, and its
 `candidate-receipt.json` records the ref, SHA, filename, sha512 and attestation
 id. **Release-from-candidate** (`mode: release` with `candidate_run_id`) then
-stages those stored bytes after checking the receipt, the attestation and the
-candidate commit's reachability from `main`; it does not re-pack.
+stages those stored bytes after checking the receipt, the attestation and that
+the candidate's commit is the commit the release run is dispatched at; it does
+not re-pack. Pack the candidate from the release commit (DEC-317 (a47)).
 
 The guards, the preflight and the finalize push authentication fail closed, and
 only a real runner proves them: the first staging run after launch is that
@@ -130,7 +131,8 @@ staged:
   branch ref, and exactly one `@opum-ai/core` tarball at version `1.0.0`;
 - the stored tarball's recomputed sha512 equals the receipt's integrity, and the
   candidate directory holds that tarball alone;
-- the candidate's commit is an ancestor of `main`, or `main`'s head;
+- the candidate's commit is the release run's own commit, and that commit is on
+  `main`;
 - `gh attestation verify` accepts the stored tarball's signed attestation, signed
   by this repository's `release.yml` at that commit and ref.
 
@@ -191,8 +193,8 @@ git ls-remote https://github.com/opum-ai/opum-core refs/tags/v<version>
 ```
 
 The version is on its intended dist-tag, and the tag resolves to the `tag_sha`
-the verify run printed: the candidate's own commit S for release-from-candidate,
-or the staging run's SHA otherwise. Record both on OCORE-7.
+the verify run printed: the staging run's SHA (for release-from-candidate this
+is also the candidate's commit). Record both on OCORE-7.
 
 ### 5. Promote
 
@@ -208,7 +210,7 @@ When an rc is accepted, repeat steps 1 to 4 with `version=1.0.0` and
 | publish: "the staged list is unreadable or already holds this version" | the version is already staged and unapproved, or the stage list cannot be read with the token in effect | if it is staged, approve or reject it on npmjs.com, because staging again is not a resume. Otherwise check that `NPM_STAGE_TOKEN` is the stage-only token for `@opum-ai/core`, then stop and report |
 | plan: "not the package job's bytes" | the downloaded tarball is not the producer's artifact | stop; report the run; do not repack by hand |
 | package: "release-out must hold exactly" the release tarball | the staged directory holds an extra or a missing file | stop; report the run. The artifact holds the tarball alone |
-| package: "the candidate's SHA … is not reachable from" | the candidate's own commit is not in the staging head's history, so the bytes were not built from what ships | stop; the candidate must be packed at a commit inside the staging head. Do not rewrite history to force it |
+| package: "S != M: the candidate was packed at" | the candidate's commit is not the commit the release run is at | stop; pack a new candidate from the release commit. Do not rewrite history to force it |
 | package: "M, the staging head, … is not reachable from origin/main" | the dispatched main commit is no longer on a fresh read of main | stop; the release must be dispatched from main's current head |
 | package: "the attestation's certificate does not name the candidate run" | the stored bytes' attestation was not signed by the declared candidate run and attempt | stop; report the run; do not repack by hand |
 | package: "is not the receipt's integrity" or "attestation verify" refuses | the stored bytes are not the candidate's, or their attestation is not this repository's `release.yml` at that commit | stop; report the run; do not repack by hand |

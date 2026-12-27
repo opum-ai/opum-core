@@ -6,7 +6,8 @@
 // run's commit M. A declaration trusted on the input alone would let a candidate-staged release be
 // tagged M by omitting it, so the staging run's OWN jobs payload is the witness: the package job's
 // stored-candidate step concluded success when a candidate was staged and skipped when one was not,
-// and that record does not expire. Both directions are refused when they disagree.
+// and that record does not expire. Both directions are refused when they disagree. A staged
+// candidate's S equals M (DEC-317 (a47)).
 //
 // Exit codes: 0 agreed (prints "declared" or "not-declared"), 1 refuse, 2 usage.
 import { readFileSync } from "node:fs";

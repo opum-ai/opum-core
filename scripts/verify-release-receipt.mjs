@@ -2,7 +2,8 @@
 // OCORE-43 (DEC-317 (a13) Q2 A): the post-approval half of release-from-candidate. The staging
 // run at M published the stored candidate's bytes, and npm's provenance documents that publish
 // run at M -- nothing here makes provenance name a SHA it did not run at. The TAG, though, belongs
-// at the candidate's own commit S, the commit the candidate run really ran at.
+// at the candidate's own commit S, the commit the candidate run really ran at. Staging refuses
+// unless S equals M (DEC-317 (a47)), so the two name one commit.
 //
 // This script reads the candidate receipt the staging run re-uploaded and proves S is the commit
 // for the bytes that were actually published: the receipt's integrity must equal the registry's

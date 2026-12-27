@@ -14,9 +14,9 @@ export function candidateRunProblems(
   run: unknown,
   input?: { repository?: unknown; receipt?: unknown },
 ): string[];
+export function candidateShaProblems(candidateSha: unknown, stagingSha: unknown): string[];
 export function reachableProblems(
   sha: unknown,
   ref: unknown,
   run?: (sha: string, ref: string) => unknown,
-  label?: string,
 ): string[];
