@@ -56,6 +56,7 @@ function deps(config: {
     listOnPath: () => [],
     detectPresence: () => null,
     commandVersion: () => null,
+    executableOnPath: () => false,
   };
 }
 

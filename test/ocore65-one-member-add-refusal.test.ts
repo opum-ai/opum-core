@@ -77,6 +77,7 @@ function fakeInstaller(
     listOnPath: () => [],
     detectPresence: () => null,
     commandVersion: () => null,
+    executableOnPath: () => false,
   };
 }
 
