@@ -33,9 +33,9 @@ afterAll(() => made.forEach((dir) => rmSync(dir, { recursive: true, force: true 
 
 const S = "a".repeat(40);
 const M = "b".repeat(40);
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 const NAME = "@opum-ai/core";
-const FILENAME = "opum-ai-core-1.0.1.tgz";
+const FILENAME = "opum-ai-core-1.0.2.tgz";
 
 /** A staged candidate directory: exactly the tarball, and a receipt whose integrity is its digest. */
 function staged(bytes: Buffer | string = candidateTarball({ name: NAME, version: VERSION })) {
@@ -74,10 +74,10 @@ test("a stored candidate packed at the release version is accepted; every other 
     ["a receipt for another repository", { repository: "opum-ai/opum-tasks" }, /belongs to/],
     ["a receipt from another workflow", { workflow: ".github/workflows/ci.yml" }, /was not packed by release\.yml/],
     ["a receipt for another run", { run_id: 999 }, /not the requested/],
-    ["a receipt from a tag", { ref: "refs/tags/v1.0.1" }, /named branch/],
+    ["a receipt from a tag", { ref: "refs/tags/v1.0.2" }, /named branch/],
     ["a receipt with an extra key", { extra: true }, /receipt keys/],
     ["a receipt with two tarballs", { tarballs: [{ name: NAME, version: VERSION, filename: FILENAME, integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "1" }, { name: NAME, version: VERSION, filename: FILENAME, integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "1" }] }, /expected exactly 1/],
-    ["an rc tarball version", { tarballs: [{ name: NAME, version: "1.0.1-rc.1", filename: "opum-ai-core-1.0.1-rc.1.tgz", integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "1" }] }, /not the release version/],
+    ["an rc tarball version", { tarballs: [{ name: NAME, version: "1.0.2-rc.1", filename: "opum-ai-core-1.0.2-rc.1.tgz", integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "1" }] }, /not the release version/],
     ["a missing attestation id", { tarballs: [{ name: NAME, version: VERSION, filename: FILENAME, integrity: "sha512-" + "A".repeat(86) + "==" }] }, /tarball entry keys/],
     ["a blank attestation id", { tarballs: [{ name: NAME, version: VERSION, filename: FILENAME, integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "" }] }, /attestation_id/],
   ];
@@ -100,7 +100,7 @@ test("the stored bytes must hash to the receipt's integrity, and the directory m
   expect(integrity.length).toBeGreaterThan(0);
   // An rc release version can never stage a stored candidate (Q1 A).
   const { receipt: rc, input } = staging();
-  expect(candidateStagingProblems(rc, { ...input, version: "1.0.1-rc.1" }).join("\n")).toMatch(/only a qualifying X\.Y\.Z candidate/);
+  expect(candidateStagingProblems(rc, { ...input, version: "1.0.2-rc.1" }).join("\n")).toMatch(/only a qualifying X\.Y\.Z candidate/);
 });
 
 test("the candidate's own run record must be this repository's release.yml at S, or every mismatch refuses", () => {
@@ -156,8 +156,8 @@ test("the release-side receipt binds S to the published bytes and refuses an rc 
   const { integrity } = staged();
   expect(releaseReceiptProblems(receipt({}, integrity), { spec: `@opum-ai/core@${VERSION}`, servedIntegrity: integrity, stagingSha: S })).toEqual([]);
   const bad: Array<[string, Record<string, unknown>, string, RegExp]> = [
-    ["an rc receipt", { tarballs: [{ name: NAME, version: "1.0.1-rc.1", filename: "opum-ai-core-1.0.1-rc.1.tgz", integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "1" }] }, `@opum-ai/core@${VERSION}`, /rc candidate can never qualify/],
-    ["an rc spec", {}, "@opum-ai/core@1.0.1-rc.1", /only a qualifying X\.Y\.Z candidate/],
+    ["an rc receipt", { tarballs: [{ name: NAME, version: "1.0.2-rc.1", filename: "opum-ai-core-1.0.2-rc.1.tgz", integrity: "sha512-" + "A".repeat(86) + "==", attestation_id: "1" }] }, `@opum-ai/core@${VERSION}`, /rc candidate can never qualify/],
+    ["an rc spec", {}, "@opum-ai/core@1.0.2-rc.1", /only a qualifying X\.Y\.Z candidate/],
     ["another repository", { repository: "opum-ai/opum-tasks" }, `@opum-ai/core@${VERSION}`, /belongs to/],
   ];
   for (const [label, change, spec, re] of bad) {
@@ -169,8 +169,8 @@ test("the release-side receipt binds S to the published bytes and refuses an rc 
 
 test("the registry read binds the receipt's integrity; a served mismatch or an unreadable registry refuses", async () => {
   const { integrity } = staged();
-  const versionUrl = "https://registry.npmjs.org/@opum-ai%2fcore/1.0.1";
-  const attestationUrl = "https://registry.npmjs.org/-/npm/v1/attestations/@opum-ai%2fcore@1.0.1";
+  const versionUrl = "https://registry.npmjs.org/@opum-ai%2fcore/1.0.2";
+  const attestationUrl = "https://registry.npmjs.org/-/npm/v1/attestations/@opum-ai%2fcore@1.0.2";
   const fetchJson = async (url: string) =>
     url === versionUrl
       ? { dist: { integrity, attestations: { url: attestationUrl } } }

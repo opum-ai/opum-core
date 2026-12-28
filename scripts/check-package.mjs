@@ -42,6 +42,8 @@ export const EXPECTED_FILES = Object.freeze([
   "dist/installer/package-manager.js",
   "dist/launcher/presence.d.ts",
   "dist/launcher/presence.js",
+  "dist/launcher/start-program.d.ts",
+  "dist/launcher/start-program.js",
   "dist/modules/known-modules.d.ts",
   "dist/modules/known-modules.js",
   "package.json",

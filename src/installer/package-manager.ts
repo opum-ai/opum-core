@@ -9,19 +9,18 @@
  * like a module command, never through `shell: true` (OCORE-6 windows
  * condition; the same fix as OCORE-5 condition (b)).
  */
-import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 
 import {
   findExecutable,
   LaunchRefusedError,
   planLaunch,
+  refusedCommand,
   type LaunchEnv,
   type LaunchPlan,
-  type PresenceEnv,
 } from "../launcher/presence.js";
+import { ownHome, startProgram, type LookupEnv } from "../launcher/start-program.js";
 
 /** Managers detection may return as usable (OCORE-74: npm and bun only). */
 export type UsableManager = "npm" | "bun";
@@ -70,7 +69,7 @@ export interface ManagerRunResult {
 }
 
 /** The environment the manager seam reads; injectable so tests stay hermetic. */
-export interface ManagerEnv extends PresenceEnv {
+export interface ManagerEnv extends LookupEnv {
   /** Core's own install directory, matched against each manager's global prefix. */
   readonly packageRoot: string;
   readonly comspec?: string | undefined;
@@ -127,8 +126,7 @@ function runPlan(
     if (!(error instanceof LaunchRefusedError)) throw error;
     return { status: 1, stdout: "", stderr: `opum: ${error.message}\n` };
   }
-  const result = spawnSync(plan.file, [...plan.argv], {
-    encoding: "utf8",
+  const result = startProgram(plan.file, plan.argv, {
     windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
     // A probe's time limit must hold for a command that ignores SIGTERM.
     ...(timeoutMs === undefined
@@ -138,7 +136,7 @@ function runPlan(
     // choose the registry through a cwd .npmrc/bunfig.toml (opum-doc's review
     // of #10). Detection and installs inherit the same pin.
     cwd: env.packageRoot,
-  });
+  }, env);
   return {
     status: result.status,
     stdout: result.stdout ?? "",
@@ -154,8 +152,10 @@ export function runManager(
   env: ManagerEnv,
 ): ManagerRunResult {
   const executable = managerExecutable(manager, env);
-  if (executable === null)
-    return { status: null, stdout: "", stderr: `opum: '${manager}' is not on PATH\n` };
+  if (executable === null) {
+    const reason = refusedCommand(manager, env) ?? `'${manager}' is not on PATH`;
+    return { status: null, stdout: "", stderr: `opum: ${reason}\n` };
+  }
   return runPlan(executable, args, env);
 }
 
@@ -220,7 +220,7 @@ function bunGlobalRoots(env: ManagerEnv, paths: typeof posix): string[] {
   if (globalDir) roots.push(paths.join(globalDir, "node_modules"));
   if (install) roots.push(paths.join(install, "install", "global", "node_modules"));
   roots.push(
-    paths.join(env.home ?? homedir(), ".bun", "install", "global", "node_modules"),
+    paths.join(env.home ?? ownHome(), ".bun", "install", "global", "node_modules"),
   );
   return roots;
 }
@@ -386,7 +386,9 @@ export function detectManager(env: ManagerEnv): ManagerDetection {
     return { ok: false, kind: layout, detail: packageRootReal };
 
   if (npmQuery === null || !npmQuery.onPath) {
-    return { ok: false, kind: "unreadable", detail: "npm is not on PATH" };
+    // The detail stands within a sentence, so without the text's last period.
+    const detail = refusedCommand("npm", env)?.slice(0, -1) ?? "npm is not on PATH";
+    return { ok: false, kind: "unreadable", detail };
   }
   const npmResult = npmQuery.result;
   if (npmResult === null || npmResult.status !== 0) {

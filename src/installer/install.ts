@@ -19,6 +19,7 @@ import { exitCodes } from "../contract/exit-codes.js";
 import {
   detectModulePresence,
   findExecutable,
+  findModuleCommand,
   listOpumCommandsOnPath,
   type DetectedCommand,
   type ResolvedCommand,
@@ -803,7 +804,7 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     listOnPath: () => listOpumCommandsOnPath(env),
     detectPresence: (id) => detectModulePresence(id, env),
     commandVersion: (command) => {
-      const executable = findExecutable(command, env);
+      const executable = findModuleCommand(command, env);
       if (executable === null) return null;
       const result = runExecutable(
         executable,

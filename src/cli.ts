@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
@@ -8,10 +7,12 @@ import {
   listOpumCommandsOnPath,
   LaunchRefusedError,
   planLaunch,
+  refusedCommand,
   resolveLauncherCommand,
   type DetectedCommand,
   type ResolvedCommand,
 } from "./launcher/presence.js";
+import { startFolderGone, startProgram } from "./launcher/start-program.js";
 import {
   addModule,
   listInstalled,
@@ -45,8 +46,11 @@ export interface LauncherDeps {
   detect(name: string): DetectedCommand | null;
   /** Every `opum-*` command on PATH. */
   list(): readonly ResolvedCommand[];
+  /** The text for an `opum-<name>` that is on PATH and may not start. */
+  refused?(name: string): string | null;
+  folderGone?(): boolean;
   /** Run the module, inheriting the standard streams; report how it ended. */
-  run(path: string, args: readonly string[]): {
+  run(path: string, args: readonly string[], ownModule?: boolean): {
     status: number | null;
     signal: NodeJS.Signals | null;
   };
@@ -79,16 +83,18 @@ const defaultDeps: LauncherDeps = {
   resolve: (name) => resolveLauncherCommand(name),
   detect: (name) => detectModulePresence(name),
   list: () => listOpumCommandsOnPath(),
-  run: (path, args) => {
+  refused: (name) => refusedCommand(`opum-${name}`),
+  folderGone: () => startFolderGone(),
+  run: (path, args, ownModule) => {
     // planLaunch resolves Windows `.cmd` shims to their JS entry (no cmd.exe),
     // uses cmd.exe for an unresolvable batch file only with arguments that mean
     // nothing to it (otherwise it throws), and passes a POSIX command or Windows
     // executable straight through. `shell` is never set (OCORE-5 (b)).
     const plan = planLaunch(path, args);
-    const result = spawnSync(plan.file, [...plan.argv], {
+    const result = startProgram(plan.file, plan.argv, {
       stdio: "inherit",
       windowsVerbatimArguments: plan.windowsVerbatimArguments ?? false,
-    });
+    }, {}, ownModule);
     return { status: result.status, signal: result.signal };
   },
   rethrowSignal: (signal) => rethrowSignal(signal),
@@ -138,6 +144,12 @@ export function main(
   installer: InstallerDeps = defaultInstallerDeps,
 ): number {
   const [command, ...rest] = argv;
+  if (!/^(--help|-h|--version|-v)$/.test(command ?? "") && deps.folderGone?.()) {
+    io.stderr.write(
+      "opum: The current folder no longer exists. Change to another folder and try again.\n",
+    );
+    return 1;
+  }
   switch (command) {
     case undefined:
       return listModules(io, deps);
@@ -179,13 +191,17 @@ function dispatch(
 ): number {
   const resolved = deps.resolve(name);
   if (!resolved) {
-    io.stderr.write(
-      `opum: no module '${name}' (looked for opum-${name} on PATH); run 'opum list' to see installed modules\n`,
-    );
+    const reason =
+      deps.refused?.(name) ??
+      `no module '${name}' (looked for opum-${name} on PATH); run 'opum list' to see installed modules`;
+    io.stderr.write(`opum: ${reason}\n`);
     return 1;
   }
   try {
-    const { status, signal } = deps.run(resolved.path, args);
+    const ownModule = KNOWN_MODULES.some(
+      (module) => module.command === resolved.command,
+    );
+    const { status, signal } = deps.run(resolved.path, args, ownModule);
     if (signal !== null) return deps.rethrowSignal(signal);
     return status ?? 1;
   } catch (error) {

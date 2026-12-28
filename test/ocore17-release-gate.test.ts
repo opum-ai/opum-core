@@ -134,7 +134,7 @@ test("the release copy drops private, sets the version, and the dev guard still 
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   expect(dev.private).toBe(true);
   expect(() => assertManifest(dev)).not.toThrow();
-  for (const version of ["1.0.1-rc.1", "1.0.1-rc.12", "1.0.1"]) {
+  for (const version of ["1.0.2-rc.1", "1.0.2-rc.12", "1.0.2"]) {
     const copy = prepareReleaseManifest(dev, version);
     expect(copy).not.toHaveProperty("private");
     expect(() => assertManifest(copy, { release: version })).not.toThrow();
@@ -145,12 +145,12 @@ test("the release copy drops private, sets the version, and the dev guard still 
 
 test("release mode refuses a private key and a wrong version, and the version grammar is closed", () => {
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const copy = prepareReleaseManifest(dev, "1.0.1-rc.1");
-  expect(() => assertManifest(copy, { release: "1.0.1-rc.1" })).not.toThrow();
-  expect(() => assertManifest({ ...copy, private: false }, { release: "1.0.1-rc.1" })).toThrow(/private/);
-  expect(() => assertManifest({ ...copy, private: true }, { release: "1.0.1-rc.1" })).toThrow(/private/);
-  expect(() => assertManifest(copy, { release: "1.0.1" })).toThrow(/version/);
-  for (const bad of ["1.0.2", "1.0.1-rc.0", "1.0.1-rc.01", "1.0.1-beta.1", "v1.0.1", "", "1.0.1 "])
+  const copy = prepareReleaseManifest(dev, "1.0.2-rc.1");
+  expect(() => assertManifest(copy, { release: "1.0.2-rc.1" })).not.toThrow();
+  expect(() => assertManifest({ ...copy, private: false }, { release: "1.0.2-rc.1" })).toThrow(/private/);
+  expect(() => assertManifest({ ...copy, private: true }, { release: "1.0.2-rc.1" })).toThrow(/private/);
+  expect(() => assertManifest(copy, { release: "1.0.2" })).toThrow(/version/);
+  for (const bad of ["1.0.3", "1.0.2-rc.0", "1.0.2-rc.01", "1.0.2-beta.1", "v1.0.2", "", "1.0.2 "])
     expect(() => prepareReleaseManifest(dev, bad), bad).toThrow();
 });
 
@@ -221,23 +221,23 @@ function runGuard(ref: string, version: string, mode = "release", n = "1") {
   });
 }
 
-test("candidate mode admits only a named branch ref, at 1.0.1 or a 1.0.1-rc.N plumbing version", () => {
-  for (const ref of ["refs/heads/release/1.0.1-rc.1", "refs/heads/feat/OCORE-40-pack", "refs/heads/main"])
-    expect(runGuard(ref, "1.0.1-rc.1", "candidate").status, ref).toBe(0);
-  for (const ref of ["refs/tags/v1.0.1-rc.1", "refs/tags/1.0.1-rc.1", "refs/pull/1/merge", "refs/heads", ""])
-    expect(runGuard(ref, "1.0.1-rc.1", "candidate").status, JSON.stringify(ref)).toBe(1);
-  // OCORE-43 (Q1 A): the qualifying candidate packs at exactly 1.0.1; an rc is plumbing.
-  expect(runGuard("refs/heads/x", "1.0.1", "candidate").status).toBe(0);
+test("candidate mode admits only a named branch ref, at 1.0.2 or a 1.0.2-rc.N plumbing version", () => {
+  for (const ref of ["refs/heads/release/1.0.2-rc.1", "refs/heads/feat/OCORE-40-pack", "refs/heads/main"])
+    expect(runGuard(ref, "1.0.2-rc.1", "candidate").status, ref).toBe(0);
+  for (const ref of ["refs/tags/v1.0.2-rc.1", "refs/tags/1.0.2-rc.1", "refs/pull/1/merge", "refs/heads", ""])
+    expect(runGuard(ref, "1.0.2-rc.1", "candidate").status, JSON.stringify(ref)).toBe(1);
+  // OCORE-43 (Q1 A): the qualifying candidate packs at exactly 1.0.2; an rc is plumbing.
+  expect(runGuard("refs/heads/x", "1.0.2", "candidate").status).toBe(0);
   // B2: a candidate dispatch carries its label N; without it the guard refuses.
-  expect(runGuard("refs/heads/x", "1.0.1", "candidate", "").status).toBe(1);
-  expect(runGuard("refs/heads/x", "1.0.1", "candidate", "0").status).toBe(1);
-  expect(runGuard("refs/heads/x", "1.0.1", "candidate", "x").status).toBe(1);
-  for (const version of ["1.0.1-rc.0", "1.0.1-rc.01", "1.0.01", ""])
+  expect(runGuard("refs/heads/x", "1.0.2", "candidate", "").status).toBe(1);
+  expect(runGuard("refs/heads/x", "1.0.2", "candidate", "0").status).toBe(1);
+  expect(runGuard("refs/heads/x", "1.0.2", "candidate", "x").status).toBe(1);
+  for (const version of ["1.0.2-rc.0", "1.0.2-rc.01", "1.0.02", ""])
     expect(runGuard("refs/heads/x", version, "candidate").status, version).toBe(1);
   // A mode outside the choice refuses, and release mode still admits only main.
-  expect(runGuard("refs/heads/main", "1.0.1", "pack-only").status).toBe(1);
+  expect(runGuard("refs/heads/main", "1.0.2", "pack-only").status).toBe(1);
   expect(runGuard("refs/heads/main", "", "release").status).toBe(1);
-  expect(runGuard("refs/heads/dev", "1.0.1-rc.1", "release").status).toBe(1);
+  expect(runGuard("refs/heads/dev", "1.0.2-rc.1", "release").status).toBe(1);
 });
 
 test("the workflow's version guard accepts good versions and refuses a newline-smuggled one", () => {
@@ -245,15 +245,15 @@ test("the workflow's version guard accepts good versions and refuses a newline-s
   // The bash literal is the same grammar as the manifest preparer's.
   const literal = /\[\[ \$VERSION =~ (\S+) \]\]/.exec(doc.jobs.gate.steps[0].run)?.[1];
   expect(literal).toBe(RELEASE_VERSION.source);
-  for (const good of ["1.0.1", "1.0.1-rc.1", "1.0.1-rc.12"])
+  for (const good of ["1.0.2", "1.0.2-rc.1", "1.0.2-rc.12"])
     expect(runGuard("refs/heads/main", good).status, good).toBe(0);
-  for (const bad of ["1.0.1\nx", "1.0.1\n", "1.0.1-rc.0", "1.0.1-rc.01", "x1.0.1", "1.0.01", ""])
+  for (const bad of ["1.0.2\nx", "1.0.2\n", "1.0.2-rc.0", "1.0.2-rc.01", "x1.0.2", "1.0.02", ""])
     expect(runGuard("refs/heads/main", bad).status, JSON.stringify(bad)).toBe(1);
-  expect(runGuard("refs/heads/dev", "1.0.1").status).toBe(1);
+  expect(runGuard("refs/heads/dev", "1.0.2").status).toBe(1);
 });
 
 test("an untrusted ref or version cannot start a second workflow command", () => {
-  const hostile = runGuard("refs/heads/x\n::error::forged %0A", "1.0.1");
+  const hostile = runGuard("refs/heads/x\n::error::forged %0A", "1.0.2");
   expect(hostile.status).toBe(1);
   const lines = hostile.stdout.split("\n").filter((line) => line !== "");
   expect(lines.length).toBe(1);

@@ -1,0 +1,290 @@
+/**
+ * Which programs may start, and the one place Core starts them.
+ *
+ * Nothing starts from the project: the nearest folder with `.git`, from the
+ * start folder upwards and below home, or else the start folder itself. Started
+ * in home, above it or in the root of a disk, only what lies directly in the
+ * start folder stays out. The `node_modules/.bin` of the start folder and of
+ * every folder above it stays out too. Every step on the way to a program
+ * counts, by its real path: linked folders, links and the files a command file
+ * names. Without a start folder nothing starts. An `opum` installed in the
+ * project may start our other packages installed there.
+ */
+import {
+  spawnSync,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+} from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join, parse, resolve, sep } from "node:path";
+
+import type { PresenceEnv } from "./presence.js";
+
+/** A lookup's environment, with what the rule reads; the defaults are the real ones. */
+export interface LookupEnv extends PresenceEnv {
+  /** The folder the program was started in. */
+  readonly startFolder?: string | undefined;
+  readonly home?: string | undefined;
+  /** The folder of the running package. */
+  readonly selfRoot?: string | undefined;
+}
+
+/** The program to start or, when no hit may start, the folder of the first hit. */
+export interface Lookup {
+  readonly path: string | null;
+  readonly refusedIn: string | null;
+}
+
+/** The files a command file names; relative names begin at the start folder. */
+export type NamedFiles = (file: string, startFolder: string) => readonly string[];
+
+/** Hands the PATH as `opum` received it on to our own modules; no lookup reads it. */
+const ORIGINAL_PATH = "OPUM_ORIGINAL_PATH";
+
+/** Links on one way, and files behind one command file, are followed this far. */
+const MOST_STEPS = 40;
+
+const WINDOWS = process.platform === "win32";
+const OWN_ROOT = join(__dirname, "..", "..");
+const STARTED_IN = currentFolder();
+
+function currentFolder(): string | undefined {
+  try {
+    return process.cwd();
+  } catch {
+    return undefined;
+  }
+}
+
+/** The home folder; the root of the disk for a user without one. */
+export function ownHome(): string {
+  try {
+    return homedir();
+  } catch {
+    return parse(OWN_ROOT).root;
+  }
+}
+
+function realPath(path: string): string | null {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return null;
+  }
+}
+
+function spelled(path: string): string {
+  return WINDOWS ? path.toLowerCase() : path;
+}
+
+function isInside(path: string, folder: string): boolean {
+  const outer = spelled(folder.endsWith(sep) ? folder : folder + sep);
+  return spelled(path + sep).startsWith(outer);
+}
+
+interface Rule {
+  readonly start: string;
+  /** Null when only what lies directly in the start folder stays out. */
+  readonly project: string | null;
+  /** The project and the `.bin` folders: everything in them stays out. */
+  readonly closed: readonly string[];
+}
+
+/** The rule for this start folder, or null when the folder is gone. */
+function startRule(env: LookupEnv): Rule | null {
+  const given = env.startFolder ?? STARTED_IN;
+  const start = given === undefined ? null : realPath(given);
+  if (start === null) return null;
+  const home = realPath(env.home ?? ownHome());
+  const reachesHome = (folder: string): boolean =>
+    home !== null && isInside(home, folder);
+
+  const closed: string[] = [];
+  let repository: string | null = null;
+  for (let folder = start; ; folder = dirname(folder)) {
+    const bin = realPath(join(folder, "node_modules", ".bin"));
+    if (bin !== null) closed.push(bin);
+    if (repository === null && existsSync(join(folder, ".git"))) repository = folder;
+    if (dirname(folder) === folder) break;
+  }
+
+  if (reachesHome(start) || dirname(start) === start)
+    return { start, project: null, closed };
+  const project = repository !== null && !reachesHome(repository) ? repository : start;
+  return { start, project, closed: [project, ...closed] };
+}
+
+/** True when the start folder can't be read or no longer exists. */
+export function startFolderGone(env: LookupEnv = {}): boolean {
+  return startRule(env) === null;
+}
+
+/** Judges each link on the way to a program or a PATH folder, and its end. */
+function allowed(path: string, rule: Rule, program: boolean): boolean {
+  const mayHold = (folder: string, last: boolean): boolean => {
+    const real = realPath(folder);
+    if (real === null || rule.closed.some((out) => isInside(real, out))) return false;
+    return !last || rule.project !== null || spelled(real) !== spelled(rule.start);
+  };
+  const separators = WINDOWS ? /[\\/]/ : "/";
+  let at = parse(path).root;
+  const rest = path.slice(at.length).split(separators);
+  for (let links = 0; rest.length > 0; ) {
+    const next = resolve(at, rest.shift() ?? "");
+    let target: string;
+    try {
+      if (!lstatSync(next).isSymbolicLink()) {
+        at = next;
+        continue;
+      }
+      target = readlinkSync(next);
+    } catch {
+      return false;
+    }
+    if (++links > MOST_STEPS || !mayHold(at, program && rest.length === 0)) return false;
+    const { root } = parse(target);
+    at = resolve(at, root);
+    rest.unshift(...target.slice(root.length).split(separators));
+  }
+  return mayHold(program ? dirname(at) : at, true);
+}
+
+/** Judges a file and all files that command files on the way name. */
+function mayStart(file: string, rule: Rule, namedIn: NamedFiles): boolean {
+  const steps = new Set([file]);
+  for (const step of steps) {
+    if (steps.size > MOST_STEPS || !allowed(step, rule, true)) return false;
+    for (const named of namedIn(step, rule.start)) steps.add(named);
+  }
+  return true;
+}
+
+export function mayStartFile(
+  file: string,
+  namedIn: NamedFiles,
+  env: LookupEnv,
+): boolean {
+  const rule = startRule(env);
+  return rule !== null && mayStart(file, rule, namedIn);
+}
+
+/** The absolute PATH folders; on Windows those with a drive or a share. */
+function absoluteFolders(env: LookupEnv): string[] {
+  const entries = (env.path ?? process.env.PATH ?? "").split(delimiter);
+  if (!WINDOWS) return entries.filter((entry) => entry.startsWith("/"));
+  return entries
+    .map((entry) => entry.replace(/^"(.*)"$/, "$1"))
+    .filter((entry) => /^([a-z]:[\\/]|[\\/]{2})/i.test(entry));
+}
+
+/** The PATH folders a program may come from. */
+export function allowedFolders(env: LookupEnv): string[] {
+  const rule = startRule(env);
+  if (rule === null) return [];
+  return absoluteFolders(env).filter((folder) => allowed(folder, rule, false));
+}
+
+/** Find the first of `names` on PATH that may start. */
+export function lookupFile(
+  names: readonly string[],
+  isProgram: (file: string) => boolean,
+  namedIn: NamedFiles,
+  env: LookupEnv,
+): Lookup {
+  const rule = startRule(env);
+  if (rule === null) return { path: null, refusedIn: null };
+  let refusedIn: string | null = null;
+  for (const folder of absoluteFolders(env))
+    for (const name of names) {
+      const file = join(folder, name);
+      if (!isProgram(file)) continue;
+      if (mayStart(file, rule, namedIn)) return { path: file, refusedIn: null };
+      refusedIn ??= dirname(file);
+    }
+  return { path: null, refusedIn };
+}
+
+/**
+ * The script of `@opum-ai/<name>` for `opum-<name>`, from a `node_modules`
+ * between the running package and the project it is installed in.
+ */
+export function partnerProgram(command: string, env: LookupEnv): string | null {
+  const id = /^opum-([a-z0-9][a-z0-9-]*)$/.exec(command)?.[1];
+  const project = startRule(env)?.project;
+  const self = realPath(env.selfRoot ?? OWN_ROOT);
+  if (id === undefined || !project || self === null) return null;
+  for (
+    let folder = dirname(self);
+    folder !== project && isInside(folder, project);
+    folder = dirname(folder)
+  ) {
+    if (basename(folder) !== "node_modules") continue;
+    const script = packageScript(folder, `@opum-ai/${id}`, command);
+    if (script !== null) return script;
+  }
+  return null;
+}
+
+function packageScript(modules: string, name: string, command: string): string | null {
+  try {
+    const root = realpathSync.native(join(modules, name));
+    const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+      name?: unknown;
+      bin?: Record<string, string>;
+    };
+    const bin = manifest.bin?.[command];
+    if (manifest.name !== name || bin === undefined) return null;
+    const script = realpathSync.native(join(root, bin));
+    return isInside(script, root) ? script : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The environment of a started program: PATH holds only allowed folders. Our
+ * own modules also get the PATH as received, which keeps the user's PATH for
+ * hooks.
+ */
+export function childEnvironment(
+  env: LookupEnv,
+  ownModule: boolean,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = { ...base };
+  const names = Object.keys(base).filter(
+    (key) => (WINDOWS ? key.toUpperCase() : key) === "PATH",
+  );
+  const received = names[0] === undefined ? undefined : base[names[0]];
+  for (const key of [...names, ORIGINAL_PATH]) delete result[key];
+  if (received !== undefined)
+    result.PATH = allowedFolders({ ...env, path: received }).join(delimiter);
+  // An empty one counts as not set.
+  const original = base[ORIGINAL_PATH] || received;
+  if (ownModule && original !== undefined) result[ORIGINAL_PATH] = original;
+  // cmd.exe then finds a bare name on PATH only.
+  if (WINDOWS) result.NoDefaultCurrentDirectoryInExePath = "1";
+  return result;
+}
+
+/** The only start of a program in Core. `file` comes from a lookup or a launch plan. */
+export function startProgram(
+  file: string,
+  argv: readonly string[],
+  options: Omit<SpawnSyncOptionsWithStringEncoding, "env" | "encoding">,
+  env: LookupEnv,
+  ownModule = false,
+): SpawnSyncReturns<string> {
+  return spawnSync(file, [...argv], {
+    ...options,
+    encoding: "utf8",
+    env: childEnvironment(env, ownModule),
+  });
+}

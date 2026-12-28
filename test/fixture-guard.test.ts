@@ -4,9 +4,9 @@ import { linkSync, mkdtempSync, promises as fsPromises, realpathSync, rmSync, sy
 import * as fsNamespace from "node:fs";
 import { link as promisesLink, symlink as promisesSymlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
-import { assertHostRuntime } from "./fixture-guard";
+import { assertHostRuntime, folderSpellings, insideFixtureRoots } from "./fixture-guard";
 
 /**
  * Fleet rule (ODOC-692): a fixture may not link to a host binary, because a write through the link
@@ -65,6 +65,18 @@ test("the guard is reached through every import style the suites use: named, nam
   await fsPromises.symlink(target, join(dir, "p-ok"));
   await promisesSymlink(target, join(dir, "fp-ok"));
   await promisesLink(target, join(dir, "fp-hard-ok"));
+});
+
+test("the temporary folder counts in both spellings, and a target outside it is still refused", () => {
+  const short = resolve("/opum-fake/RUNNER~1/Temp");
+  const long = resolve("/opum-fake/runneradmin/Temp");
+  const spellings = folderSpellings("any", () => short, () => long);
+  for (const root of [short, long]) {
+    expect(insideFixtureRoots(root, spellings), root).toBe(true);
+    expect(insideFixtureRoots(join(root, "cli.js"), spellings), root).toBe(true);
+    expect(insideFixtureRoots(`${root}-sibling`, spellings), root).toBe(false);
+  }
+  expect(insideFixtureRoots(resolve("/opum-fake/elsewhere/cli.js"), spellings)).toBe(false);
 });
 
 test("the host-runtime tripwire names a stub-sized binary and an absent one", () => {

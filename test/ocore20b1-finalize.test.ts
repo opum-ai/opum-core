@@ -120,7 +120,7 @@ test("the token reaches only the push, masked and scoped to that one command, ne
 // --- run the real step text against real git remotes ---------------------------------------
 const CHECK_RUN: string = finalize.steps[1].run;
 const TAG_RUN: string = finalize.steps[2].run;
-const VERSION = "1.0.1-rc.1";
+const VERSION = "1.0.2-rc.1";
 
 function git(cwd: string, ...args: string[]) {
   const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" } });
@@ -196,7 +196,7 @@ test("the tag step creates the tag at the proven SHA and asserts the remote tag 
 
   // red: a malformed version is refused before any tag exists.
   const k = fixture();
-  for (const version of ["1.0.1\nx", "1.0.01", "", "1.0.1-rc.0"]) {
+  for (const version of ["1.0.2\nx", "1.0.02", "", "1.0.2-rc.0"]) {
     const bad = runStep(TAG_RUN, k.work, { PROVEN: k.c1, VERSION: version });
     expect(bad.status, JSON.stringify(version)).not.toBe(0);
   }
