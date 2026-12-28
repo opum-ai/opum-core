@@ -125,8 +125,8 @@ jobs:
             exit 1
           fi
         shell: bash
-      - name: launcher dispatch, stdio and exit passthrough (this OS)
-        run: bun test test/launcher-dispatch.test.ts
+      - name: launcher dispatch, stdio, exit passthrough and program lookup (this OS)
+        run: bun test ./test/launcher-dispatch.test.ts ./test/program-lookup.test.ts
         shell: bash
         env:
           OPUM_LAUNCHER_INTEGRATION: "1"

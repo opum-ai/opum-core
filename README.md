@@ -74,7 +74,9 @@ answer in the same form:
   value it is handed.
 - **Presence detection** — `findExecutable`,
   `detectModulePresence`, `PresenceEnv`, `DetectedCommand`: a `PATH` lookup only,
-  new command first then the legacy alias, never a version comparison.
+  new command first then the legacy alias, never a version comparison. Folders
+  of the project are left out; when Core itself is installed in the project,
+  `detectModulePresence` also finds Opum's own packages installed beside it.
 
 **Semver promise: additive-only.** Within 1.x, Core only adds:
 new fields in `data`, new `kind` values, new `error_type` values, new top-level

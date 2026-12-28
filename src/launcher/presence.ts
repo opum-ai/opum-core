@@ -21,16 +21,24 @@ import {
 } from "node:fs";
 import {
   basename,
-  delimiter,
   dirname,
   isAbsolute,
   join,
   relative,
+  resolve,
   sep,
   win32,
 } from "node:path";
 
 import { KNOWN_MODULES } from "../modules/known-modules.js";
+import {
+  allowedFolders,
+  lookupFile,
+  mayStartFile,
+  partnerProgram,
+  type Lookup,
+  type LookupEnv,
+} from "./start-program.js";
 
 /** The environment a lookup reads; injectable so tests never touch the real one. */
 export interface PresenceEnv {
@@ -54,11 +62,6 @@ const DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD";
 
 function isWindows(env: PresenceEnv): boolean {
   return (env.platform ?? process.platform) === "win32";
-}
-
-function pathDirectories(env: PresenceEnv): string[] {
-  const raw = env.path ?? process.env.PATH ?? "";
-  return raw.split(delimiter).filter((dir) => dir.length > 0);
 }
 
 /** Windows' PATHEXT extensions, in their order. */
@@ -101,17 +104,58 @@ function isExecutableFile(candidate: string, windows: boolean): boolean {
   }
 }
 
+/**
+ * The files a command file names: absolute, relative, or with `%~dp0`, `%dp0%`
+ * or `%cd%`. A plain word and a name with another variable are not read.
+ */
+function namedFiles(file: string, startFolder: string): readonly string[] {
+  if (!/\.(?:cmd|bat)$/i.test(file)) return [];
+  const entry = resolveShimEntry(file);
+  const found = entry === null ? [] : [entry];
+  let body = "";
+  try {
+    body = readFileSync(file, "utf8");
+  } catch {
+    // The file itself decides.
+  }
+  for (const [word] of body.matchAll(/(?:"[^"\r\n]*"|[^\s"&|()<>,;=])+/g)) {
+    const plain = word.replace(/"/g, "").replace(/^@?(?:\w+=)?/, "");
+    const name = plain.replace(/^%cd%/i, ".");
+    const below = name.replace(/^%(?:~dp0|dp0%)[\\/]*/i, "");
+    if (below.includes("%") || !/[.\\/]/.test(name)) continue;
+    const from = below === name ? startFolder : dirname(file);
+    const path = resolve(from, below.split("\\").join(sep));
+    for (const extension of ["", ".exe", ".cmd", ".bat", ".js"])
+      if (isFile(path + extension)) found.push(path + extension);
+  }
+  return found;
+}
+
+function lookupCommand(command: string, env: LookupEnv): Lookup {
+  const names = commandSuffixes(command, env).map((ext) => command + ext);
+  const windows = isWindows(env);
+  return lookupFile(names, (file) => isExecutableFile(file, windows), namedFiles, env);
+}
+
 /** Find one command on PATH without running it. `null` when it is not there. */
 export function findExecutable(command: string, env: PresenceEnv = {}): string | null {
-  const windows = isWindows(env);
-  const suffixes = commandSuffixes(command, env);
-  for (const dir of pathDirectories(env)) {
-    for (const ext of suffixes) {
-      const candidate = join(dir, command + ext);
-      if (isExecutableFile(candidate, windows)) return candidate;
-    }
-  }
-  return null;
+  return lookupCommand(command, env).path;
+}
+
+/** The text for a command that is on PATH and may not start, or null. */
+export function refusedCommand(command: string, env: LookupEnv = {}): string | null {
+  const { refusedIn } = lookupCommand(command, env);
+  if (refusedIn === null) return null;
+  const known = KNOWN_MODULES.find((module) => module.command === command);
+  const next = known
+    ? `install it globally with npm install -g ${known.packageName}, or run it with npx ${known.packageName}.`
+    : `install ${command} globally.`;
+  return `${command} was found only in ${refusedIn}, and Opum doesn't start programs from there; ${next}`;
+}
+
+/** {@link findExecutable}, after the partner package of a project install. */
+export function findModuleCommand(command: string, env: LookupEnv = {}): string | null {
+  return partnerProgram(command, env) ?? findExecutable(command, env);
 }
 
 /**
@@ -121,11 +165,11 @@ export function findExecutable(command: string, env: PresenceEnv = {}): string |
  */
 export function resolveLauncherCommand(
   name: string,
-  env: PresenceEnv = {},
+  env: LookupEnv = {},
 ): ResolvedCommand | null {
   const known = KNOWN_MODULES.find((module) => module.id === name);
   const command = known ? known.command : `opum-${name}`;
-  const path = findExecutable(command, env);
+  const path = findModuleCommand(command, env);
   return path ? { command, path } : null;
 }
 
@@ -147,7 +191,7 @@ export function detectModulePresence(
     ? [primary, known.legacyCommand]
     : [primary];
   for (const command of candidates) {
-    const path = findExecutable(command, env);
+    const path = findModuleCommand(command, env);
     if (path) return { command, path, legacy: command !== primary };
   }
   return null;
@@ -160,7 +204,7 @@ export function listOpumCommandsOnPath(
   const windows = isWindows(env);
   const extensions = windows ? windowsExtensions(env) : [];
   const byCommand = new Map<string, string>();
-  for (const dir of pathDirectories(env)) {
+  for (const dir of allowedFolders(env)) {
     let entries: string[];
     try {
       entries = readdirSync(dir);
@@ -172,7 +216,8 @@ export function listOpumCommandsOnPath(
       if (command === null || !command.startsWith("opum-") || byCommand.has(command))
         continue;
       const candidate = join(dir, entry);
-      if (isExecutableFile(candidate, windows)) byCommand.set(command, candidate);
+      if (!isExecutableFile(candidate, windows)) continue;
+      if (mayStartFile(candidate, namedFiles, env)) byCommand.set(command, candidate);
     }
   }
   return [...byCommand.entries()]
@@ -389,6 +434,9 @@ export function planLaunch(
   env: LaunchEnv = {},
 ): LaunchPlan {
   const passthrough = { file: commandPath, argv: [...args] } as const;
+  // A package's own script, as a project install hands it over.
+  if (/\.[cm]?js$/i.test(commandPath))
+    return { file: env.execPath ?? process.execPath, argv: [commandPath, ...args] };
   if (!isWindows(env)) return passthrough;
   if (!/\.(?:cmd|bat)$/i.test(commandPath)) return passthrough;
 
