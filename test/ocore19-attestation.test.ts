@@ -225,7 +225,7 @@ test("a checker that cannot refuse cannot go green: a neutered check fails the n
 test("a bad proven SHA or release spec is a usage refusal (2), and the release set is exactly @opum-ai/core", async () => {
   for (const provenSha of [undefined, "", "abc", `${PROVEN}\n`, PROVEN.toUpperCase()])
     expect((await verify({ releaseSpec: SPEC, provenSha, fetchJson: registry().fetchJson })).code, String(provenSha)).toBe(2);
-  for (const releaseSpec of [undefined, "", CONTROL.spec, "@opum-ai/core@1.0.01", "@opum-ai/core", "@opum-ai/core@1.0.0\n::error::x", "@opum-ai/quest@1.0.0"])
+  for (const releaseSpec of [undefined, "", CONTROL.spec, "@opum-ai/core@1.0.02", "@opum-ai/core", "@opum-ai/core@1.0.0\n::error::x", "@opum-ai/quest@1.0.0"])
     expect((await verify({ releaseSpec, provenSha: PROVEN, fetchJson: registry().fetchJson })).code, String(releaseSpec)).toBe(2);
 });
 

@@ -125,8 +125,8 @@ test("a display name, another repository, a nested path or a missing ref suffix 
 
 test("the receipt carries the file path, and the candidate step reads github.workflow_ref", () => {
   const dir = tmp();
-  const file = join(dir, "opum-ai-core-1.0.1-rc.1.tgz");
-  writeFileSync(file, candidateTarball({ name: "@opum-ai/core", version: "1.0.1-rc.1" }));
+  const file = join(dir, "opum-ai-core-1.0.2-rc.1.tgz");
+  writeFileSync(file, candidateTarball({ name: "@opum-ai/core", version: "1.0.2-rc.1" }));
   const receipt = buildCandidateReceipt({
     repository: REPO,
     workflowRef: REAL_REF,
@@ -135,7 +135,7 @@ test("the receipt carries the file path, and the candidate step reads github.wor
     ref: "refs/heads/dev",
     sha: "a".repeat(40),
     name: "@opum-ai/core",
-    version: "1.0.1-rc.1",
+    version: "1.0.2-rc.1",
     tarball: file,
     integrity: sha512Integrity(readFileSync(file)),
     attestationId: "12345",
@@ -152,7 +152,7 @@ test("the receipt carries the file path, and the candidate step reads github.wor
       ref: "refs/heads/dev",
       sha: "a".repeat(40),
       name: "@opum-ai/core",
-      version: "1.0.1-rc.1",
+      version: "1.0.2-rc.1",
       tarball: file,
       integrity: sha512Integrity(readFileSync(file)),
       attestationId: "12345",

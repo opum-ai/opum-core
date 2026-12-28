@@ -104,13 +104,13 @@ function refusal(env: Record<string, string>) {
 }
 
 test("the first step refuses a ref but main, a malformed run id and a malformed version, and passes good values", () => {
-  const good = { REF: "refs/heads/main", RUN_ID: "123456789", VERSION: "1.0.1-rc.1", CANDIDATE_RUN_ID: "" };
+  const good = { REF: "refs/heads/main", RUN_ID: "123456789", VERSION: "1.0.2-rc.1", CANDIDATE_RUN_ID: "" };
   expect(refusal(good).status).toBe(0);
-  expect(refusal({ ...good, VERSION: "1.0.1" }).status).toBe(0);
+  expect(refusal({ ...good, VERSION: "1.0.2" }).status).toBe(0);
   for (const bad of [
     { REF: "refs/heads/dev" }, { REF: "refs/tags/v1" }, { REF: "" },
     { RUN_ID: "" }, { RUN_ID: "0" }, { RUN_ID: "012" }, { RUN_ID: "12a" }, { RUN_ID: "1\n2" }, { RUN_ID: "9".repeat(19) },
-    { VERSION: "" }, { VERSION: "1.0.1\nx" }, { VERSION: "1.0.1-rc.0" }, { VERSION: "1.0.01" },
+    { VERSION: "" }, { VERSION: "1.0.2\nx" }, { VERSION: "1.0.2-rc.0" }, { VERSION: "1.0.02" },
     { CANDIDATE_RUN_ID: "0" }, { CANDIDATE_RUN_ID: "12a" },
   ])
     expect(refusal({ ...good, ...bad }).status, JSON.stringify(bad)).toBe(1);
@@ -205,10 +205,10 @@ test("release.yml prints the exact dispatch after staging, from a non-credential
   const summary = join(dir, "summary.md");
   const out = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", next.steps[0].run], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.1-rc.1", GITHUB_STEP_SUMMARY: summary },
+    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.2-rc.1", GITHUB_STEP_SUMMARY: summary },
   });
   expect(out.status).toBe(0);
-  const command = "gh workflow run release-verify.yml --ref main -f run_id=4242 -f version=1.0.1-rc.1";
+  const command = "gh workflow run release-verify.yml --ref main -f run_id=4242 -f version=1.0.2-rc.1";
   expect(out.stdout).toContain(command);
   expect(readFileSync(summary, "utf8")).toContain(command);
   // The printed command names the inputs the workflow declares, and nothing else.
@@ -216,7 +216,7 @@ test("release.yml prints the exact dispatch after staging, from a non-credential
   // A release staged from a stored candidate prints the declaration, so verify tags the candidate's commit.
   const withCandidate = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", next.steps[0].run], {
     encoding: "utf8",
-    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.1", CANDIDATE_RUN_ID: "777", GITHUB_STEP_SUMMARY: join(tmp(), "summary.md") },
+    env: { PATH: process.env.PATH ?? "", RUN_ID: "4242", VERSION: "1.0.2", CANDIDATE_RUN_ID: "777", GITHUB_STEP_SUMMARY: join(tmp(), "summary.md") },
   });
   expect(withCandidate.stdout).toContain("-f candidate_run_id=777");
   // A secret in that job is refused by the release scanner.

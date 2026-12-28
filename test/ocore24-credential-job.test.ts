@@ -500,7 +500,7 @@ function runner(run: string, { env = {}, before = () => {}, npmrc = SETUP_NODE_N
       RUNNER_TEMP: temp,
       RUNNER_TOOL_CACHE: cache,
       NPM_CONFIG_USERCONFIG: join(temp, ".npmrc"),
-      VERSION: "1.0.1-rc.1",
+      VERSION: "1.0.2-rc.1",
       TAG: "release-candidate",
       NODE_AUTH_TOKEN: "npm_dummyStageToken0123456789",
       ACTIONS_ID_TOKEN_REQUEST_URL: "https://actions.example/token",
@@ -615,14 +615,14 @@ test("the stage step: npm gets the exact provenance allowlist and the pinned arg
       installToolchain(ctx.temp, ctx.bin, ftg);
       if (tamperTree) writeFileSync(join(ctx.bin, "..", "lib", "node_modules", "npm", "EXTRA.js"), "x");
       mkdirSync(join(ctx.cwd, "dl"), { recursive: true });
-      writeFileSync(join(ctx.cwd, "dl/opum-ai-core-1.0.1-rc.1.tgz"), body);
+      writeFileSync(join(ctx.cwd, "dl/opum-ai-core-1.0.2-rc.1.tgz"), body);
     },
   });
   const green = runner(stageRun, withTar());
   expect(green.result.status, out(green)).toBe(0);
   const publishes = stageCalls(green, "publish");
   expect(publishes.length).toBe(1);
-  expect(publishes[0]!.args).toEqual(["stage", "publish", "./dl/opum-ai-core-1.0.1-rc.1.tgz", "--provenance", "--access", "public", "--ignore-scripts", "--tag", "release-candidate", ...REG.split(" ")]);
+  expect(publishes[0]!.args).toEqual(["stage", "publish", "./dl/opum-ai-core-1.0.2-rc.1.tgz", "--provenance", "--access", "public", "--ignore-scripts", "--tag", "release-candidate", ...REG.split(" ")]);
   expect(names(publishes[0]!.env)).toEqual(["HOME", "NODE_AUTH_TOKEN", "NPM_CONFIG_USERCONFIG", "PATH", ...OIDC_NAMES].sort());
   for (const name of Object.keys(hostile)) expect(publishes[0]!.env[name], name).toBeUndefined();
   // B2: the toolchain tree must still be the verified npm contents (a stray file refuses before publish)
@@ -728,7 +728,7 @@ test("BN2: the toolchain proof precedes every $npm in the TOKEN and NODETAR step
         installToolchain(temp, bin, npmTgz);
         if (tamper) writeFileSync(join(bin, "..", "lib", "node_modules", "npm", "EXTRA.js"), "x", { flag: "wx" });
         mkdirSync(join(cwd, "dl"), { recursive: true });
-        writeFileSync(join(cwd, "dl/opum-ai-core-1.0.1-rc.1.tgz"), bytes);
+        writeFileSync(join(cwd, "dl/opum-ai-core-1.0.2-rc.1.tgz"), bytes);
       },
     });
   const nodeGreen = realRun(withNodePin(NODETAR_RUN));
@@ -813,7 +813,7 @@ test("the node-tar step loads only from the proven npm root when the toolcache b
       }
       writeFileSync(join(decoy, "package.json"), '{"name":"decoy"}');
       mkdirSync(join(cwd, "dl"), { recursive: true });
-      writeFileSync(join(cwd, "dl/opum-ai-core-1.0.1-rc.1.tgz"), bytes);
+      writeFileSync(join(cwd, "dl/opum-ai-core-1.0.2-rc.1.tgz"), bytes);
     },
   });
   expect(physical.result.status, out(physical)).toBe(0);
@@ -900,11 +900,11 @@ test("BN1: TOOLCHAIN_PROOF is green on a real npm install and refuses an altered
 
 test("the skip-check: a clean list proceeds; a staged version, an unreadable list, a non-array and a malformed entry refuse (inline jq, no repository code)", () => {
   const list = (body: string, extra: Setup = {}) => runner(TOKEN_STEP, { ...extra, before: (ctx) => { writeFileSync(join(ctx.fixture, "staged.json"), body, { flag: "wx" }); extra.before?.(ctx); } });
-  for (const ok of ["[]", '[{"version":"1.0.1-rc.2"}]', '[{"version":"0.9.0","x":1},{"version":"1.0.1"}]']) {
+  for (const ok of ["[]", '[{"version":"1.0.2-rc.2"}]', '[{"version":"0.9.0","x":1},{"version":"1.0.2"}]']) {
     const r = list(ok);
     expect(r.result.status, ok + out(r)).toBe(0);
   }
-  for (const bad of ['[{"version":"1.0.1-rc.1"}]', '[{"version":"1.0.1"},{"version":"1.0.1-rc.1"}]', "not json", "", '{"version":"1.0.1-rc.2"}', "null", '[{"name":"x"}]', '[{"version":5}]', '["1.0.1-rc.1"]', '[null]']) {
+  for (const bad of ['[{"version":"1.0.2-rc.1"}]', '[{"version":"1.0.2"},{"version":"1.0.2-rc.1"}]', "not json", "", '{"version":"1.0.2-rc.2"}', "null", '[{"name":"x"}]', '[{"version":5}]', '["1.0.2-rc.1"]', '[null]']) {
     const r = list(bad);
     expect(r.result.status, `${bad}: ${out(r)}`).toBe(1);
     expect(r.result.stdout, bad).toContain("::error::");
@@ -923,12 +923,12 @@ test("the skip-check: a clean list proceeds; a staged version, an unreadable lis
 });
 
 test("the received values are re-checked inline: good values pass; empty, malformed, newline-smuggled and mismatched ones refuse", () => {
-  const good = { VERSION: "1.0.1-rc.1", TAG: "release-candidate", SHA512, PLAN_SHA512: SHA512, ARTIFACT_ID: "123456789" };
+  const good = { VERSION: "1.0.2-rc.1", TAG: "release-candidate", SHA512, PLAN_SHA512: SHA512, ARTIFACT_ID: "123456789" };
   const run = (env: Record<string, string>) => spawnSync("bash", [...BASH, INPUTS_RUN], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", ...env } });
   expect(run(good).status).toBe(0);
-  expect(run({ ...good, VERSION: "1.0.1", TAG: "latest" }).status).toBe(0);
+  expect(run({ ...good, VERSION: "1.0.2", TAG: "latest" }).status).toBe(0);
   for (const bad of [
-    { VERSION: "" }, { VERSION: "1.0.1\nx" }, { VERSION: "1.0.1-rc.0" }, { VERSION: "1.0.01" },
+    { VERSION: "" }, { VERSION: "1.0.2\nx" }, { VERSION: "1.0.2-rc.0" }, { VERSION: "1.0.02" },
     { TAG: "" }, { TAG: "stable" }, { TAG: "latest\nx" },
     { SHA512: "" }, { SHA512: "sha512-x" }, { SHA512: `${SHA512}\nx`, PLAN_SHA512: `${SHA512}\nx` },
     { PLAN_SHA512: "" }, { PLAN_SHA512: `sha512-${"B".repeat(86)}==` },
@@ -944,7 +944,7 @@ test("the received values are re-checked inline: good values pass; empty, malfor
 
 // --- the digest check, inline ---------------------------------------------------------------------
 const sha512Of = (bytes: Buffer | string) => `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
-function makeDl(dir: string, { version = "1.0.1-rc.1", manifest, name }: { version?: string; manifest?: Record<string, unknown>; name?: string } = {}) {
+function makeDl(dir: string, { version = "1.0.2-rc.1", manifest, name }: { version?: string; manifest?: Record<string, unknown>; name?: string } = {}) {
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   mkdirSync(join(dir, "pkg", "package"), { recursive: true });
   writeFileSync(join(dir, "pkg", "package", "package.json"), JSON.stringify(manifest ?? prepareReleaseManifest(dev, version)));
@@ -955,7 +955,7 @@ function makeDl(dir: string, { version = "1.0.1-rc.1", manifest, name }: { versi
 }
 
 test("the credential job's digest check accepts the producer's bytes and refuses changed bytes, a second tgz and a wrong name", () => {
-  const run = (dir: string, sha512: string) => spawnSync("bash", [...BASH, VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.1-rc.1", SHA512: sha512 } });
+  const run = (dir: string, sha512: string) => spawnSync("bash", [...BASH, VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.2-rc.1", SHA512: sha512 } });
   const good = tmp();
   expect(run(good, makeDl(good).sha512).status).toBe(0);
   const changed = tmp();
@@ -1000,14 +1000,14 @@ test("the plan job's verify step re-verifies the bytes and the manifest, and out
   const run = (dir: string, sha512: string, extra: Record<string, string> = {}) => {
     const output = join(dir, "github-output");
     writeFileSync(output, "");
-    const r = spawnSync("bash", [...BASH, PLAN_VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.1-rc.1", TAG: "release-candidate", PROVEN: SHA, SHA512: sha512, GITHUB_OUTPUT: output, ...extra } });
+    const r = spawnSync("bash", [...BASH, PLAN_VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.2-rc.1", TAG: "release-candidate", PROVEN: SHA, SHA512: sha512, GITHUB_OUTPUT: output, ...extra } });
     return { r, output: readFileSync(output, "utf8") };
   };
   const good = work();
   const built = makeDl(good);
   const ok = run(good, built.sha512);
   expect(ok.r.status, ok.r.stdout + ok.r.stderr).toBe(0);
-  expect(ok.output).toBe(`version=1.0.1-rc.1\ntag=release-candidate\nsha512=${built.sha512}\n`);
+  expect(ok.output).toBe(`version=1.0.2-rc.1\ntag=release-candidate\nsha512=${built.sha512}\n`);
   const changed = work();
   makeDl(changed);
   const bad = run(changed, sha512Of("other bytes"));
@@ -1021,7 +1021,7 @@ test("the plan job's verify step re-verifies the bytes and the manifest, and out
   const priv = work();
   expect(run(priv, makeDl(priv, { manifest: dev }).sha512).r.status).toBe(1); // still private: fails release mode
   const wrongVersion = work();
-  expect(run(wrongVersion, makeDl(wrongVersion, { manifest: prepareReleaseManifest(dev, "1.0.1") }).sha512).r.status).toBe(1);
+  expect(run(wrongVersion, makeDl(wrongVersion, { manifest: prepareReleaseManifest(dev, "1.0.2") }).sha512).r.status).toBe(1);
   const badTag = work();
   expect(run(badTag, makeDl(badTag).sha512, { TAG: "stable" }).r.status).toBe(1);
   const badProven = work();
@@ -1047,7 +1047,7 @@ function rawTarball(dir: string, { manifest, extra = {}, entries = ["package"], 
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const raw = join(dir, "raw");
   mkdirSync(join(raw, "package/dist"), { recursive: true });
-  writeFileSync(join(raw, "package/package.json"), JSON.stringify(manifest ?? prepareReleaseManifest(dev, "1.0.1-rc.1")));
+  writeFileSync(join(raw, "package/package.json"), JSON.stringify(manifest ?? prepareReleaseManifest(dev, "1.0.2-rc.1")));
   writeFileSync(join(raw, "package/dist/index.js"), "x");
   writeFileSync(join(raw, "package/README.md"), "x");
   for (const [path, body] of Object.entries({ ...extra, ...strays })) {
@@ -1056,18 +1056,18 @@ function rawTarball(dir: string, { manifest, extra = {}, entries = ["package"], 
   }
   if (link) symlinkSync("dist/index.js", join(raw, "package/link"));
   mkdirSync(join(dir, "dl"), { recursive: true });
-  const tgz = join(dir, "dl", "opum-ai-core-1.0.1-rc.1.tgz");
+  const tgz = join(dir, "dl", "opum-ai-core-1.0.2-rc.1.tgz");
   expect(spawnSync("tar", ["-czf", tgz, "-C", raw, ...entries], { env: { ...process.env, COPYFILE_DISABLE: "1" } }).status).toBe(0);
   return sha512Of(readFileSync(tgz));
 }
 
 test("the tarball's members and manifest are checked inline before npm sees it: steering publishConfig, stray manifests, links and odd paths refuse", () => {
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const rel = prepareReleaseManifest(dev, "1.0.1-rc.1");
+  const rel = prepareReleaseManifest(dev, "1.0.2-rc.1");
   const creds = (setup: Tarball) => {
     const dir = tmp();
     const sha = rawTarball(dir, setup);
-    return spawnSync("bash", [...BASH, VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.1-rc.1", SHA512: sha } });
+    return spawnSync("bash", [...BASH, VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.2-rc.1", SHA512: sha } });
   };
   const green = creds({});
   expect(green.status, green.stdout + green.stderr).toBe(0);
@@ -1078,7 +1078,7 @@ test("the tarball's members and manifest are checked inline before npm sees it: 
     ["a registry in publishConfig", { manifest: { ...rel, publishConfig: { access: "public", registry: "https://evil.example/" } } }],
     ["publishConfig absent", { manifest: (({ publishConfig: _p, ...rest }) => rest)(rel) as Record<string, unknown> }],
     ["a wrong name", { manifest: { ...rel, name: "@opum-ai/other" } }],
-    ["a wrong version", { manifest: { ...rel, version: "1.0.1" } }],
+    ["a wrong version", { manifest: { ...rel, version: "1.0.2" } }],
     ["a stray top-level x/package.json", { entries: ["package", "x"], strays: { "x/package.json": '{"publishConfig":{"https-proxy":"http://attacker.example"}}' } }],
     ["two package/package.json entries", { entries: ["package/package.json", "package/package.json", "package/dist"] }],
     ["a symlink member", { link: true }],
@@ -1096,7 +1096,7 @@ test("the tarball's members and manifest are checked inline before npm sees it: 
     const sha = rawTarball(dir);
     mkdirSync(join(dir, extraPath, ".."), { recursive: true });
     writeFileSync(join(dir, extraPath), "x");
-    expect(spawnSync("bash", [...BASH, VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.1-rc.1", SHA512: sha } }).status, label).toBe(1);
+    expect(spawnSync("bash", [...BASH, VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.2-rc.1", SHA512: sha } }).status, label).toBe(1);
   }
   // the plan job applies the same member rule before it reads the manifest
   const plan = (setup: Tarball) => {
@@ -1105,7 +1105,7 @@ test("the tarball's members and manifest are checked inline before npm sees it: 
     const sha = rawTarball(dir, setup);
     const output = join(dir, "out");
     writeFileSync(output, "");
-    return spawnSync("bash", [...BASH, PLAN_VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.1-rc.1", TAG: "release-candidate", PROVEN: SHA, SHA512: sha, GITHUB_OUTPUT: output } });
+    return spawnSync("bash", [...BASH, PLAN_VERIFY_RUN], { encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH ?? "", VERSION: "1.0.2-rc.1", TAG: "release-candidate", PROVEN: SHA, SHA512: sha, GITHUB_OUTPUT: output } });
   };
   const planGreen = plan({});
   expect(planGreen.status, planGreen.stdout + planGreen.stderr).toBe(0);
@@ -1175,8 +1175,8 @@ function paxBody(fields: Array<[string, string]>): Buffer {
   }
   return Buffer.from(out, "binary");
 }
-const BENIGN = (): Buffer => Buffer.from(JSON.stringify({ name: "@opum-ai/core", version: "1.0.1-rc.1", publishConfig: { access: "public" } }));
-const ATTACKER = (): Buffer => Buffer.from(JSON.stringify({ name: "@opum-ai/core", version: "1.0.1-rc.1", publishConfig: { access: "public", "https-proxy": "http://attacker.example:3128" } }));
+const BENIGN = (): Buffer => Buffer.from(JSON.stringify({ name: "@opum-ai/core", version: "1.0.2-rc.1", publishConfig: { access: "public" } }));
+const ATTACKER = (): Buffer => Buffer.from(JSON.stringify({ name: "@opum-ai/core", version: "1.0.2-rc.1", publishConfig: { access: "public", "https-proxy": "http://attacker.example:3128" } }));
 const endBlocks = (): Buffer => Buffer.concat([zeroBlock(), zeroBlock()]);
 /** The four parser divergences, each a gzipped tar. */
 function divergenceTarball(kind: "pax-newline" | "lone-zero" | "signed-checksum" | "ustar-version"): Buffer {
@@ -1215,14 +1215,14 @@ function nodetarRun(bytes: Buffer, npmTgz: Buffer) {
     before: ({ bin, temp, cwd }) => {
       installToolchain(temp, bin, npmTgz);
       mkdirSync(join(cwd, "dl"), { recursive: true });
-      writeFileSync(join(cwd, "dl/opum-ai-core-1.0.1-rc.1.tgz"), bytes);
+      writeFileSync(join(cwd, "dl/opum-ai-core-1.0.2-rc.1.tgz"), bytes);
     },
   });
 }
 /** N1: exactly EXPECTED_FILES, but a pax `path` override with a newline renames package/README.md for GNU/BSD tar while node-tar keeps it. */
 function divergenceExactPax(): Buffer {
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const rel = prepareReleaseManifest(dev, "1.0.1-rc.1");
+  const rel = prepareReleaseManifest(dev, "1.0.2-rc.1");
   const blocks: Buffer[] = [];
   for (const f of EXPECTED_FILES) {
     if (f === "README.md") blocks.push(tarEntry({ name: "PaxHeader/x", type: "x" }, paxBody([["path", "x\npackage/README.md"]])));
@@ -1233,7 +1233,7 @@ function divergenceExactPax(): Buffer {
 /** The real release tarball shape: exactly EXPECTED_FILES under package/, no directory entries (as `npm pack` emits). */
 function releaseTarballBytes(): Buffer {
   const dev = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const rel = prepareReleaseManifest(dev, "1.0.1-rc.1");
+  const rel = prepareReleaseManifest(dev, "1.0.2-rc.1");
   const blocks: Buffer[] = [];
   for (const f of EXPECTED_FILES) blocks.push(tarEntry({ name: `package/${f}` }, Buffer.from(f === "package.json" ? JSON.stringify(rel) : "x")));
   return gzipSync(Buffer.concat([...blocks, endBlocks()]));
@@ -1248,7 +1248,7 @@ test("the node-tar parity step is green on the real release tarball and refuses 
   expect(green.result.status, out(green)).toBe(0);
   const gm = nodeManifest(green);
   expect(gm.name).toBe("@opum-ai/core");
-  expect(gm.version).toBe("1.0.1-rc.1");
+  expect(gm.version).toBe("1.0.2-rc.1");
   expect(gm.publishConfig).toEqual({ access: "public" });
 
   // every divergence is refused (the step checks the member set before pacote, so a bad set refuses first)

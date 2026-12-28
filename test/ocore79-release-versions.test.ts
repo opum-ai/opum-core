@@ -24,17 +24,17 @@ const tmp = () => {
 afterAll(() => made.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
 test("the release form accepts X.Y.Z and X.Y.Z-rc.N", () => {
-  for (const good of ["1.0.0", "1.0.1", "0.0.0", "10.20.30", "1.0.1-rc.1", "2.1.0-rc.12"]) expect(good).toMatch(RELEASE_VERSION);
+  for (const good of ["1.0.0", "1.0.2", "0.0.0", "10.20.30", "1.0.2-rc.1", "2.1.0-rc.12"]) expect(good).toMatch(RELEASE_VERSION);
 });
 
 const refused: Array<[string, string]> = [
-  ["a newline after the version", "1.0.1\n"],
-  ["a second line", "1.0.1\n::error::x"],
-  ["a space", "1.0.1 "],
-  ["a leading v", "v1.0.1"],
-  ["a leading zero", "1.0.01"],
-  ["rc.0", "1.0.1-rc.0"],
-  ["another prerelease", "1.0.1-beta.1"],
+  ["a newline after the version", "1.0.2\n"],
+  ["a second line", "1.0.2\n::error::x"],
+  ["a space", "1.0.2 "],
+  ["a leading v", "v1.0.2"],
+  ["a leading zero", "1.0.02"],
+  ["rc.0", "1.0.2-rc.0"],
+  ["another prerelease", "1.0.2-beta.1"],
 ];
 for (const [label, bad] of refused)
   test(`the release form refuses ${label}, in the script and in bash`, () => {
@@ -52,26 +52,26 @@ test("every version line in the release workflows is the scripts' pattern", () =
 });
 
 test("X.Y.Z must be the version committed in package.json, and a difference names both", () => {
-  expect(committedVersionProblems("1.0.1", { version: "1.0.1" })).toEqual([]);
-  expect(committedVersionProblems("1.0.1-rc.2", { version: "1.0.1" })).toEqual([]);
-  for (const version of ["1.0.2", "1.0.2-rc.1"]) {
-    const problems = committedVersionProblems(version, { version: "1.0.1" }).join("\n");
-    expect(problems).toContain(`"${version}" does not match the version "1.0.1" in package.json`);
+  expect(committedVersionProblems("1.0.2", { version: "1.0.2" })).toEqual([]);
+  expect(committedVersionProblems("1.0.2-rc.2", { version: "1.0.2" })).toEqual([]);
+  for (const version of ["1.0.3", "1.0.3-rc.1"]) {
+    const problems = committedVersionProblems(version, { version: "1.0.2" }).join("\n");
+    expect(problems).toContain(`"${version}" does not match the version "1.0.2" in package.json`);
   }
-  expect(committedVersionProblems("1.0.1", undefined).length).toBe(1);
+  expect(committedVersionProblems("1.0.2", undefined).length).toBe(1);
 });
 
 test("the stored-candidate step refuses a version package.json does not say", () => {
   const dir = tmp();
-  writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "1.0.2" }));
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "1.0.3" }));
   writeFileSync(join(dir, "receipt.json"), "{}");
   const run = spawnSync(
     process.execPath,
-    [join(root, "scripts/verify-candidate.mjs"), "--receipt", "receipt.json", "--run-json", "receipt.json", "--tarball", "x.tgz", "--repository", "o/n", "--run-id", "1", "--sha", "a".repeat(40), "--version", "1.0.1", "--head-reachable-from", "HEAD", "--manifest", "package.json", "--out", "out"],
+    [join(root, "scripts/verify-candidate.mjs"), "--receipt", "receipt.json", "--run-json", "receipt.json", "--tarball", "x.tgz", "--repository", "o/n", "--run-id", "1", "--sha", "a".repeat(40), "--version", "1.0.2", "--head-reachable-from", "HEAD", "--manifest", "package.json", "--out", "out"],
     { cwd: dir, encoding: "utf8" },
   );
   expect(run.status).toBe(1);
-  expect(run.stderr).toContain('"1.0.1" does not match the version "1.0.2" in package.json');
+  expect(run.stderr).toContain('"1.0.2" does not match the version "1.0.3" in package.json');
 });
 
 const planned = (version: string, over: { latest?: string; versions?: unknown } = {}) =>
@@ -85,20 +85,20 @@ const planned = (version: string, over: { latest?: string; versions?: unknown } 
     });
 
 test("planning takes a version above latest, and refuses one that is not higher", () => {
-  expect(planned("1.0.1")).not.toThrow();
-  expect(planned("1.0.1-rc.1")).not.toThrow();
+  expect(planned("1.0.2")).not.toThrow();
+  expect(planned("1.0.2-rc.1")).not.toThrow();
   expect(planned("1.0.0-rc.1")).toThrow("1.0.0-rc.1 is not higher than 1.0.0");
-  expect(planned("1.0.1", { latest: "1.1.0" })).toThrow("1.0.1 is not higher than 1.1.0");
-  expect(planned("1.0.1", { latest: "next" })).toThrow("cannot be compared");
+  expect(planned("1.0.2", { latest: "1.1.0" })).toThrow("1.0.2 is not higher than 1.1.0");
+  expect(planned("1.0.2", { latest: "next" })).toThrow("cannot be compared");
 });
 
 test("planning refuses a version that is live under no tag, and an unreadable version list", () => {
-  expect(planned("1.0.1-rc.1", { versions: { "1.0.1-rc.1": {} } })).toThrow("already live on the registry");
-  for (const versions of [undefined, null, [], "x"]) expect(planned("1.0.1", { versions })).toThrow("not an object");
+  expect(planned("1.0.2-rc.1", { versions: { "1.0.2-rc.1": {} } })).toThrow("already live on the registry");
+  for (const versions of [undefined, null, [], "x"]) expect(planned("1.0.2", { versions })).toThrow("not an object");
 });
 
 test("versions compare by number, and a stable one is above its rcs", () => {
-  for (const [a, b] of [["1.0.10", "1.0.9"], ["1.10.0", "1.9.9"], ["1.0.1", "1.0.1-rc.9"], ["1.0.1-rc.10", "1.0.1-rc.9"], ["1.0.1-rc.1", "1.0.0"]]) {
+  for (const [a, b] of [["1.0.10", "1.0.9"], ["1.10.0", "1.9.9"], ["1.0.2", "1.0.2-rc.9"], ["1.0.2-rc.10", "1.0.2-rc.9"], ["1.0.2-rc.1", "1.0.0"]]) {
     expect(isHigher(a!, b!), `${a} > ${b}`).toBe(true);
     expect(isHigher(b!, a!), `${b} > ${a}`).toBe(false);
   }
