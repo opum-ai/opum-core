@@ -26,15 +26,23 @@ const crypto = require("node:crypto") as typeof import("node:crypto");
 const cp = require("node:child_process") as typeof import("node:child_process");
 
 const REAL_TMP = fs.realpathSync(os.tmpdir());
+
+type Resolve = (dir: string) => string;
+/** Both spellings of one folder. On Windows fs.realpathSync keeps a short name (RUNNER~1) that
+ * fs.realpathSync.native writes out in full. */
+export function folderSpellings(dir: string, plain: Resolve = fs.realpathSync, native: Resolve = fs.realpathSync.native): string[] {
+  return [plain(dir), native(dir)];
+}
+const TMP_SPELLINGS = folderSpellings(os.tmpdir());
 const REAL_REPO = fs.realpathSync(path.join(__dirname, ".."));
 
 // Fleet finding 8 (loud preload): a marker any test can see WITHOUT importing this module, so a test
 // that never imports the guard proves bunfig's preload actually ran.
 (globalThis as Record<symbol, unknown>)[Symbol.for("opum-core.fixtureGuard")] = true;
 
-/** True when `p` is the real tmpdir or the repository root, or lies inside either. */
-export function insideFixtureRoots(p: string): boolean {
-  return p === REAL_TMP || p.startsWith(REAL_TMP + path.sep) || p === REAL_REPO || p.startsWith(REAL_REPO + path.sep);
+/** True when `p` is the real tmpdir (in either spelling) or the repository root, or lies inside either. */
+export function insideFixtureRoots(p: string, tmpSpellings: readonly string[] = TMP_SPELLINGS): boolean {
+  return [...tmpSpellings, REAL_REPO].some((root) => p === root || p.startsWith(root + path.sep));
 }
 
 /** realpath where the path exists; otherwise its directory's realpath joined to its name, so a dangling
