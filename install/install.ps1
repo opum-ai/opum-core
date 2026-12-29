@@ -1,13 +1,12 @@
-# Installs Opum Core with npm or Bun, then starts opum setup.
-#   irm https://opum.ai/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes
-# Everything is inside one block with nothing after its closing brace, so that
-# a copy of this file that is cut off runs nothing.
+# Installs Opum Core with npm or Bun, then starts opum setup. In a visible window the
+# process still ends with exit code 0 when the install stops, by design; from a batch
+# file, add "; exit $LASTEXITCODE" after the command to see that.
 $opumSetupArgs = $args
 & {
 function Install-Opum {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '')]
     param()
+    Set-StrictMode -Off
     $ErrorActionPreference = 'Continue'
 
     # Every text a person reads.
@@ -245,7 +244,7 @@ Lists are separated by commas: --products tasks,context
     foreach ($entry in ($env:PATH -split [IO.Path]::PathSeparator)) {
         $folder = $entry.Trim('"')
         if (-not $folder) { continue }
-        $out = -not (Test-Folder $folder) -or (Test-Same $folder $start) -or (Test-InProject $folder $start)
+        $out = try { -not (Test-Folder $folder) -or (Test-Same $folder $start) -or (Test-InProject $folder $start) } catch { $true }
         if (-not $out -and (Get-Ended $folder) -match '[\\/]node_modules[\\/]\.bin[\\/]$') {
             $out = Test-Contain (Split-Path -Parent (Split-Path -Parent (Get-Ended $folder).TrimEnd('\', '/'))) $start
         }
@@ -277,7 +276,7 @@ Lists are separated by commas: --products tasks,context
         $node = Find-Program 'node'
         $where = if (-not $node) { Find-Skipped 'node' }
         if ($where) { return Show-Stop ($text.Hidden -f 'Node.js', $where) }
-        $nodeVersion = if ($node) { "$(& $node --version)".Trim().TrimStart('v') }
+        $nodeVersion = try { if ($node) { "$(& $node --version)".Trim().TrimStart('v') } } catch { '' }
         if ("$nodeVersion" -notmatch '^([0-9]+)\.' -or [int]$Matches[1] -lt 22) {
             $first = if ($nodeVersion) { $text.OldNode -f $nodeVersion } else { $text.NoNode }
             $advice = Get-Advice 'OpenJS.NodeJS.LTS' 'https://nodejs.org/en/download'
@@ -291,6 +290,10 @@ Lists are separated by commas: --products tasks,context
             return Show-Stop $text.NoNpm
         }
         $processor = "$(& $node -p process.arch)".Trim()
+        if (-not $processor) {
+            $advice = Get-Advice 'OpenJS.NodeJS.LTS' 'https://nodejs.org/en/download'
+            return Show-Stop (@($text.NoNode) + $advice -join "`n")
+        }
         if ($processor -notin 'x64', 'arm64') { return Show-Stop ($text.Processor -f $processor) }
         $npmRoot = if ($npm) { Read-Program $npm 'root -g' }
 
@@ -461,7 +464,7 @@ Lists are separated by commas: --products tasks,context
                 $installing = $true
                 try {
                     & $manager @install "@opum-ai/core@$wanted"
-                    $installing = $false
+                    if ($global:LASTEXITCODE -notin 130, -1073741510) { $installing = $false }
                 } finally {
                     if ($installing) { Write-Host $text.Interrupted }
                 }
@@ -470,6 +473,11 @@ Lists are separated by commas: --products tasks,context
                     $said = -not ($name -eq 'npm' -and (Read-Program $manager 'config get loglevel').Text -eq 'silent')
                     Write-Host $(if ($said) { $text.Failed -f $name } else { $text.FailedSilently -f $name })
                     return Complete-Install 1 $said
+                }
+                # Bun can name its folder once it has installed something; asked again, as install.sh does it.
+                if ($name -eq 'Bun') {
+                    $bin = Read-Program $bun 'pm bin -g'
+                    if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) { $commandFolder = $bin.Text }
                 }
             }
             # Asked again after npm or Bun has said it worked. Volta keeps what npm
@@ -509,5 +517,8 @@ Lists are separated by commas: --products tasks,context
     Complete-Install $global:LASTEXITCODE $false
 }
 $saved = $env:PATH, $env:NoDefaultCurrentDirectoryInExePath
-try { Install-Opum } finally { $env:PATH, $env:NoDefaultCurrentDirectoryInExePath = $saved }
+try { Install-Opum } catch { if (-not $global:LASTEXITCODE) { $global:LASTEXITCODE = 1 }; throw } finally {
+    $env:PATH, $env:NoDefaultCurrentDirectoryInExePath = $saved
+    Remove-Variable opumSetupArgs -Scope 1 -ErrorAction SilentlyContinue
+}
 }

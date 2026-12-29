@@ -56,10 +56,10 @@ const [tool, ...args] = process.argv.slice(2), env = process.env;
 const core = 'require("node:fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ tool: "setup", args: process.argv.slice(2), env: { path: process.env.PATH || process.env.Path, cwd: process.env.NoDefaultCurrentDirectoryInExePath } }) + "\\\\n"); process.exit(Number(process.env.STUB_SETUP_EXIT || 0));';
 const log = (entry) => fs.appendFileSync(env.STUB_LOG, JSON.stringify(entry) + "\\n");
 const out = (text) => process.stdout.write(text + "\\n");
-log({ tool, args, cwd: process.cwd() });
+log({ tool, args, cwd: process.cwd(), path: process.env.PATH || process.env.Path });
 if (tool === "node") {
   if (args[0] === "--version") out("v" + (env.STUB_NODE_VERSION || "22.1.0"));
-  else if (args[0] === "-p") out(env.STUB_ARCH || "x64");
+  else if (args[0] === "-p") { if (env.STUB_NO_ARCH) process.exit(1); out(env.STUB_ARCH || "x64"); }
   else { process.argv = [process.argv[0], ...args]; require(args[0]); }
 } else if (tool === "npm" || tool === "bun") {
   process.stderr.write("warning from the stand-in\\n");
@@ -68,8 +68,9 @@ if (tool === "node") {
   else if (args[0] === "root") { if (env.STUB_ROOT_FAIL) process.exit(1); out(env.STUB_ROOT ?? root); }
   else if (args[0] === "config") out(env.STUB_LOGLEVEL || "notice");
   else if (args[0] === "pm" && args[1] === "bin") {
+    if (env.STUB_BUN_EMPTY_FIRST && !fs.existsSync(env.STUB_LOG + ".bin")) { fs.writeFileSync(env.STUB_LOG + ".bin", ""); process.exit(1); }
     if (env.STUB_BUN_EMPTY) { process.stderr.write("error: No package.json was found\\n"); process.exit(1); }
-    out(path.join(env.STUB_PREFIX, "bin"));
+    out(env.STUB_BIN_DIR || path.join(env.STUB_PREFIX, "bin"));
   } else if (args[0] === "view" || args[1] === "view") {
     if (tool === "bun" && !fs.existsSync("package.json")) process.exit(1);
     if (env.STUB_VIEW_FAILS_ONCE && !fs.existsSync(env.STUB_LOG + ".failed")) { fs.writeFileSync(env.STUB_LOG + ".failed", ""); process.exit(1); }
@@ -81,7 +82,7 @@ if (tool === "node") {
     fs.writeFileSync(path.join(at, "package.json"), JSON.stringify({ version: args.at(-1).split("@").at(-1) }));
     if (!env.STUB_NO_COMMAND) {
       // As npm and Bun leave it: a command file that finds its parts from its own folder.
-      const dir = tool === "npm" ? env.STUB_PREFIX : path.join(env.STUB_PREFIX, "bin");
+      const dir = tool === "npm" ? env.STUB_PREFIX : env.STUB_BIN_DIR || path.join(env.STUB_PREFIX, "bin");
       const windows = process.platform === "win32";
       const file = path.join(dir, tool === "npm" ? "opum.cmd" : windows ? "opum.cmd" : "opum");
       const run = '"' + process.execPath + '" "' + (windows ? "%~dp0" : "\${0%/*}/") + path.relative(dir, __filename) + '" command-' + tool;
@@ -297,7 +298,7 @@ async function run(exe: string, options: string, setup: World = {}, first = "", 
   const result = await shell(exe, own ? `& { $LASTEXITCODE = 0; ${command} }` : command, made.env, made.cwd);
   const [said = "", rest = ""] = result.out.split("@@ ");
   const [, end = "", why = ""] = /^(code=\S* threw=\S+ moved=\S+) ?([^]*)$/.exec(rest.trim()) ?? [];
-  const calls: { tool: string; args: string[]; cwd?: string; env?: { path: string; cwd?: string } }[] = existsSync(made.env.STUB_LOG!)
+  const calls: { tool: string; args: string[]; cwd?: string; env?: { path: string; cwd?: string }; path?: string }[] = existsSync(made.env.STUB_LOG!)
     ? readFileSync(made.env.STUB_LOG!, "utf8").trim().split("\n").map((line) => JSON.parse(line))
     : [];
   return {
@@ -341,6 +342,7 @@ const stops: [string, string, World, (prefix: string) => string][] = [
   ["no Git, without winget", "--yes", { tools: ["node", "npm"] }, () => `Opum needs Git, and this computer has no Git.\nGet it from https://git-scm.com/downloads\n${REOPEN}`],
   ["no npm and no Bun", "--yes", { tools: ["node", "git"] }, () => "Opum needs npm, and this computer has no npm.\nIt normally comes with Node.js. Get both from https://nodejs.org/en/download"],
   ["another processor", "--yes", { env: { STUB_ARCH: "ia32" } }, () => "Opum runs on x64 and arm64 processors. This Node.js is built for ia32."],
+  ["a node whose -p answer is empty", "--yes", { env: { STUB_NO_ARCH: "1" } }, () => `${NO_NODE}\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
   ["no terminal and no --yes", "--products tasks", {}, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\n` + "There is no terminal here to ask questions. To install Opum without questions, run:\n  & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes\nThis installs Core, Tasks and Context, and Tracker if Bun is there."],
   ["a dry run inside a project, refused as the real run is", "--dry-run", { at: "project/prefix", start: "project", repo: "project" }, (prefix) => inProject(prefix)],
   ["a folder npm cannot write to, seen before the lookup", "--yes", { readOnly: true, env: { STUB_VIEW_EXIT: "1" } }, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\nnpm can't write to its global folder:\n  ${join(prefix, "node_modules")}\nGive npm a folder of your own:\n  mkdir "$HOME\\npm-global"\n  npm.cmd config set prefix "$HOME\\npm-global"\n  $env:Path = "$HOME\\npm-global;$env:Path"\nAdd that folder to Path in the Windows settings too, so that it stays.\nOr install Node.js with a version manager such as nvm or fnm.\nThen run the Opum command again.`],
@@ -775,6 +777,106 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       expect([got.bunOnly!.end, got.bunOnly!.installs, got.bunOnly!.setups]).toEqual([OK, ["bun add -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
       expect(got.pnpmWithSetup!.said).toBe("Opum Core 1.0.2 is already installed.");
       expect([got.pnpmWithSetup!.end, got.pnpmWithSetup!.installs, got.pnpmWithSetup!.setups]).toEqual([OK, [], ["setup --yes"]]);
+    });
+
+    test("a Node.js that cannot be started is no Node.js, and the process ends with 1", async () => {
+      const made = world({ tools: ["git", "npm"] });
+      const bin = join(made.base, "stand ins");
+      const file = join(bin, windows ? "node.exe" : "node");
+      writeFileSync(file, "garbage");
+      if (!windows) chmodSync(file, 0o755);
+      const result = await shell(exe, `${RUN} --yes`, made.env);
+      expect(result.code).toBe(1);
+      expect(result.out).toContain(`${NO_NODE}\nGet it from https://nodejs.org/en/download\n${REOPEN}\n\nNothing was changed.`);
+      expect(existsSync(made.env.STUB_LOG!)).toBe(false);
+    });
+
+    test("a node whose -p question fails is no Node.js, and the process ends with 1", async () => {
+      const made = world({ env: { STUB_NO_ARCH: "1" } });
+      const result = await shell(exe, `${RUN} --yes`, made.env);
+      expect(result.code).toBe(1);
+      expect(result.out).toContain(`${NO_NODE}\nGet it from https://nodejs.org/en/download\n${REOPEN}`);
+      const calls = readFileSync(made.env.STUB_LOG!, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      expect(calls.some((c) => c.tool === "npm" && c.args[0] === "install")).toBe(false);
+    });
+
+    test("a session with strict mode installs, and reports a failing lookup as it always does", async () => {
+      const first = "Set-StrictMode -Version Latest;";
+      const pnpm = await run(exe, "--yes", { tools: ["node", "git", "npm", "pnpm"], owner: "pnpm", env: { STUB_OPUM_HAS_SETUP: "1" } }, first);
+      expect([pnpm.end, pnpm.installs, pnpm.setups]).toEqual([OK, [], ["setup --yes"]]);
+      const bun = await run(exe, "--yes", { tools: ["node", "git", "bun"], env: { STUB_VIEW_EXIT: "1" } }, first);
+      expect([bun.end, bun.setups]).toEqual([STOPPED, []]);
+      expect(bun.said).toEndWith(`${COULD_NOT.replace("npm", "Bun")}\n${UNCHANGED}`);
+    });
+
+    test.skipIf(!windows)("leaves an entry that Windows refuses out of PATH, and installs", async () => {
+      const r = await run(exe, "--yes", { path: ["C:\\a:C:\\b"] });
+      expect([r.end, r.installs.length, r.setups]).toEqual([OK, 1, ["setup --yes"]]);
+    });
+
+    test.skipIf(!windows)("leaves C:\\Windows\\System32 out of PATH while npm and setup run", async () => {
+      const system32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+      const first = "Set-Location -LiteralPath (Join-Path $env:SystemRoot 'System32');";
+      const r = await run(exe, "--yes", { path: [system32] }, first);
+      expect([r.end, r.installs.length, r.setups]).toEqual([OK, 1, ["setup --yes"]]);
+      const left = (path: string) => path.split(";").some((entry) => entry.toLowerCase() === system32.toLowerCase());
+      const npm = r.calls.find((c) => c.tool === "npm" && c.args[0] === "install")!;
+      expect(left(npm.path!)).toBe(false);
+      expect(left(r.calls.find((c) => c.tool === "setup")!.env!.path)).toBe(false);
+    });
+
+    test("irm ... | iex leaves no variable of the script in the person's session", async () => {
+      const made = world({});
+      made.env.SCRIPT = windowCopy;
+      const result = await shell(exe, `iex (Get-Content -Raw -LiteralPath $env:SCRIPT); Write-Output "@@ left=$((Test-Path variable:opumSetupArgs)) code=$global:LASTEXITCODE"`, made.env, made.cwd);
+      expect(result.out.split("@@ ")[1]?.trim()).toBe("left=False code=0");
+      expect(readFileSync(made.env.STUB_LOG!, "utf8")).toContain('"tool":"setup"');
+    });
+
+    test("-File install.ps1 installs, and a failure there ends the process with 1", async () => {
+      const byFile = (made: ReturnType<typeof world>) =>
+        new Promise<{ code: number | null; out: string; errors: string }>((resolve, reject) => {
+          const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-File", script, "--yes"], { env: made.env, cwd: made.cwd, stdio: ["pipe", "pipe", "pipe"], timeout: 85_000, killSignal: "SIGKILL" });
+          running.add(child.pid!);
+          child.on("exit", () => running.delete(child.pid!));
+          let out = "";
+          child.stdout.on("data", (d) => (out += d));
+          let errors = "";
+          child.stderr.on("data", (d) => (errors += d));
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, out: out.replace(/\r/g, ""), errors }));
+          child.stdin.end();
+        });
+      const ok = world({});
+      const fine = await byFile(ok);
+      expect(fine.code).toBe(0);
+      expect(readFileSync(ok.env.STUB_LOG!, "utf8")).toContain('"tool":"setup"');
+      const bad = world({ tools: ["git", "npm"] });
+      const bin = join(bad.base, "stand ins");
+      const file = join(bin, windows ? "node.exe" : "node");
+      writeFileSync(file, "garbage");
+      if (!windows) chmodSync(file, 0o755);
+      const broken = await byFile(bad);
+      expect(broken.code).toBe(1);
+      expect(broken.out).toContain(NO_NODE);
+    });
+
+    test("says the install was stopped when npm ends at once on Ctrl-C", async () => {
+      const r = await run(exe, "--yes", { env: { STUB_INSTALL_FAILS: "130" } });
+      expect(r.said).toContain("The install was stopped. If Opum Core does not start, run the same command again.\n");
+      expect([r.end, r.setups]).toEqual([STOPPED, []]);
+    });
+
+    test.skipIf(!windows)("says the install was stopped for the Ctrl-C code of Windows", async () => {
+      const r = await run(exe, "--yes", { env: { STUB_INSTALL_FAILS: "-1073741510" } });
+      expect(r.said).toContain("The install was stopped. If Opum Core does not start, run the same command again.\n");
+      expect([r.end, r.setups]).toEqual([STOPPED, []]);
+    });
+
+    test("asks Bun for its command folder again after the first install", async () => {
+      const r = await run(exe, "--yes", { tools: ["node", "git", "bun"], env: { BUN_INSTALL: "<home>/prefix", STUB_BIN_DIR: "<home>/own-bin", STUB_BUN_EMPTY_FIRST: "1" } });
+      expect([r.end, r.installs, r.setups]).toEqual([OK, ["bun add -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
+      expect(r.calls.filter((c) => c.tool === "bun" && c.args[0] === "pm" && c.args[1] === "bin").length).toBe(2);
     });
   });
 });
