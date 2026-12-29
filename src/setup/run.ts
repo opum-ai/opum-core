@@ -58,6 +58,8 @@ interface Marketplaces {
   /** Plugins came from a copy that may be old. */
   readonly stale: Set<AgentId>;
   readonly elsewhere: Set<AgentId>;
+  /** The list of marketplaces couldn't be read, and something was chosen for the agent. */
+  readonly unread: Set<AgentId>;
 }
 
 const ignore = (): void => {};
@@ -166,6 +168,7 @@ export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: 
     if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
     if (watch === null) {
       say(dryRun(facts, plan, deps));
+      for (const id of agents) if (facts.states[id] === null && wantedPlugins(chosen, id).length > 0) say(texts.marketplacesUnread(id));
       return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
     }
 
@@ -178,7 +181,7 @@ export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: 
       return STOPPED;
     }
     say(lastScreen(options, facts, agents, chosen, done, agentRun.outcomes, agentRun.marketplaces, list));
-    return chosen.missing.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+    return chosen.missing.length === 0 && agentRun.marketplaces.unread.size === 0 ? exitCodes.success : exitCodes.validationOrDrift;
   } finally {
     watch?.end();
   }
@@ -271,6 +274,14 @@ function whatIsThere(deps: SetupDeps, step: Exclude<Step, AgentStep>, tool: "npm
   return version === step.version ? "installed" : "not-installed";
 }
 
+/** The plugins the choices call for in one agent. */
+function wantedPlugins(chosen: Selection, agent: AgentId, without: ReadonlySet<string> = new Set()): string[] {
+  return [
+    ...chosen.products.flatMap((product) => PRODUCT_PLUGINS[product] ?? []).filter((name) => !without.has(name)),
+    ...chosen.skills.filter((skill) => skill.agents.includes(agent)).map((skill) => skill.name),
+  ];
+}
+
 /** The agents side by side; within one, one step after another. */
 async function installPlugins(
   facts: Facts,
@@ -283,7 +294,7 @@ async function installPlugins(
   signalled: () => Promise<boolean>,
 ): Promise<{ readonly stopped: Halt | null; readonly outcomes: ReadonlyMap<AgentId, readonly string[]>; readonly marketplaces: Marketplaces }> {
   const outcomes = new Map<AgentId, string[]>();
-  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set() };
+  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set() };
   let stopped: Halt | null = null;
   await Promise.all(
     agents.map(async (id) => {
@@ -330,16 +341,16 @@ async function installPlugins(
       }
     }),
   );
-  // The plan has no steps for a marketplace from elsewhere: its plugins are named here.
+  // The plan has no steps for these: what was chosen for them is named here.
   for (const id of stopped === null ? agents : []) {
-    const state = facts.states[id];
-    if (state?.marketplace !== "elsewhere") continue;
-    const names = [
-      ...chosen.products.flatMap((product) => (without.has(PRODUCT_PLUGINS[product] ?? "") ? [] : (PRODUCT_PLUGINS[product] ?? []))),
-      ...chosen.skills.filter((skill) => skill.agents.includes(id)).map((skill) => skill.name),
-    ].filter((name) => !state.plugins.includes(name));
-    if (names.length > 0) marketplaces.elsewhere.add(id);
-    for (const name of names)
+    const state = facts.states[id] ?? null;
+    if (state === null) {
+      if (wantedPlugins(chosen, id, without).length > 0) marketplaces.unread.add(id);
+      continue;
+    }
+    if (state.marketplace !== "elsewhere") continue;
+    marketplaces.elsewhere.add(id);
+    for (const name of wantedPlugins(chosen, id, without).filter((plugin) => !state.plugins.includes(plugin)))
       chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere, deps.agents.command(id, { kind: "plugin", name })));
   }
   return { stopped, outcomes, marketplaces };
@@ -553,7 +564,7 @@ function lastScreen(
   marketplaces: Marketplaces,
   list: List | null,
 ): string {
-  const failed = chosen.missing.length > 0;
+  const failed = chosen.missing.length > 0 || marketplaces.unread.size > 0;
   const skillNames = chosen.skills.map((skill) => skill.name);
   const skills = agents.flatMap((id) => {
     const got = (outcomes.get(id) ?? []).filter((name) => skillNames.includes(name));
@@ -565,7 +576,7 @@ function lastScreen(
   const restarted = agents.filter((id) => outcomes.has(id) || marketplaces.updated.has(id));
   const changed = items.length > 0 || restarted.length > 0;
   let text = "";
-  if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + texts.NOT_INSTALLED + chosen.missing.join("");
+  if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + (chosen.missing.length > 0 ? texts.NOT_INSTALLED + chosen.missing.join("") : "");
   else if (!changed) text += texts.NOTHING_TO_CHANGE;
   else {
     text += texts.DONE + (items.length > 0 ? texts.installed(items) : "");
@@ -573,7 +584,9 @@ function lastScreen(
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
   for (const id of agents) {
-    if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id);
+    if (marketplaces.unread.has(id)) text += texts.marketplacesUnread(id);
+    const wanted = wantedPlugins(chosen, id).some((name) => !facts.states[id]?.plugins.includes(name));
+    if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id, wanted);
     if (marketplaces.stale.has(id)) text += texts.refreshFailed(id, outcomes.get(id) ?? []);
     if (marketplaces.updated.has(id)) text += texts.alsoUpdated(id);
   }

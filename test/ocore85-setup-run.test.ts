@@ -106,7 +106,10 @@ async function setup(argv: string[], world: World = {}) {
       },
       state: async (agent) => {
         closed("state");
-        return world.stop === "state" ? { kind: "stopped" } : (world.states?.[agent.id] ?? null);
+        if (world.stop === "state") return { kind: "stopped" };
+        // Absent: nothing there yet. Null: the list can't be read.
+        const known = world.states?.[agent.id];
+        return known === undefined ? { marketplace: "missing", plugins: [] } : known;
       },
       command: (agent, action) => `${agent} add ${action.kind === "plugin" ? action.name : "marketplace"}`,
       run: async (agent, action, slow) => {
@@ -335,7 +338,7 @@ test("S14: what did not install is listed with its command, and the exit code is
   expect([market.code, market.actions]).toEqual([0, ["claude marketplace", "claude opum-tasks", "claude opum-context"]]);
   const elsewhere = await setup(["--yes"], { states: { claude: { marketplace: "elsewhere", plugins: [] } }, agents: [CLAUDE] });
   expect([elsewhere.code, elsewhere.actions]).toEqual([6, []]);
-  expect(elsewhere.out).toContain("The marketplace named opum in Claude Code points somewhere else, so setup left it alone.\n");
+  expect(elsewhere.out).toContain(t.pointsElsewhere("claude", true));
   const refused = await setup(["--yes"], { latest: { [PACKAGES.tasks]: { version: "0.9.0", deprecated: false } } });
   expect([refused.code, refused.installs]).toEqual([6, ["@opum-ai/context@1.0.2"]]);
   const unread = await setup(["--yes", "--skills", "both"], { skills: { kind: "unreadable" }, agents: [CLAUDE] });
@@ -603,6 +606,8 @@ test("what was typed is quoted, cleaned and cut in the two texts that repeat it"
   const shown = `"a[31m${"b".repeat(35)}"`;
   expect(t.noSuchName(typed)).toBe(`There is no skill ${shown}. Please try again.\n`);
   expect(t.unknownOption(typed)).toBe(`opum: unknown option ${shown}. Run opum setup --help.\n`);
+  expect(t.waitingFor("bun")).toStartWith("Waiting for Bun to finish cleanly.");
+  expect([t.cantInstallWith("yarn"), t.cantInstallWith("pnpm")]).toEqual(["setup can't install with Yarn", "setup can't install with pnpm"]);
 });
 
 test("after a stop, the repair command is shown only when the product is not all there", async () => {
@@ -630,7 +635,8 @@ test("the slow line, for a refresh too; installed plugins of a foreign marketpla
   const installed = { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2", [PACKAGES.tracker]: "1.0.2" };
   const all = { claude: { marketplace: "elsewhere" as const, plugins: ["opum-tasks", "opum-context"] } };
   const done = await setup(["--yes"], { installed, states: all, agents: [CLAUDE] });
-  expect([done.code, done.actions, done.out.includes("points somewhere else")]).toEqual([0, [], false]);
+  expect([done.code, done.actions]).toEqual([0, []]);
+  expect(done.out).toContain("The marketplace named opum in Claude Code points to another source, so setup left it alone.\n");
   const one = { claude: { marketplace: "elsewhere" as const, plugins: ["opum-tasks"] } };
   const some = await setup(["--yes"], { installed, states: one, agents: [CLAUDE] });
   expect([some.code, some.out.includes("opum-context in Claude Code"), some.out.includes("opum-tasks in Claude Code")]).toEqual([6, true, false]);
@@ -672,4 +678,19 @@ test.skipIf(process.platform === "win32")("a package is all there only with its 
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test("with the list of marketplaces unread, nothing in that agent is touched, and the exit code says so", async () => {
+  const states = { claude: null };
+  const run = await setup(["--yes"], { states, agents: [CLAUDE, CODEX] });
+  expect([run.code, run.installs, run.actions.filter((action) => action.startsWith("claude"))]).toEqual([6, BOTH, []]);
+  expect(run.out).toContain("Done, but not everything was installed.\nInstalled: Tasks, Context.\n");
+  expect(run.out).toContain(
+    "Setup couldn't read the list of marketplaces in Claude Code, so it changed nothing there. An old version can be the reason: update Claude Code, then run opum setup again.\n",
+  );
+  expect(run.out).not.toContain(t.NOT_INSTALLED);
+  const dry = await setup(["--dry-run"], { states, agents: [CLAUDE] });
+  expect([dry.code, dry.out.includes("claude add"), dry.out.includes("list of marketplaces")]).toEqual([0, false, true]);
+  const nothing = await setup(["--yes", "--products", "none"], { states, agents: [CLAUDE] });
+  expect([nothing.code, nothing.out.includes("list of marketplaces")]).toEqual([0, false]);
 });

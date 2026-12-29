@@ -188,8 +188,13 @@ export function refreshFailed(agent: AgentId, installed: readonly string[]): str
     ...commands.map((command) => `  ${command}`),
   );
 }
-export const pointsElsewhere = (agent: AgentId): string =>
-  `The marketplace named opum in ${AGENT_NAMES[agent]} points somewhere else, so setup left it alone.\n`;
+/** `wanted`: something chosen for this agent would have come from it. */
+export const pointsElsewhere = (agent: AgentId, wanted: boolean): string =>
+  `The marketplace named opum in ${AGENT_NAMES[agent]} points to another source, so setup left it alone${
+    wanted ? " and installed no Opum plugins there" : ""
+  }.\n`;
+export const marketplacesUnread = (agent: AgentId): string =>
+  `Setup couldn't read the list of marketplaces in ${AGENT_NAMES[agent]}, so it changed nothing there. An old version can be the reason: update ${AGENT_NAMES[agent]}, then run opum setup again.\n`;
 
 // ---- the last screen --------------------------------------------------------
 
@@ -311,7 +316,8 @@ export const marketplaceElsewhere = "a marketplace named opum that points somewh
 export const skillsUnread = "setup couldn't read the list of skills";
 export const needsBun = "it needs Bun";
 export const noAgentForIt = "setup uses no coding agent that it works in";
-export const cantInstallWith = (tool: OtherTool): string => `setup can't install with ${tool}`;
+const TOOL_NAMES: Readonly<Record<OtherTool, string>> = { pnpm: "pnpm", yarn: "Yarn", volta: "Volta" };
+export const cantInstallWith = (tool: OtherTool): string => `setup can't install with ${TOOL_NAMES[tool]}`;
 
 // ---- 2.6, Ctrl-C ------------------------------------------------------------
 
@@ -323,7 +329,7 @@ export const stoppedWhileInstalling = (done: readonly string[], underWay: string
 
 /** At the first Ctrl-C during an install, which is not ended by force. */
 export const waitingFor = (manager: "npm" | "bun"): string =>
-  `Waiting for ${manager} to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n`;
+  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n`;
 
 /** After a stop that left an install incomplete. */
 export const stoppedBroken = (done: readonly string[], name: string, repair: string): string =>
