@@ -60,6 +60,7 @@ Lists are separated by commas: --products tasks,context
         NoFolder = "{0} did not name its global folder.`nRun {1} to see why, then run the Opum command again."
         Missing = "This file of Opum Core is missing:`n  {0}`nInstall Core again with:`n  {1}@opum-ai/core@{2}`nThen run the Opum command again."
         NoAnswer = "The command of Opum Core does not answer:`n  {0}`nInstall Core again with:`n  {1}@opum-ai/core@{2}`nThen run this script again."
+        GoneFolder = "The folder you are in no longer exists.`nRun the command again from another folder, for example your home folder."
     }
 
     # PowerShell turns tasks,context into a list; join it again.
@@ -100,7 +101,8 @@ Lists are separated by commas: --products tasks,context
     # or else the start folder. A start in home, above it or in the root of a
     # drive has none. Names are compared, without regard to case.
     function Test-InProject([string]$folder, [string]$start) {
-        $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+        # Without a home folder, the root of the drive stands for it.
+        $userHome = if ($userHome) { $userHome } else { [IO.Path]::GetPathRoot($start) }
         if ((Test-Contain $start $userHome) -or (Get-Ended $start) -eq (Get-Ended ([IO.Path]::GetPathRoot($start)))) { return $false }
         $project = $start
         for ($at = $start; $at; $at = Split-Path -Parent $at) {
@@ -123,7 +125,8 @@ Lists are separated by commas: --products tasks,context
 
     # What a program prints, read as UTF-8, which npm and Bun write, whatever the
     # console's code page is, and also where there is no console. With a time limit
-    # its error output is kept too, and it is ended at the limit.
+    # its error output is kept too, and it is ended at the limit. What it started can
+    # hold the output open after it has ended; then what has arrived is the answer.
     function Read-Program([string]$file, [string]$arguments, [int]$limit = -1, [string]$folder = (Get-Location).ProviderPath) {
         $utf8 = New-Object System.Text.UTF8Encoding $false
         $info = New-Object System.Diagnostics.ProcessStartInfo -Property @{
@@ -142,15 +145,20 @@ Lists are separated by commas: --products tasks,context
         try {
             $process = [Diagnostics.Process]::Start($info)
             $process.StandardInput.Close()
-            $printed = $process.StandardOutput.ReadToEndAsync()
-            $errors = if ($limit -gt 0) { $process.StandardError.ReadToEndAsync() }
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $printed = New-Object System.IO.MemoryStream
+            $errors = New-Object System.IO.MemoryStream
+            $reading = @($process.StandardOutput.BaseStream.CopyToAsync($printed))
+            if ($limit -gt 0) { $reading += $process.StandardError.BaseStream.CopyToAsync($errors) }
             if (-not $process.WaitForExit($limit)) {
                 # With its own children: npm.cmd runs npm in a node of its own.
                 if ($env:SystemRoot) { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $process.Id *> $null }
                 else { $process.Kill() }
-                return @{ Code = -1; Text = ''; Errors = '' }
+                return @{ Code = -1; Text = ''; Errors = ''; TimedOut = $true }
             }
-            @{ Code = $process.ExitCode; Text = $printed.Result.Trim(); Errors = if ($errors) { $errors.Result.Trim() } }
+            $left = if ($limit -gt 0) { [int][Math]::Min(1000, [Math]::Max(0, $limit - $clock.ElapsedMilliseconds)) } else { -1 }
+            $null = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$reading, $left)
+            @{ Code = $process.ExitCode; Text = $utf8.GetString($printed.ToArray()).Trim(); Errors = $utf8.GetString($errors.ToArray()).Trim() }
         } catch {
             return @{ Code = -1; Text = ''; Errors = "$_" }
         }
@@ -174,6 +182,26 @@ Lists are separated by commas: --products tasks,context
     function Format-Typed([string]$typed) {
         $shown = $typed -replace '\p{C}'
         if ($shown.Length -gt 40) { $shown.Substring(0, 40) } else { $shown }
+    }
+
+    # The tool an opum belongs to when the tool itself can't say: by the folder it
+    # lies in, or by what its file starts, as install.sh tells it.
+    function Get-Owner([string]$file, [string]$folder) {
+        $local = $env:LOCALAPPDATA
+        $folders = @(
+            @('volta', $voltaBin),
+            @('pnpm', $env:PNPM_HOME), @('pnpm', $(if ($local) { Join-Path $local 'pnpm' })),
+            @('yarn', $(if ($local) { Join-Path $local 'Yarn/bin' })), @('yarn', $(if ($userHome) { Join-Path $userHome '.yarn/bin' })),
+            @('bun', $(if ($env:BUN_INSTALL) { Join-Path $env:BUN_INSTALL 'bin' } elseif ($userHome) { Join-Path $userHome '.bun/bin' }))
+        )
+        foreach ($known in $folders) {
+            if ($known[1] -and (Test-Folder $known[1]) -and (Test-Contain $known[1] $folder)) { return $known[0] }
+        }
+        $small = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
+        $written = if ($small.Length -lt 8192) { "$(Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue)" }
+        if ($written -match '[\\/]\.pnpm[\\/]|[\\/]store[\\/]v[0-9]+[\\/]links[\\/]') { return 'pnpm' }
+        if ($written -match '[\\/](\.config[\\/]yarn|\.yarn|yarn[\\/]data)[\\/]global[\\/]') { return 'yarn' }
+        if ($written -match '[\\/]\.bun[\\/]install[\\/]global[\\/]') { return 'bun' }
     }
 
     # Options are checked before anything is installed, as install.sh does it.
@@ -202,6 +230,9 @@ Lists are separated by commas: --products tasks,context
     # above it. cmd.exe is told not to look in the current
     # folder. The end of this file puts both settings back.
     $start = (Get-Location -PSProvider FileSystem).ProviderPath
+    if (-not [IO.Directory]::Exists($start)) { return Show-Stop $text.GoneFolder }
+    # A home folder that is empty or no full path counts as none.
+    $userHome = $env:USERPROFILE, $HOME | Where-Object { $_ -and (Test-Folder $_) } | Select-Object -First 1
     $kept = @()
     $skipped = @()
     foreach ($entry in ($env:PATH -split [IO.Path]::PathSeparator)) {
@@ -228,7 +259,7 @@ Lists are separated by commas: --products tasks,context
 
     # Every program from here to setup starts from the root of the drive, so that
     # no project's settings are read. The finally block gives the folder back.
-    Push-Location -LiteralPath ([IO.Path]::GetPathRoot($HOME))
+    Push-Location -LiteralPath ([IO.Path]::GetPathRoot($(if ($userHome) { $userHome } else { $start })))
     try {
         if (-not (Find-Program 'git')) {
             $where = Find-Skipped 'git'
@@ -268,11 +299,13 @@ Lists are separated by commas: --products tasks,context
             foreach ($tool in 'pnpm', 'yarn', 'bun') {
                 $program = Find-Program $tool
                 if (-not $program) { continue }
-                $answer = Read-Program $program $asks[$tool]
+                $answer = Read-Program $program $asks[$tool] -limit 15000
                 if ($answer.Code -eq 0 -and (Test-Same $here $answer.Text)) { $owner = $tool; break }
             }
-            if (-not $owner -and $voltaBin -and (Test-Same $here $voltaBin)) { $owner = 'volta' }
+            if (-not $owner) { $owner = Get-Owner $opum $here }
         }
+        # Another tool's Core stays with its tool. Bun's own is replaced by Bun, where it is there.
+        $other = $owner -and ($owner -ne 'bun' -or -not $bun)
 
         if ($bun -and (-not $npm -or $owner -eq 'bun')) {
             $manager = $bun
@@ -284,7 +317,7 @@ Lists are separated by commas: --products tasks,context
             $bunHome = if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) { Split-Path -Parent $bin.Text }
             elseif (-not $version) { '' }
             elseif ($env:BUN_INSTALL) { $env:BUN_INSTALL }
-            else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.bun' }
+            elseif ($userHome) { Join-Path $userHome '.bun' }
             $globalDir = if ($env:BUN_INSTALL_GLOBAL_DIR) { $env:BUN_INSTALL_GLOBAL_DIR } elseif ($bunHome) { Join-Path $bunHome 'install/global' }
             $root = if ($globalDir) { Join-Path $globalDir 'node_modules' } else { '' }
             $commandFolder = if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) { $bin.Text } elseif ($bunHome) { Join-Path $bunHome 'bin' }
@@ -304,15 +337,18 @@ Lists are separated by commas: --products tasks,context
             $view = 'view @opum-ai/core version --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=500 --fetch-timeout=7000'
             $shown = 'npm.cmd install -g --ignore-scripts '
         }
-        if ($owner -notin 'pnpm', 'yarn', 'volta' -and -not (Test-Folder $root)) {
+        if (-not $other -and -not (Test-Folder $root)) {
             return Show-Stop ($text.NoFolder -f $name, $asked)
         }
 
         $core = if ($root) { Join-Path $root '@opum-ai/core' }
-        if ($owner -in 'pnpm', 'yarn', 'volta') {
-            $has = "$(& $opum --version)".Trim()
+        $silent = $false
+        if ($other) {
+            $has = Get-Answer $opum
             # That tool's Core runs setup itself, if it has the command.
-            $ready = "$(& $opum setup --help)" -cmatch '^Usage: opum setup'
+            $help = if ($has) { Read-Program $opum 'setup --help' -limit 15000 }
+            $silent = -not $has -or $help.TimedOut
+            $ready = -not $silent -and $help.Text -cmatch '^Usage: opum setup'
             $installed = $null
         } else {
             # A manifest that can't be read, or a Core without its command file, counts as no install.
@@ -334,15 +370,17 @@ Lists are separated by commas: --products tasks,context
         # Only npm's folder is tried: make a file in it, or in the nearest one that
         # exists. A Core that may be current is not refused before its version is known.
         $readOnly = $false
-        if ($name -eq 'npm' -and $owner -notin 'pnpm', 'yarn', 'volta' -and -not ($wanted -and $installed -eq $wanted)) {
-            $folder = $root
-            while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
-            try {
-                $probe = Join-Path $folder ".opum-write-test-$PID"
-                [IO.File]::Create($probe).Dispose()
-                [IO.File]::Delete($probe)
-            } catch {
-                $readOnly = $true
+        if ($name -eq 'npm' -and -not $other -and -not ($wanted -and $installed -eq $wanted)) {
+            # The folder of the packages, and the one npm writes the commands to.
+            foreach ($folder in $root, $commandFolder) {
+                while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
+                try {
+                    $probe = Join-Path $folder ".opum-write-test-$PID"
+                    [IO.File]::Create($probe).Dispose()
+                    [IO.File]::Delete($probe)
+                } catch {
+                    $readOnly = $true
+                }
             }
             if ($readOnly -and (-not $installed -or $wanted)) { return Show-Stop ($text.ReadOnly -f $name, $root) }
         }
@@ -355,6 +393,8 @@ Lists are separated by commas: --products tasks,context
                     $null = [IO.Directory]::CreateDirectory($temporary)
                     [IO.File]::WriteAllText((Join-Path $temporary 'package.json'), '{}')
                     $answer = Read-Program $manager $view -limit 15000 -folder $temporary
+                    # Once more when it failed by itself, which is quick. npm retries by itself.
+                    if ($answer.Code -ne 0 -and -not $answer.TimedOut) { $answer = Read-Program $manager $view -limit 15000 -folder $temporary }
                 } finally {
                     if ([IO.Directory]::Exists($temporary)) { [IO.Directory]::Delete($temporary, $true) }
                 }
@@ -378,22 +418,28 @@ Lists are separated by commas: --products tasks,context
             }
         }
 
-        if ($owner -in 'pnpm', 'yarn', 'volta') {
+        # What Bun prints to repair Core: it restores a lost file only when forced.
+        $repair = if ($name -eq 'Bun') { $shown -replace ' -g ', ' -g --force ' } else { $shown }
+        if ($other) {
+            $add = @{ pnpm = 'pnpm add -g '; yarn = 'yarn global add '; volta = 'volta install '; bun = 'bun add -g ' }[$owner]
+            if ($silent) {
+                if ($owner -eq 'bun') { $add = 'bun add -g --force ' }
+                return Show-Stop ($text.NoAnswer -f $opum, $add, $wanted)
+            }
             if (-not $ready) {
-                $add = @{ pnpm = 'pnpm add -g '; yarn = 'yarn global add '; volta = 'volta install ' }[$owner]
                 return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted)
             }
         } elseif ($readOnly -and $installed -ne $wanted) {
             return Show-Stop ($text.ReadOnly -f $name, $root)
         } elseif ($options -contains '--dry-run' -and $installed -ne $wanted) {
-            Write-Host ($text.DryRun -f $shown, $wanted)
+            Write-Host ($text.DryRun -f $(if ($broken) { $repair } else { $shown }), $wanted)
             return Complete-Install 0
         }
         if ($redirected -and $options -notcontains '--yes' -and $options -notcontains '--dry-run') {
             return Show-Stop $text.NoTerminal
         }
 
-        if ($owner -in 'pnpm', 'yarn', 'volta') {
+        if ($other) {
             Write-Host ($text.Already -f $has)
             $entry = $null
         } else {
@@ -414,8 +460,10 @@ Lists are separated by commas: --products tasks,context
                     if ($installing) { Write-Host $text.Interrupted }
                 }
                 if ($global:LASTEXITCODE -ne 0) {
-                    Write-Host ($text.Failed -f $name)
-                    return Complete-Install 1
+                    # npm told to say nothing has left no message to point at.
+                    $said = -not ($name -eq 'npm' -and (Read-Program $manager 'config get loglevel').Text -eq 'silent')
+                    Write-Host $(if ($said) { $text.Failed -f $name } else { $text.FailedSilently -f $name })
+                    return Complete-Install 1 $said
                 }
             }
             # Asked again after npm or Bun has said it worked. Volta keeps what npm
@@ -425,8 +473,8 @@ Lists are separated by commas: --products tasks,context
                 $opum = Get-CommandFile $voltaBin 'opum.exe', 'opum.cmd', 'opum'
                 if ((Get-Answer $opum) -ne $wanted) {
                     $lost = if (-not (Test-Path -LiteralPath $entry)) { $entry } elseif (-not (Test-Path -LiteralPath $command)) { $command }
-                    if ($lost) { Write-Host ($text.Missing -f $lost, $shown, $wanted) }
-                    else { Write-Host ($text.NoAnswer -f $command, $shown, $wanted) }
+                    if ($lost) { Write-Host ($text.Missing -f $lost, $repair, $wanted) }
+                    else { Write-Host ($text.NoAnswer -f $command, $repair, $wanted) }
                     return Complete-Install 1
                 }
                 $entry = $null
