@@ -13,6 +13,18 @@ Start-Sleep -Seconds 2
 $basePath = $env:Path
 $npmcmd = (Get-Command npm.cmd).Source
 
+# Runs a .cmd with no console at all: this script has let go of its own to read the window under test.
+function Invoke-Quiet([string]$command, [string]$arguments) {
+  $start = New-Object Diagnostics.ProcessStartInfo "$env:ComSpec", "/d /s /c `"`"$command`" $arguments 2>&1`""
+  $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+  $start.RedirectStandardOutput = $true; $start.RedirectStandardInput = $true
+  $start.WorkingDirectory = $env:USERPROFILE
+  $p = [Diagnostics.Process]::Start($start)
+  $p.StandardInput.Close()
+  $read = $p.StandardOutput.ReadToEndAsync()
+  if (-not $p.WaitForExit(240000)) { $p.Kill(); return @{ Code = 'timeout'; Text = '' } }
+  return @{ Code = $p.ExitCode; Text = $read.Result.Trim() }
+}
 # A fresh prefix and cache for one scenario; the window inherits them.
 function New-Place([string]$name) {
   $script:Prefix = Join-Path $root "$name\prefix"
@@ -24,7 +36,7 @@ function New-Place([string]$name) {
   $env:npm_config_registry = "http://127.0.0.1:$port/"
   $env:npm_config_update_notifier = 'false'
   $env:Path = "$script:Prefix;$basePath"
-  $global = (& $npmcmd prefix -g | Out-String).Trim()
+  $global = (Invoke-Quiet $npmcmd 'prefix -g').Text
   Write-Result "NPM $npmcmd global=$global"
   if ($global -ne $script:Prefix) { throw "npm's global folder is not the trial's own: $global" }
 }
@@ -68,8 +80,9 @@ function Note-Disk([string]$when) {
 function Note-Truth([string]$when) {
   $opum = Join-Path $script:Prefix 'opum.cmd'
   foreach ($arguments in @('list'), @('tasks', '--version'), @('context', '--version')) {
-    $out = (& $opum @arguments 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' | '
-    Write-Result "TRUTH $when opum $($arguments -join ' ') -> exit $LASTEXITCODE : $($out.Substring(0, [Math]::Min(300, $out.Length)))"
+    $run = Invoke-Quiet $opum ($arguments -join ' ')
+    $out = $run.Text -replace '\s*\r?\n\s*', ' | '
+    Write-Result "TRUTH $when opum $($arguments -join ' ') -> exit $($run.Code) : $($out.Substring(0, [Math]::Min(300, $out.Length)))"
   }
 }
 function Note-Screen([string]$what) {
@@ -114,7 +127,8 @@ function Scenario([string]$shell, [string]$name, [string]$hold, [string]$held, [
   Write-Result "===== $name"
   try {
     New-Place $name
-    & $npmcmd install -g $CoreTgz --ignore-scripts | Out-Null
+    Set-Hold ''
+    Write-Result "CORE install exit $((Invoke-Quiet $npmcmd "install -g `"$CoreTgz`" --ignore-scripts").Code)"
     if ($before) { & $before }
     Set-Hold $hold
     Open-Window $shell "$name-first"
@@ -137,8 +151,8 @@ function Scenario([string]$shell, [string]$name, [string]$hold, [string]$held, [
       Note-Truth "after run again $n"
       Close-Window
       if ($n -eq 1) {
-        $null = & (Join-Path $script:Prefix 'opum.cmd') tasks --version 2>&1; $ok = $LASTEXITCODE -eq 0
-        $null = & (Join-Path $script:Prefix 'opum.cmd') context --version 2>&1; $ok2 = $LASTEXITCODE -eq 0
+        $ok = (Invoke-Quiet (Join-Path $script:Prefix 'opum.cmd') 'tasks --version').Code -eq 0
+        $ok2 = (Invoke-Quiet (Join-Path $script:Prefix 'opum.cmd') 'context --version').Code -eq 0
         Write-Result "VERDICT $name after one run again: tasks starts=$ok context starts=$ok2"
         if ($ok -and $ok2) { break }
       }
@@ -146,6 +160,7 @@ function Scenario([string]$shell, [string]$name, [string]$hold, [string]$held, [
   } catch { $script:Fails++; Write-Result "FAIL $name $($_.Exception.Message)" }
 }
 
+Write-Result "AGENTS on PATH: $((Get-Command claude, codex -ErrorAction SilentlyContinue).Source -join ' ')"
 try {
   $shells = @(@("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", 'ps51'), @((Get-Command pwsh).Source, 'ps7'))
   foreach ($pair in $shells) {
@@ -161,7 +176,7 @@ try {
     }
     if ($Set -eq 'update') {
       Scenario $shell "$s-update" '^tasks-win32-x64- 0.6' 'tasks-win32' 'opum update' 'opum update; [^\r\n]*' {
-        & $npmcmd install -g '@opum-ai/tasks@1.0.1' '@opum-ai/context@1.0.1' --ignore-scripts | Out-Null
+        Write-Result "OLD install exit $((Invoke-Quiet $npmcmd 'install -g @opum-ai/tasks@1.0.1 @opum-ai/context@1.0.1 --ignore-scripts').Code)"
         Note-Disk 'the older version, before update'
         Note-Truth 'the older version, before update'
       }
