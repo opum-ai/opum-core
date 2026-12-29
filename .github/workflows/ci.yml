@@ -49,6 +49,25 @@ jobs:
       - name: typecheck
         run: bun run typecheck
         shell: bash
+      # OCORE-83: the shells install.sh must work in, and ShellCheck on it.
+      - name: install the shells the install script is tested in
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh busybox
+        shell: bash
+      - name: ShellCheck the install script
+        run: shellcheck install/install.sh && shellcheck --version
+        shell: bash
+      - name: the install script stops at a folder its user can't write to (real npm, container)
+        run: |
+          docker run --rm --user node -e HOME=/home/node \
+            -v "$PWD/install:/i:ro" -v "$PWD/test/fixtures/installer/not-writable.sh:/check.sh:ro" \
+            node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 sh /check.sh
+          # A user id without an account, whose HOME Docker sets to /.
+          docker run --rm --user 1234:1234 -e npm_config_cache=/tmp/cache -e npm_config_prefix=/tmp/prefix -e OPUM_VERSION=1.0.3 \
+            -v "$PWD/install:/i:ro" \
+            node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 sh /i/install.sh --dry-run
+        shell: bash
       - name: test
         run: bun test
         shell: bash
@@ -106,6 +125,10 @@ jobs:
           node scripts/prove-manager-detection.mjs --core "$RUNNER_TEMP/manager-detection/opum-ai-core-$version.tgz" --npm "$npm12" | tee "$log"
           grep -E '^MANAGER DETECTION: ALL [1-9][0-9]* PASS' "$log"
         shell: bash
+      - name: install script in this system's shells, bash 3.2 and zsh
+        if: runner.os == 'macOS'
+        run: bun test ./test/install-sh.test.ts
+        shell: bash
       - name: run the published bin under plain Node
         run: node bin/opum.cjs --version
         shell: bash
@@ -126,7 +149,7 @@ jobs:
           fi
         shell: bash
       - name: launcher dispatch, stdio, exit passthrough and program lookup (this OS)
-        run: bun test ./test/launcher-dispatch.test.ts ./test/program-lookup.test.ts ./test/start-program-async.test.ts
+        run: bun test ./test/launcher-dispatch.test.ts ./test/program-lookup.test.ts ./test/start-program-async.test.ts ./test/setup-questions.test.ts
         shell: bash
         env:
           OPUM_LAUNCHER_INTEGRATION: "1"

@@ -9,7 +9,7 @@
  */
 import type { AddPlan, InstallerDeps, InstallerIo } from "../installer/install.js";
 import type { UsableManager } from "../installer/package-manager.js";
-import type { AsyncStartResult } from "../launcher/start-program.js";
+import type { AsyncStartResult, NeverForce } from "../launcher/start-program.js";
 
 export type ProductId = "tasks" | "context" | "tracker";
 export type AgentId = "claude" | "codex";
@@ -58,7 +58,9 @@ export type ProductState =
   | { readonly id: ProductId; readonly kind: "installed"; readonly version: string }
   | { readonly id: ProductId; readonly kind: "outdated"; readonly version: string; readonly latest: string }
   /** It came from another tool; setup leaves it. */
-  | { readonly id: ProductId; readonly kind: "elsewhere"; readonly path: string };
+  | { readonly id: ProductId; readonly kind: "elsewhere"; readonly path: string }
+  /** In the global folder, but not all there: setup installs it again without asking. */
+  | { readonly id: ProductId; readonly kind: "broken" };
 
 export interface AgentFound {
   readonly id: AgentId;
@@ -79,13 +81,15 @@ export interface Facts {
   readonly newerCore: string | null;
   readonly manager:
     | { readonly usable: true; readonly name: UsableManager; readonly version: string }
-    | { readonly usable: false; readonly name: OtherTool };
+    | { readonly usable: false; readonly name: OtherTool; readonly version: string };
   readonly gitVersion: string;
   /** One per product, in the order they are asked about. */
   readonly products: readonly ProductState[];
   /** Null when there is no Bun. */
   readonly bunVersion: string | null;
   readonly agents: readonly AgentFound[];
+  /** What each found agent already has; null when its lists can't be read. */
+  readonly states: Partial<Readonly<Record<AgentId, AgentState | null>>>;
   readonly earlier: readonly EarlierCommand[];
   /** The folder to add to PATH; null when `opum` is on PATH. */
   readonly pathFolder: string | null;
@@ -109,11 +113,21 @@ export interface Probe {
     readonly linuxIds: readonly string[];
   };
   /** The version a program on PATH names, or null when it isn't there. */
-  version(command: "git" | "npm" | "bun"): string | null;
+  version(command: "git" | "npm" | "bun" | OtherTool): string | null;
   onPath(command: string): boolean;
   writable(folder: string): boolean;
   /** True when the folder lies inside the project folder setup was started in. */
   inProject(folder: string): boolean;
+  coreVersion(): string;
+  /** Where the command lies that PATH finds first, or null. */
+  where(command: "bun"): string | null;
+  /** The package's folder is there, whole or not. */
+  present(root: string, name: string): boolean;
+  /**
+   * The version of a global package that is all there: its manifest, its entry
+   * files, its commands and its program for this platform. Null otherwise.
+   */
+  wholeVersion(manager: "npm" | "bun", root: string, name: string): string | null;
 }
 
 export interface CheckDeps {
@@ -129,8 +143,7 @@ export interface Choices {
   readonly products: readonly ProductId[];
   /** Tracker was chosen, Bun is missing or too old, and the answer was yes. */
   readonly installBun: boolean;
-  /** Skill names. */
-  readonly skills: readonly string[];
+  readonly skills: readonly Skill[];
   readonly agents: readonly AgentId[];
 }
 
@@ -150,8 +163,10 @@ export interface Plan {
   readonly right: readonly ProductState[];
   /** Tracker without Bun. */
   readonly leftOut: readonly ProductId[];
-  /** `planAdd` refused these; they count as not installed. */
+  /** These count as not installed. */
   readonly refused: readonly ProductId[];
+  /** Tasks and Context to install, at different registry versions: both are refused. */
+  readonly outOfStep: readonly { readonly id: ProductId; readonly version: string }[];
 }
 
 // ---- questions.ts ----------------------------------------------------------
@@ -184,15 +199,25 @@ export type AgentAction =
   | { readonly kind: "plugin"; readonly name: string };
 
 export type ActionResult =
-  | { readonly kind: "done" }
+  /**
+   * `alsoUpdated`: the marketplace action changed the version of a plugin of
+   * `opum` that was installed before (Codex does, Claude Code does not).
+   */
+  | { readonly kind: "done"; readonly alsoUpdated?: boolean }
   | { readonly kind: "failed"; readonly tries: number }
   | { readonly kind: "timed-out"; readonly tries: number }
   /** A marketplace named `opum` points elsewhere and is left alone. */
   | { readonly kind: "elsewhere" }
+  /** The agent's marketplaces can't be listed, so nothing was done in it. */
+  | { readonly kind: "unreadable" }
   | Stopped;
 
 export interface AgentState {
-  readonly marketplace: "added" | "missing" | "elsewhere";
+  /**
+   * "unreadable": the agent's marketplaces can't be listed. Setup does nothing
+   * in that agent: no add, no refresh, no plugin.
+   */
+  readonly marketplace: "added" | "missing" | "elsewhere" | "unreadable";
   /** Names of the installed plugins of the `opum` marketplace. */
   readonly plugins: readonly string[];
 }
@@ -201,7 +226,7 @@ export interface Agents {
   /** On "stopped" run.ts starts nothing new and ends with 130. */
   find(): Promise<{ readonly kind: "found"; readonly agents: readonly AgentFound[] } | Stopped>;
   /**
-   * Null when the lists can't be read; setup then just installs. On "stopped"
+   * Null when the list of plugins can't be read; setup then just installs. On "stopped"
    * run.ts starts nothing new and ends with 130.
    */
   state(agent: AgentFound): Promise<AgentState | null | Stopped>;
@@ -250,10 +275,10 @@ export interface SetupIo extends InstallerIo {
 
 export interface SetupDeps extends CheckDeps {
   /**
-   * Plan the start of an npm or bun install, with its output shown. Planning
+   * Plan the start of an npm or bun install, its output kept. Planning
    * may block, so all are planned before anything runs side by side.
    */
-  prepareInstall(manager: UsableManager, args: readonly string[]): () => Promise<AsyncStartResult>;
+  prepareInstall(manager: UsableManager, args: readonly string[], watch: NeverForce): () => Promise<AsyncStartResult>;
   readonly readSkills: ReadSkills;
   openQuestions(): Questions;
 }

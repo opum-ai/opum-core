@@ -296,6 +296,8 @@ test("opum update moves an installed pair to one version in one invocation (AC2)
     "--ignore-scripts",
     "@opum-ai/context@2.0.0",
     "@opum-ai/tasks@2.0.0",
+    "--fetch-timeout=120000",
+    "--fetch-retries=1",
   ]);
 });
 
@@ -310,6 +312,8 @@ test("opum update never installs a module the user did not install (AC2)", () =>
     "-g",
     "--ignore-scripts",
     "@opum-ai/tasks@2.0.0",
+    "--fetch-timeout=120000",
+    "--fetch-retries=1",
   ]);
 });
 
@@ -472,7 +476,7 @@ test("opum update updates normally and says nothing about lore when one old and 
   });
   expect(updateAll(io, deps)).toBe(0);
   expect(deps.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", "@opum-ai/tasks@2.0.0"] },
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", "@opum-ai/tasks@2.0.0", "--fetch-timeout=120000", "--fetch-retries=1"] },
   ]);
   expect(io.out).not.toContain("lore");
 });

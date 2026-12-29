@@ -14,6 +14,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
 import {
@@ -39,6 +40,7 @@ import {
   type PackageManager,
   type UsableManager,
 } from "./package-manager.js";
+import { printable } from "../setup/questions.js";
 
 /**
  * The ruled defaults (DEC-330 (a2), opum-ai/opum-doc#2272): Q3 pair-locked add,
@@ -79,7 +81,10 @@ export interface InstallerDeps {
     packageName: string,
     version?: string,
     timeoutMs?: number,
-  ): VersionInfo | null;
+    // null: the lookup failed. undefined: it answered with something unreadable.
+    // `notNetwork` gets the manager's message where the network is not why.
+    notNetwork?: (said: string) => void,
+  ): VersionInfo | null | undefined;
   /** Decides how a printed command is spelled; this machine's when left out. */
   readonly platform?: NodeJS.Platform | undefined;
   installedVersion(manager: PackageManager, packageName: string): string | null;
@@ -355,6 +360,9 @@ function refuseDeprecated(
   return exitCodes.validationOrDrift;
 }
 
+/** For this one command: npm gives up after 2 minutes of silence, with one retry. */
+export const NPM_INSTALL_LIMITS: readonly string[] = ["--fetch-timeout=120000", "--fetch-retries=1"];
+
 /** The install subcommand plus the fixed flags and validated specs. */
 function installArgs(manager: PackageManager, specs: readonly string[]): string[] {
   const verb = manager === "npm" ? "install" : "add";
@@ -383,7 +391,7 @@ function otherFolders(refusal: Extract<ManagerRefusal, { kind: "other" }>): stri
  * command (never the legacy alias) when that prints one exact version, and is
  * never invented when it does not.
  */
-function managerRefusalText(
+export function managerRefusalText(
   refusal: ManagerRefusal,
   operation: "add" | "update",
   moduleId: string | undefined,
@@ -497,7 +505,7 @@ export function planAdd(id: string, io: InstallerIo, deps: InstallerDeps): AddPl
         // The mate's version is a registry version too, so read its metadata:
         // a pair-locked install must not take a deprecated version either.
         const info = deps.versionInfo(manager, module.packageName, mateVersion);
-        if (info === null || info.version !== mateVersion) {
+        if (info == null || info.version !== mateVersion) {
           io.stderr.write(
             `opum: could not read the registry metadata for ${module.packageName}@${mateVersion} from ${manager}; refusing to install an unverified version\n`,
           );
@@ -511,7 +519,7 @@ export function planAdd(id: string, io: InstallerIo, deps: InstallerDeps): AddPl
   }
   if (version === null) {
     const info = deps.versionInfo(manager, module.packageName);
-    if (info === null) {
+    if (info == null) {
       // No unpinned fallback: an install whose version we could not read must
       // refuse, naming the package and the manager (opum-doc review of #10).
       io.stderr.write(
@@ -575,25 +583,91 @@ export function updateAll(
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
-  let unread = false;
-  const watched: InstallerDeps = {
-    ...deps,
-    versionInfo: (...query) => {
-      const info = deps.versionInfo(...query);
-      if (info === null) unread = true;
-      return info;
-    },
-  };
-  const code = updatePairs(detection.manager, io, watched, modules);
+  const lookups = limitedLookups(deps);
+  const code = updatePairs(detection.manager, io, lookups.deps, modules);
   // A registry that did not answer for a product is not asked about Core too.
-  if (!unread) noteNewerCore(detection.manager, io, deps);
+  if (!lookups.unread()) noteNewerCore(detection.manager, io, lookups.deps);
   return code;
 }
 
 const CORE_PACKAGE = "@opum-ai/core";
 
-/** The line is an extra, so its lookup may not hold `opum update` up for longer. */
-const CORE_LOOKUP_TIMEOUT_MS = 10_000;
+/** What the version lookups of one `opum update` may take together, and one of them. */
+const LOOKUPS_TIMEOUT_MS = 40_000;
+const LOOKUP_TIMEOUT_MS = 10_000;
+
+/**
+ * `deps` for one command's version lookups, which share one limit; the installs
+ * don't count against it. After a lookup without an answer no further one is made.
+ */
+export function limitedLookups(deps: InstallerDeps): {
+  readonly deps: InstallerDeps;
+  /** A lookup gave no answer, or one that can't be read. */
+  readonly unread: () => boolean;
+  /** A lookup gave no answer. */
+  readonly dead: () => boolean;
+} {
+  let left = LOOKUPS_TIMEOUT_MS;
+  let unread = false;
+  let dead = false;
+  return {
+    unread: () => unread,
+    dead: () => dead,
+    deps: {
+      ...deps,
+      versionInfo: (manager, packageName, version, _timeoutMs, notNetwork) => {
+        let info: VersionInfo | null | undefined = null;
+        if (left > 0 && !dead) {
+          const began = Date.now();
+          info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left), notNetwork);
+          left -= Date.now() - began;
+        }
+        dead ||= info === null;
+        unread ||= info == null;
+        return info;
+      },
+    },
+  };
+}
+
+/** How much of the manager's message a failed lookup shows. */
+const MOST_MESSAGE = 2_000;
+
+/** One retry after half a second, in place of npm's two after 10 s and more. */
+const NPM_LOOKUP_RETRY = [
+  "--fetch-retries=1",
+  "--fetch-retry-mintimeout=500",
+  "--fetch-retry-maxtimeout=500",
+];
+
+/**
+ * Timeout, refused, DNS or a 5xx, in npm's words or bun's, or our own limit.
+ * Anything else, such as a 404 or a refused login, is not the connection.
+ */
+function isNetworkFailure(result: ManagerRunResult): boolean {
+  return (
+    result.error?.includes("ETIMEDOUT") === true ||
+    /\bcode (E5\d\d|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EPIPE|EIDLETIMEOUT|ERR_SOCKET_TIMEOUT)\b|\bnetwork timeout at:|^(ConnectionRefused|ConnectionClosed|ConnectionReset|DNSResolveFailed|FailedToOpenSocket|Timeout)\b|^5\d\d /m.test(
+      // `color=always` in an .npmrc puts codes between `code` and the code.
+      stripVTControlCharacters(result.stderr),
+    )
+  );
+}
+
+function productName(module: KnownModule): string {
+  return pluginModuleName(module) ?? `Opum ${module.id.charAt(0).toUpperCase()}${module.id.slice(1)}`;
+}
+
+/** The products an install failed for, and how to try again (plan 2.5). */
+function updateFailed(
+  members: readonly KnownModule[],
+  manager: UsableManager,
+  said: boolean,
+): string {
+  const names = members.map(productName);
+  const above = said ? " (its message is above)" : "";
+  return `opum: ${names.join(" and ")}: ${manager} ended with an error${above}. To try again:\n    opum update\n`;
+}
 
 /** The text of plan 2.14. */
 function coreBehind(
@@ -615,8 +689,8 @@ function coreBehind(
 function noteNewerCore(manager: UsableManager, io: InstallerIo, deps: InstallerDeps): void {
   const current = deps.installedVersion(manager, CORE_PACKAGE);
   if (current === null || !isExactVersion(current)) return;
-  const latest = deps.versionInfo(manager, CORE_PACKAGE, undefined, CORE_LOOKUP_TIMEOUT_MS);
-  if (latest === null || latest.deprecated || !isExactVersion(latest.version)) return;
+  const latest = deps.versionInfo(manager, CORE_PACKAGE);
+  if (latest == null || latest.deprecated || !isExactVersion(latest.version)) return;
   if (isNewerVersion(latest.version, current)) {
     const platform = deps.platform ?? process.platform;
     io.stdout.write(coreBehind(latest.version, current, manager, platform));
@@ -692,10 +766,19 @@ function updatePairs(
     plan.push({ members, target: resolved.target });
   }
 
-  for (const { members, target } of plan) {
+  // No limit of ours and no forced end: npm stopped in the middle leaves the
+  // products broken, and npm giving up by itself keeps the old version.
+  const limits = manager === "npm" ? NPM_INSTALL_LIMITS : [];
+  for (const [index, { members, target }] of plan.entries()) {
     const specs = members.map((module) => `${module.packageName}@${target}`);
-    const code = report(deps.run(manager, installArgs(manager, specs)), io);
-    if (code !== 0) return code;
+    const result = deps.run(manager, [...installArgs(manager, specs), ...limits]);
+    const code = report(result, io);
+    if (code !== 0) {
+      io.stderr.write(updateFailed(members, manager, result.stderr !== ""));
+      for (const module of plan.slice(index + 1).flatMap((later) => later.members))
+        io.stderr.write(`${productName(module)} was not tried, because the update before it failed.\n`);
+      return code;
+    }
   }
   return 0;
 }
@@ -738,11 +821,19 @@ function pairTarget(
   // being silently dropped, so the pair is never moved on a partial reading.
   const infos: { module: KnownModule; info: VersionInfo }[] = [];
   for (const module of fullPair) {
-    const info = deps.versionInfo(manager, module.packageName);
-    if (info === null) {
+    let said: string | undefined;
+    const info = deps.versionInfo(manager, module.packageName, undefined, undefined, (text) => {
+      said = text;
+    });
+    if (info == null) {
+      // It can carry what a registry sent.
+      const message = printable(stripVTControlCharacters(said ?? ""), MOST_MESSAGE);
+      if (message !== "") io.stderr.write(message.endsWith("\n") ? message : `${message}\n`);
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
       );
+      // Not after an answer that was merely unreadable, or a refusal such as a 404.
+      if (info === null && said === undefined) io.stderr.write("Check your connection, then run opum update again.\n");
       return { ok: false, exitCode: 1 };
     }
     if (!isExactVersion(info.version))
@@ -764,12 +855,7 @@ function pairTarget(
   // unreadable/unknown; exit 6 says the target is known and not installable.
   const distinct = new Set(infos.map(({ info }) => info.version));
   if (distinct.size > 1) {
-    const named = infos
-      .map(({ module, info }) => `${module.packageName} ${info.version}`)
-      .join(", ");
-    io.stderr.write(
-      `opum: ${pairName(fullPair)} is out of step on the registry (${named}); refusing to move them to different versions\n`,
-    );
+    io.stderr.write(outOfStep(fullPair, infos.map(({ info }) => info.version)));
     return { ok: false, exitCode: 1 };
   }
 
@@ -794,6 +880,12 @@ function pairTarget(
       }),
     };
   return { ok: true, target };
+}
+
+/** The refusal of a pair whose members have different versions on the registry. */
+export function outOfStep(members: readonly KnownModule[], versions: readonly string[]): string {
+  const named = members.map((module, index) => `${module.packageName} ${versions[index]}`).join(", ");
+  return `opum: ${pairName(members)} is out of step on the registry (${named}); refusing to move them to different versions\n`;
 }
 
 /**
@@ -894,7 +986,7 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
     platform: env.platform,
-    versionInfo: (manager, packageName, version, timeoutMs) => {
+    versionInfo: (manager, packageName, version, timeoutMs, notNetwork) => {
       // The lookup must not read a registry from the cwd (opum-doc review of
       // #10): npm and bun take `-g`; pnpm rejects `-g`, so it gets an explicit
       // registry. runManager additionally pins the cwd to packageRoot.
@@ -911,15 +1003,23 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
           : manager === "npm"
             ? ["view", "-g", spec, "version", "deprecated", "--json"]
             : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
+      // One quick retry for a dropped connection or a busy registry. npm also
+      // ends by itself where a wrapper or cmd.exe runs it and the limit reaches
+      // only that.
+      if (manager === "npm" && timeoutMs !== undefined)
+        args.push(...NPM_LOOKUP_RETRY, `--fetch-timeout=${timeoutMs}`);
       const executable = timeoutMs === undefined ? null : managerExecutable(manager, env);
       const result =
         executable === null
           ? runManager(manager, args, env)
           : runExecutable(executable, args, env, timeoutMs);
-      if (result.status !== 0) return null;
+      if (result.status !== 0) {
+        if (!isNetworkFailure(result)) notNetwork?.(result.stderr);
+        return null;
+      }
       // Strip exactly one trailing newline (LF or CRLF). Any other whitespace
       // or text survives and makes parseVersionInfo refuse, never accept.
-      return parseVersionInfo(trimTrailingNewline(result.stdout));
+      return parseVersionInfo(trimTrailingNewline(result.stdout)) ?? undefined;
     },
     installedVersion: (manager, packageName) => {
       const root = globalRoot(manager, env);
