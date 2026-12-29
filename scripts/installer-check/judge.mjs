@@ -7,12 +7,13 @@
 // `pluginId`; src/setup/agents.ts (function `installed`) shows both shapes.
 
 /**
- * The state of one plugin in a `plugin list --json` answer: "installed" only
+ * The state of one product's plugin (`tasks` is `opum-tasks@opum`) in a
+ * `plugin list --json` answer: "installed" only
  * for an entry with the right id, not in a project's or local scope, and not
  * disabled. An answer that can't be read (empty, or not JSON, or no `installed`
  * array) never answers "installed".
  */
-export function pluginState(agent, output, plugin) {
+export function pluginState(agent, output, product) {
   if (typeof output !== "string" || output.trim() === "") return "unreadable";
   let answer;
   try {
@@ -26,7 +27,7 @@ export function pluginState(agent, output, plugin) {
   const entry = list.find((one) => {
     if (one === null || typeof one !== "object") return false;
     const id = agent === "claude" ? one["id"] : one["pluginId"];
-    return id === `${plugin}@opum`;
+    return id === `opum-${product}@opum`;
   });
   if (entry === undefined) return "not installed";
   // A plugin of one project is not installed for the user.

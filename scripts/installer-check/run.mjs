@@ -11,7 +11,7 @@
 // The made-up computers are removed at the end; --keep leaves them for the logs.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -394,6 +394,12 @@ function contents(...folders) {
   let files = 0;
   const walk = (folder) => {
     if (!existsSync(folder)) return;
+    // The two settings files are named directly.
+    if (!statSync(folder).isDirectory()) {
+      files += 1;
+      hash.update(folder).update(readFileSync(folder));
+      return;
+    }
     for (const entry of readdirSync(folder, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const path = join(folder, entry.name);
       if (entry.isSymbolicLink()) {
@@ -463,19 +469,11 @@ async function works(at, what, products = PRODUCTS) {
   }
 }
 
-/** The installed plugin's files: a folder named after it below the agent's plugin folder. */
+/** The installed plugin's own files: both agents keep them in plugins/cache/<marketplace>/<plugin>/<version>. */
 function pluginFiles(root, id) {
-  const walk = (folder, depth) => {
-    if (depth > 6 || !existsSync(folder)) return false;
-    for (const entry of readdirSync(folder, { withFileTypes: true })) {
-      const path = join(folder, entry.name);
-      if (entry.isDirectory() && entry.name === `${id}@opum`) return true;
-      if (entry.isDirectory() && entry.name === `opum-${id}` && existsSync(join(path, "package.json"))) return true;
-      if (entry.isDirectory() && walk(path, depth + 1)) return true;
-    }
-    return false;
-  };
-  return walk(root, 0);
+  const versions = join(root, "cache", "opum", `opum-${id}`);
+  return existsSync(versions) &&
+    readdirSync(versions, { recursive: true }).some((path) => /(^|[\\/])\.(claude|codex)-plugin[\\/]plugin\.json$/.test(String(path)));
 }
 
 /** A plugin that isn't installed or isn't enabled is red; so is an unreadable list. */

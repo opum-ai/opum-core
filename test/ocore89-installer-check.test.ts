@@ -19,32 +19,32 @@ const entry = (agent: "claude" | "codex", extra: Record<string, unknown> = {}) =
 
 for (const agent of ["claude", "codex"] as const) {
   test(`${agent}: an installed and enabled plugin answers "installed"`, () => {
-    assert.equal(pluginState(agent, entry(agent, { scope: "user", enabled: true }), "opum-tasks"), "installed");
-    assert.equal(pluginState(agent, entry(agent, { scope: "user" }), "opum-tasks"), "installed");
+    assert.equal(pluginState(agent, entry(agent, { scope: "user", enabled: true }), "tasks"), "installed");
+    assert.equal(pluginState(agent, entry(agent, { scope: "user" }), "tasks"), "installed");
     // The array shape, and a wrong plugin of the same marketplace.
-    assert.equal(pluginState(agent, JSON.stringify([{ [idField(agent)]: "opum-tasks@opum" }]), "opum-tasks"), "installed");
-    assert.equal(pluginState(agent, entry(agent), "opum-context"), "not installed");
+    assert.equal(pluginState(agent, JSON.stringify([{ [idField(agent)]: "opum-tasks@opum" }]), "tasks"), "installed");
+    assert.equal(pluginState(agent, entry(agent), "context"), "not installed");
   });
 
   test(`${agent}: a plugin that is not installed never answers "installed"`, () => {
-    assert.equal(pluginState(agent, JSON.stringify({ installed: [] }), "opum-tasks"), "not installed");
-    assert.equal(pluginState(agent, entry(agent, { [idField(agent)]: "other@opum" }), "opum-tasks"), "not installed");
+    assert.equal(pluginState(agent, JSON.stringify({ installed: [] }), "tasks"), "not installed");
+    assert.equal(pluginState(agent, entry(agent, { [idField(agent)]: "other@opum" }), "tasks"), "not installed");
     // The marketplace's plain list, which used to pass for an install.
-    assert.equal(pluginState(agent, "opum-tasks@opum   not installed", "opum-tasks"), "unreadable");
+    assert.equal(pluginState(agent, "opum-tasks@opum   not installed", "tasks"), "unreadable");
   });
 
   test(`${agent}: a disabled plugin answers "disabled", never "installed"`, () => {
-    assert.equal(pluginState(agent, entry(agent, { enabled: false }), "opum-tasks"), "disabled");
+    assert.equal(pluginState(agent, entry(agent, { enabled: false }), "tasks"), "disabled");
   });
 
   test(`${agent}: a project's or local plugin is not the user's`, () => {
     for (const scope of ["project", "local"])
-      assert.equal(pluginState(agent, entry(agent, { scope }), "opum-tasks"), "not installed");
+      assert.equal(pluginState(agent, entry(agent, { scope }), "tasks"), "not installed");
   });
 
   test(`${agent}: an empty or unreadable answer never answers "installed"`, () => {
     for (const output of ["", "no json", JSON.stringify({ plugins: [] }), JSON.stringify({ installed: "?" })])
-      assert.equal(pluginState(agent, output, "opum-tasks"), "unreadable");
+      assert.equal(pluginState(agent, output, "tasks"), "unreadable");
   });
 }
 
