@@ -55,10 +55,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pack"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pack"
 
-      - name: install the two agents, each in a folder of its own
+      - name: install the newest of both agents, each in a folder of its own
         run: |
-          npm install -g --prefix "$RUNNER_TEMP/agents/claude" @anthropic-ai/claude-code@2.1.358
-          npm install -g --prefix "$RUNNER_TEMP/agents/codex" @openai/codex@0.180.0
+          npm install -g --prefix "$RUNNER_TEMP/agents/claude" @anthropic-ai/claude-code@latest
+          npm install -g --prefix "$RUNNER_TEMP/agents/codex" @openai/codex@latest
 
       # For the typed answers on Windows; not a dependency of Core.
       - name: install the terminal package
@@ -72,29 +72,62 @@ jobs:
             npm install -g --prefix "$RUNNER_TEMP/npm$major" "npm@$major"
           done
 
-      - name: checks
+      - name: what every step below runs
         run: |
           agents="$RUNNER_TEMP/agents"
           if [ "$RUNNER_OS" = Windows ]; then
-            export NODE_PTY="$RUNNER_TEMP/terminal"
+            echo "NODE_PTY=$(cygpath -w "$RUNNER_TEMP/terminal")" >> "$GITHUB_ENV"
             claude="$(cygpath -w "$agents/claude")" codex="$(cygpath -w "$agents/codex")"
           else
             claude="$agents/claude/bin" codex="$agents/codex/bin"
           fi
-          core=()
+          args="--source $SOURCE --codex $codex"
           if [ "$SOURCE" = pack ]; then
             file="$(ls "$RUNNER_TEMP"/pack/*.tgz)"
             if [ "$RUNNER_OS" = Windows ]; then file="$(cygpath -w "$file")"; fi
-            core=(--core "$file")
+            args="$args --core $file"
           fi
-          node scripts/installer-check/run.mjs --source "$SOURCE" --claude "$claude" --codex "$codex" ${core[@]+"${core[@]}"}
+          { echo "CHECK=$args"; echo "CLAUDE=$claude"; } >> "$GITHUB_ENV"
+
+      # Runner paths have no spaces, so $CHECK is split into its words.
+      - name: broken on purpose, a product that doesn't exist
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only broken
+
+      - name: install, agents, stalled download, update, typed answers
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE"
+
+      - name: the scripts on opum.ai are the repository's
+        if: env.SOURCE == 'npm'
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only site
+
+      - name: Tracker with Bun from npm
+        if: matrix.os == 'ubuntu-24.04'
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only tracker
 
       - name: the same install with npm 11 and 12
         if: runner.os == 'Linux'
         run: |
-          core=()
-          if [ "$SOURCE" = pack ]; then core=(--core "$(ls "$RUNNER_TEMP"/pack/*.tgz)"); fi
           for major in 11 12; do
-            node scripts/installer-check/run.mjs --source "$SOURCE" --only yes --npm "$RUNNER_TEMP/npm$major/bin" \
-              --claude "$RUNNER_TEMP/agents/claude/bin" --codex "$RUNNER_TEMP/agents/codex/bin" ${core[@]+"${core[@]}"}
+            node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only yes --npm "$RUNNER_TEMP/npm$major/bin"
           done
+
+      - name: which Claude Code is the oldest we name
+        if: matrix.os == 'ubuntu-24.04'
+        id: oldest
+        run: |
+          found="$(curl -fsSL https://raw.githubusercontent.com/opum-ai/opum-marketplace/main/installer.json |
+            node -e 'console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).minVersions?.claude ?? "")')"
+          echo "minVersions.claude: ${found:-not there}"
+          if [ -z "$found" ]; then
+            echo "::warning::installer.json names no oldest Claude Code; that install is skipped"
+          fi
+          echo "version=$found" >> "$GITHUB_OUTPUT"
+
+      # Shown as skipped, never as passed, while there is no version to install.
+      - name: install with the oldest Claude Code we name
+        if: matrix.os == 'ubuntu-24.04' && steps.oldest.outputs.version != ''
+        env:
+          OLDEST: ${{ steps.oldest.outputs.version }}
+        run: |
+          npm install -g --prefix "$RUNNER_TEMP/agents/oldest" "@anthropic-ai/claude-code@$OLDEST"
+          node scripts/installer-check/run.mjs $CHECK --claude "$RUNNER_TEMP/agents/oldest/bin" --only yes

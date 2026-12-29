@@ -2,10 +2,12 @@
 // its own made-up computer (home, npm global folder and cache).
 //
 //   node run.mjs --source pack|npm --claude <bin folder> --codex <bin folder>
-//                [--core <tarball>] [--npm <bin folder>] [--only a,b]
+//                [--core <tarball>] [--npm <bin folder>] [--node <bin folder>] [--only a,b]
+//
+// Every check prints what it compared. A run without a check is a failure.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -17,21 +19,23 @@ const repo = resolve(here, "..", "..");
 const value = (flag, other) => (process.argv.includes(flag) ? process.argv[process.argv.indexOf(flag) + 1] : other);
 const source = value("--source", "pack");
 const AGENTS = { claude: value("--claude"), codex: value("--codex") };
-// Context until the Tasks plugin is small (OTSK-754): its download can take
-// longer than everything else together.
-const PRODUCTS = value("--products", "context");
+const PRODUCTS = "tasks,context";
 const SHELLS = WINDOWS ? ["powershell", "pwsh"] : process.platform === "darwin" ? ["sh", "zsh"] : ["sh"];
-/** What was published before this Core, for the update. */
-const BEFORE = ["@opum-ai/core@1.0.0", "@opum-ai/context@1.0.1", "@opum-ai/tasks@1.0.1", "@opum-ai/tracker@1.0.0"];
+const PUBLIC = "https://registry.npmjs.org/";
+/** The first releases people may still have, for the update. */
+const OLDEST = { core: "1.0.0", context: "1.0.1", tasks: "1.0.1", tracker: "1.0.0" };
 
 let failures = 0;
 let checks = 0;
-function check(what, ok, shown = "") {
+function report(ok, what, compared, shown = "") {
   checks += 1;
   if (!ok) failures += 1;
-  console.log(`${ok ? "PASS" : "FAIL"} ${what}`);
+  console.log(`${ok ? "PASS" : "FAIL"} ${what}: ${compared}`);
   if (!ok && shown) console.log(shown.slice(-4000));
 }
+const same = (what, got, expected, shown) => report(got === expected, what, `got ${got}, expected ${expected}`, shown);
+const holds = (what, text, part) =>
+  report(text.includes(part), what, `looked for "${part}" in ${text.length} characters`, text);
 
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
 function world(agents) {
@@ -44,7 +48,8 @@ function world(agents) {
     ? [`${process.env.SystemRoot}\\System32`, `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0`,
         dirname(where("git")), dirname(where("pwsh"))]
     : ["/usr/bin", "/bin"];
-  const path = [bin, value("--npm"), dirname(process.execPath), ...agents.map((name) => AGENTS[name]), ...system];
+  const path = [bin, value("--npm"), ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)),
+    ...system];
   const env = {
     PATH: path.filter(Boolean).join(delimiter),
     HOME: home,
@@ -62,7 +67,16 @@ function world(agents) {
       ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT, ProgramFiles: process.env.ProgramFiles,
     }),
   };
-  const at = { base, home, prefix, env, agents };
+  const at = { base, home, prefix, env, agents, earlier: new Set(processes().map(([id]) => id)) };
+  // No agent of the machine's own may be found, only the ones installed for this run.
+  for (const name of ["claude", "codex"]) {
+    const found = where(name, env);
+    const wanted = agents.includes(name);
+    if (wanted ? !realpathLike(found).startsWith(realpathLike(AGENTS[name])) : found !== "") {
+      console.log(`${name} in this world is "${found}", ${wanted ? `not the one in ${AGENTS[name]}` : "and none may be"}; stopping`);
+      process.exit(1);
+    }
+  }
   const root = run(at, "npm", ["root", "-g"]);
   console.log(`world ${base}: npm ${where("npm", env)}, global folder ${root.out.trim()}`);
   if (!realpathLike(root.out.trim()).startsWith(realpathLike(prefix))) {
@@ -88,7 +102,8 @@ function run(at, command, args, more = {}) {
 
 /** The public command: the script from the server, into the shell. */
 function scriptCommand(shell, options) {
-  const url = `${server}/install.${WINDOWS ? "ps1" : "sh"}`;
+  // After publishing, the public command from opum.ai (plan 5.3).
+  const url = `${source === "npm" ? "https://opum.ai" : server}/install.${WINDOWS ? "ps1" : "sh"}`;
   if (!WINDOWS)
     return [shell, [...(shell === "zsh" ? ["-f"] : []), "-c", `curl -fsSL ${url} | sh -s -- ${options.join(" ")}`]];
   const text = options.length
@@ -136,22 +151,28 @@ async function typed(at, steps) {
   return { code: code ?? 99, out };
 }
 
-// npm names the packages it installs in its command line, not the folder.
-const ours = (at, line) => line.includes(at.base) || /\bnpm(-cli\.js)?"? .*@opum-ai\//.test(line);
+// npm names what it installs in its command line, not the folder. On a runner nothing else installs Opum.
+const NPM = /^(npm (i|install) |"?[^"]*?node(\.exe)?"? +"?[^"]*npm-cli\.js"? ).*@opum-ai\//;
+const ours = (at, line) => line.includes(at.base) || NPM.test(line);
 
+/** Every process as [id, command line]. */
 function processes() {
   const listed = WINDOWS
-    ? spawnSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object CommandLine"],
-        { encoding: "utf8" })
-    : spawnSync("ps", ["-A", "-o", "command="], { encoding: "utf8" });
-  return listed.stdout.split(/\r?\n/);
+    ? spawnSync("powershell", ["-NoProfile", "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], { encoding: "utf8" })
+    : spawnSync("ps", ["-A", "-o", "pid=,command="], { encoding: "utf8" });
+  return listed.stdout.split(/\r?\n/).map((line) => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
+    .map(([, id, command]) => [id, command]);
 }
 
 /** What is left of this world's programs. A made-up npm shows that the search finds one. */
 async function leftRunning(at) {
-  const control = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "npm-cli.js", "install", "@opum-ai/control"]);
+  const script = join(at.base, "tmp", "npm-cli.js");
+  writeFileSync(script, "setTimeout(() => {}, 60000);\n");
+  const control = spawn(process.execPath, [script, "install", "@opum-ai/control"]);
   await new Promise((later) => setTimeout(later, 1_000));
-  const found = processes().filter((line) => ours(at, line));
+  // What ran before this world was made is someone else's.
+  const found = processes().filter(([id, line]) => !at.earlier.has(id) && ours(at, line)).map(([, line]) => line);
   control.kill("SIGKILL");
   if (!found.some((line) => line.includes("@opum-ai/control"))) return ["the search did not find its control"];
   return found.filter((line) => !line.includes("@opum-ai/control"));
@@ -159,7 +180,7 @@ async function leftRunning(at) {
 
 async function noneLeft(what, at) {
   const left = await leftRunning(at);
-  check(`${what}: nothing left running`, left.length === 0, left.join("\n"));
+  same(`${what}: programs left running`, left.length, 0, left.join("\n"));
 }
 
 /** Every file below these folders, by name and content. */
@@ -186,45 +207,104 @@ const installedFiles = (at) =>
 const version = (at, name) =>
   JSON.parse(readFileSync(join(run(at, "npm", ["root", "-g"]).out.trim(), name, "package.json"), "utf8")).version;
 
-function works(at, what) {
-  for (const args of [["--version"], ...PRODUCTS.split(",").map((id) => [id, "--version"])]) {
+function works(at, what, products = PRODUCTS) {
+  for (const args of [["--version"], ...products.split(",").map((id) => [id, "--version"])]) {
     const done = run(at, "opum", args);
-    check(`${what}: opum ${args.join(" ")} runs`, done.code === 0, done.out);
+    same(`${what}: exit code of opum ${args.join(" ")}`, done.code, 0, done.out);
   }
 }
 
 function listed(at, what) {
   for (const agent of at.agents) {
     const done = run(at, agent, ["plugin", "list"]);
-    for (const id of PRODUCTS.split(","))
-      check(`${what}: ${agent} lists opum-${id}`, done.code === 0 && done.out.includes(`opum-${id}`), done.out);
+    same(`${what}: exit code of ${agent} plugin list`, done.code, 0, done.out);
+    for (const id of PRODUCTS.split(",")) holds(`${what}: ${agent} lists opum-${id}`, done.out, `opum-${id}`);
   }
+}
+
+// npm 12 answers with a list where older ones give one value.
+const view = (at, name, field) =>
+  [JSON.parse(run(at, "npm", ["view", name, field, "--json"], { npm_config_registry: PUBLIC }).out)].flat(2);
+const published = (at, name) => view(at, name, "version").at(-1);
+
+/** The newest published Core below the one under test. */
+function coreBefore(at) {
+  const under = source === "pack" ? JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).version
+    : published(at, "@opum-ai/core");
+  const number = (v) => v.split(".").reduce((sum, part) => sum * 1000 + Number(part), 0);
+  return view(at, "@opum-ai/core", "versions")
+    .filter((v) => /^\d+\.\d+\.\d+$/.test(v) && number(v) < number(under))
+    .sort((a, b) => number(a) - number(b))
+    .at(-1);
+}
+
+function update(what, versions) {
+  const at = world([]);
+  const wanted = versions(at);
+  const specs = Object.entries(wanted).map(([id, v]) => `@opum-ai/${id}@${v}`);
+  const old = run(at, "npm", ["install", "-g", "--ignore-scripts", ...specs], { npm_config_registry: PUBLIC });
+  same(`${what}: exit code of installing ${specs.join(" ")}`, old.code, 0, old.out);
+  const done = install(at, ["--yes", "--products", "none"]);
+  same(`${what}: exit code of the script`, done.code, 0, done.out);
+  holds(`${what}: the script replaces the older Core`, done.out, `Replacing Opum Core ${wanted.core}`);
+  const updated = run(at, "opum", ["update"]);
+  same(`${what}: exit code of opum update`, updated.code, 0, updated.out);
+  for (const id of ["context", "tasks", "tracker"])
+    same(`${what}: ${id} after the update`, version(at, `@opum-ai/${id}`), published(at, `@opum-ai/${id}`), updated.out);
+  for (const id of ["context", "tasks"])
+    same(`${what}: exit code of opum ${id} --version`, run(at, "opum", [id, "--version"]).code, 0);
 }
 
 const withProducts = ["--yes", "--products", PRODUCTS];
 // setup-bun's Bun is not on the path of a world: a new user has none.
 const scenarios = {
+  // Broken on purpose, to see that a refusal is one.
+  broken() {
+    const present = (at, id) => existsSync(join(at.prefix, WINDOWS ? "" : "lib", "node_modules", "@opum-ai", id));
+    // The script itself stops at an option it doesn't know, before it installs.
+    const option = world(["claude"]);
+    const unknown = install(option, ["--yes", "--no-such-option"]);
+    same("an option that doesn't exist: exit code", unknown.code, 2, unknown.out);
+    same("an option that doesn't exist: Core installed", present(option, "core"), false);
+    // Setup refuses a product it doesn't know.
+    const product = world(["claude"]);
+    const done = install(product, ["--yes", "--products", "no-such-product"]);
+    same("a product that doesn't exist: exit code", done.code, 2, done.out);
+    holds("a product that doesn't exist: the refusal", done.out, "no-such-product");
+    for (const id of PRODUCTS.split(",")) same(`a product that doesn't exist: ${id} installed`, present(product, id), false);
+  },
+  // After publishing only: the public scripts are the repository's (plan 5.3).
+  async site() {
+    for (const name of ["install.sh", "install.ps1"]) {
+      const got = await fetch(`https://opum.ai/${name}`);
+      same(`opum.ai/${name}: status`, got.status, 200);
+      const digest = (bytes) => createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+      same(`opum.ai/${name}: same bytes as install/${name}`, digest(Buffer.from(await got.arrayBuffer())),
+        digest(readFileSync(join(repo, "install", name))));
+    }
+  },
   yes() {
     const at = world(["claude", "codex"]);
     for (const [index, shell] of SHELLS.entries()) {
       const one = index === 0 ? at : world(["claude", "codex"]);
       const first = install(one, withProducts, shell);
-      check(`--yes through ${shell}: exit 0`, first.code === 0, first.out);
+      same(`--yes through ${shell}: exit code`, first.code, 0, first.out);
       works(one, shell);
       listed(one, shell);
     }
     const before = installedFiles(at);
     const second = install(at, withProducts);
-    check("second run: exit 0", second.code === 0, second.out);
+    same("second run: exit code", second.code, 0, second.out);
     const after = installedFiles(at);
-    check(`second run: ${before.files} installed files, all equal`, before.files > 0 && before.digest === after.digest);
+    report(before.files > 0, "second run: files to compare", before.files);
+    same(`second run: contents of ${after.files} installed files`, after.digest.slice(0, 16), before.digest.slice(0, 16));
   },
   agents() {
     for (const agents of [["claude"], ["codex"], []]) {
       const what = agents[0] ? `only ${agents[0]}` : "no agent";
       const at = world(agents);
       const done = install(at, withProducts);
-      check(`${what}: exit 0`, done.code === 0, done.out);
+      same(`${what}: exit code`, done.code, 0, done.out);
       works(at, what);
       listed(at, what);
     }
@@ -232,38 +312,34 @@ const scenarios = {
   async stalled() {
     const at = world(["claude"]);
     at.env.npm_config_registry = `${server}/`;
-    await fetch(`${server}/__stall?@opum-ai/${PRODUCTS.split(",")[0]}/-/`);
+    await fetch(`${server}/__stall?@opum-ai/context/-/`);
     const done = install(at, withProducts);
     await fetch(`${server}/__stall`);
-    check("stalled download: exit 6 and the product is named", done.code === 6 && done.out.includes("Not installed"), done.out);
-    check("stalled download: Core still runs", run(at, "opum", ["--version"]).code === 0);
+    same("stalled download: exit code", done.code, 6, done.out);
+    holds("stalled download: the last screen", done.out, "Not installed");
+    same("stalled download: exit code of opum --version", run(at, "opum", ["--version"]).code, 0);
     await noneLeft("stalled download", at);
   },
   update() {
-    const at = world([]);
-    const old = run(at, "npm", ["install", "-g", "--ignore-scripts", ...BEFORE], { npm_config_registry: "https://registry.npmjs.org/" });
-    check("update: the published versions install", old.code === 0, old.out);
-    const done = install(at, ["--yes", "--products", "none"]);
-    check("update: the script replaces the older Core", done.code === 0 && done.out.includes("Replacing Opum Core 1.0.0"), done.out);
-    const updated = run(at, "opum", ["update"]);
-    check("update: opum update exits 0", updated.code === 0, updated.out);
-    for (const id of ["context", "tasks", "tracker"]) {
-      const latest = run(at, "npm", ["view", `@opum-ai/${id}`, "version"]).out.trim();
-      check(`update: ${id} is ${latest}`, version(at, `@opum-ai/${id}`) === latest, updated.out);
-    }
-    for (const id of ["context", "tasks"]) check(`update: opum ${id} runs`, run(at, "opum", [id, "--version"]).code === 0);
+    update("update from the first releases", () => OLDEST);
+    update("update from the newest releases", (at) => ({
+      core: coreBefore(at), context: published(at, "@opum-ai/context"),
+      tasks: published(at, "@opum-ai/tasks"), tracker: published(at, "@opum-ai/tracker"),
+    }));
   },
   async typed() {
     const answered = world(["claude"]);
     const done = await typed(answered, [
       ["Opum Tasks,", "n\r", 1], ["Opum Context,", "y\r", 1], ["Opum Tracker,", "n\r", 1], ["Enter for none:", "\r", 1],
     ]);
-    check("typed answers: exit 0", done.code === 0, done.out);
-    check("typed answers: Context is installed", existsSync(join(run(answered, "npm", ["root", "-g"]).out.trim(), "@opum-ai", "context")));
+    same("typed answers: exit code", done.code, 0, done.out);
+    for (const [id, chosen] of [["context", true], ["tasks", false]])
+      same(`typed answers: ${id} installed`, existsSync(join(run(answered, "npm", ["root", "-g"]).out.trim(), "@opum-ai", id)), chosen);
 
     const asked = world(["claude"]);
     const stopped = await typed(asked, [["Opum Tasks,", "\x03", 1]]);
-    check("Ctrl-C at a question: exit 130", stopped.code === 130 && stopped.out.includes("Nothing else was changed."), stopped.out);
+    same("Ctrl-C at a question: exit code", stopped.code, 130, stopped.out);
+    holds("Ctrl-C at a question: the last screen", stopped.out, "Nothing else was changed.");
     await noneLeft("Ctrl-C at a question", asked);
 
     // A stalled download keeps npm running: one press asks, a second one forces.
@@ -275,17 +351,28 @@ const scenarios = {
       ["Installing Opum Context", "\x03", 5], ["", "\x03", 3],
     ]);
     await fetch(`${server}/__stall`);
-    check("Ctrl-C during an install: exit 130", forced.code === 130, forced.out);
+    same("Ctrl-C during an install: exit code", forced.code, 130, forced.out);
     await noneLeft("Ctrl-C during an install", busy);
   },
+  // Linux only, once: Tracker, with Bun from npm.
+  async tracker() {
+    const at = world(["claude"]);
+    const done = await typed(at, [
+      ["Opum Tasks,", "n\r", 1], ["Opum Context,", "n\r", 1], ["Opum Tracker,", "y\r", 1],
+      ["Install Bun from npm now?", "y\r", 1], ["Enter for none:", "\r", 1],
+    ]);
+    same("Tracker with Bun from npm: exit code", done.code, 0, done.out);
+    works(at, "Tracker with Bun from npm", "tracker");
+  },
 };
+const EVERYWHERE = ["yes", "agents", "stalled", "update", "typed"];
 
 // The server is a process of its own: the checks above wait without it.
 const served = spawn(process.execPath, [join(here, "registry.mjs"), "--repo", repo,
   ...(source === "pack" ? ["--core", value("--core")] : [])], { stdio: ["ignore", "pipe", "inherit"] });
 const server = await new Promise((ready) => served.stdout.once("data", (line) => ready(String(line).trim())));
 try {
-  for (const name of value("--only", Object.keys(scenarios).join(",")).split(",")) {
+  for (const name of value("--only", EVERYWHERE.join(",")).split(",")) {
     console.log(`\n== ${name}`);
     await scenarios[name]();
   }
