@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The one commit of opum-core both jobs build. 61556b05 is #111 before its repair: the control run.
+  CORE_REF: 61556b05593b40665f275d854e5a650bb9ed2f60
+
 jobs:
   close:
     name: window closed (${{ matrix.set }})
@@ -15,16 +19,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [download, extract, second, update]
+        set: [download, extract, second, update, stall]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      # The head of opum-core#111, before the repair of a half-installed product.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          ref: 61556b05593b40665f275d854e5a650bb9ed2f60
+          ref: ${{ env.CORE_REF }}
           path: core
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -32,14 +35,19 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-      - name: build and pack, with the trial's starter in place of the command
+      - name: build and pack; the trial's starter only while the command still refuses setup
         working-directory: core
         shell: bash
         run: |
           git log -1 --format='core %H %cI %s'
           bun install --frozen-lockfile --ignore-scripts
           bun run build
-          cp ../trial/setup/starter.cjs bin/opum.cjs
+          if node bin/opum.cjs setup --help > /dev/null 2>&1; then
+            echo 'COMMAND: the built one, setup is wired'
+          else
+            cp ../trial/setup/starter.cjs bin/opum.cjs
+            echo 'COMMAND: the trial starter, setup is not wired yet'
+          fi
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
           node --version; npm --version
       - name: close a real console window during an install
@@ -55,3 +63,45 @@ jobs:
           Get-Content "$env:RUNNER_TEMP\results\${{ matrix.set }}.log" -Encoding UTF8 -ErrorAction SilentlyContinue
           "--- registry"
           Get-Content "$env:RUNNER_TEMP\results\${{ matrix.set }}-registry.log" -ErrorAction SilentlyContinue
+
+  keys:
+    name: real keys (${{ matrix.set }})
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [all, two]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: ${{ env.CORE_REF }}
+          path: core
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+      - name: build
+        working-directory: core
+        shell: bash
+        run: |
+          git log -1 --format='core %H %cI %s'
+          bun install --frozen-lockfile --ignore-scripts
+          bun run build
+      - name: real keys into a real console window
+        shell: pwsh
+        timeout-minutes: 18
+        run: |
+          $env:CORE = "$env:GITHUB_WORKSPACE\core"
+          if ('${{ matrix.set }}' -eq 'all') { ./trial/keys/all.ps1 -Results "$env:RUNNER_TEMP\keys" }
+          else { ./trial/keys/run.ps1 -Results "$env:RUNNER_TEMP\keys" -Set ${{ matrix.set }} }
+      - name: results
+        if: always()
+        shell: pwsh
+        run: Get-Content "$env:RUNNER_TEMP\keys\${{ matrix.set }}.log" -Encoding UTF8 -ErrorAction SilentlyContinue

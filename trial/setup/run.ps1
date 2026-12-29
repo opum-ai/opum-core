@@ -112,6 +112,7 @@ function Answer-Questions([string]$until, [int]$seconds) {
       if ($q.Success -and (-not $u.Success -or $q.Index -lt $u.Index)) {
         $answer = if ($q.Value -match 'Opum (Tasks|Context),') { 'y' } else { 'n' }
         Write-Result "ASKED $($q.Value.Trim()) answered=$answer"
+        $script:Asked += $q.Value.Trim()
         $script:W.Mark += $q.Index + $q.Length
         Send-Line $answer
         continue
@@ -121,6 +122,24 @@ function Answer-Questions([string]$until, [int]$seconds) {
     Start-Sleep -Milliseconds 300
   }
   $script:Fails++; Write-Result "FAIL $($script:W.Name) never reached /$until/"; return $false
+}
+function Assert-That([bool]$good, [string]$what) {
+  if ($good) { Write-Result "PASS $what" } else { $script:Fails++; Write-Result "FAIL $what" }
+}
+function Test-Starts([string]$product) { (Invoke-Opum @($product, '--version')).Code -eq 0 }
+# What must hold after one run again: every chosen product starts, `opum list` shows a version only for a
+# product that starts, the command ended with 0, and no question came twice.
+function Assert-Repaired([string]$name) {
+  $list = (Invoke-Opum @('list')).Text
+  foreach ($product in 'tasks', 'context') {
+    $starts = Test-Starts $product
+    Assert-That $starts "$name after one run again: $product starts"
+    $shown = $list -match "$product \(opum-$product\)\s+\d"
+    Assert-That (-not $shown -or $starts) "$name after one run again: opum list shows no version for a $product that does not start"
+  }
+  $exit = [regex]::Match("$(Read-Screen)", 'EXIT=(\d+)\.')
+  Assert-That ($exit.Success -and $exit.Groups[1].Value -eq '0') "$name after one run again: exit code 0 (got '$($exit.Groups[1].Value)')"
+  Assert-That (@($script:Asked | Group-Object | Where-Object { $_.Count -gt 1 }).Count -eq 0) "$name after one run again: no question twice ($($script:Asked -join ' / '))"
 }
 function Close-ByButton {
   [void](Read-Screen)
@@ -149,27 +168,47 @@ function Scenario([string]$shell, [string]$name, [string]$hold, [string]$held, [
     Close-ByButton
     Note-Disk 'after the close'
     Note-Truth 'after the close'
+    # Without this the run again would prove nothing.
+    Assert-That (-not ((Test-Starts 'tasks') -and (Test-Starts 'context'))) "$name the close left something that does not start"
     Get-Ours | ForEach-Object { Write-Result "LEFTOVER pid=$($_.ProcessId) stopped by the trial"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Set-Hold ''
     foreach ($n in 1, 2) {
       Open-Window $shell "$name-again$n"
+      $script:Asked = @()
       Send-Command $command
-      [void](Answer-Questions 'EXIT=\d*\.' 300)
+      [void](Answer-Questions 'EXIT=\d+\.' 300)
       Note-Screen "run again $n"
       Note-Disk "after run again $n"
       Note-Truth "after run again $n"
+      if ($n -eq 1) { Assert-Repaired $name }
       Close-Window
-      if ($n -eq 1) {
-        $ok = (Invoke-Opum @('tasks', '--version')).Code -eq 0
-        $ok2 = (Invoke-Opum @('context', '--version')).Code -eq 0
-        Write-Result "VERDICT $name after one run again: tasks starts=$ok context starts=$ok2"
-        if ($ok -and $ok2) { break }
-      }
+      # A second time only to record what it does, when one time was not enough.
+      if ($n -eq 1 -and (Test-Starts 'tasks') -and (Test-Starts 'context')) { break }
     }
   } catch { $script:Fails++; Write-Result "FAIL $name $($_.Exception.Message)" }
 }
 
 Write-Result "AGENTS on PATH: $((Get-Command claude, codex -ErrorAction SilentlyContinue).Source -join ' ')"
+function Stall-Scenario([string]$shell, [string]$name) {
+  Write-Result "===== $name"
+  try {
+    New-Place $name
+    Install-Or-Stop 'CORE' @('install', '-g', $CoreTgz, '--ignore-scripts')
+    Set-Hold '^tasks-win32-x64- 0.6'
+    $script:Asked = @()
+    Open-Window $shell $name
+    Send-Command 'opum setup'
+    [void](Answer-Questions 'EXIT=\d+\.' 420)
+    Note-Screen 'finished with a stopped download'
+    Note-Disk 'finished with a stopped download'
+    Note-Truth 'finished with a stopped download'
+    $exit = [regex]::Match("$(Read-Screen)", 'EXIT=(\d+)\.')
+    Assert-That ($exit.Success -and ((Test-Starts 'tasks') -or $exit.Groups[1].Value -ne '0')) "$name exit 0 only with a Tasks that starts (exit '$($exit.Groups[1].Value)')"
+    Close-Window
+    Set-Hold ''
+  } catch { $script:Fails++; Write-Result "FAIL $name $($_.Exception.Message)" }
+}
+
 try {
   $shells = @(@("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", 'ps51'), @((Get-Command pwsh).Source, 'ps7'))
   foreach ($pair in $shells) {
@@ -183,6 +222,7 @@ try {
     if ($Set -eq 'second') {
       Scenario $shell "$s-second" '^context-win32-x64- 0.6' 'context-win32' 'opum setup' 'Installing Opum Context \.\.\.' $null
     }
+    if ($Set -eq 'stall') { Stall-Scenario $shell "$s-stall" }
     if ($Set -eq 'update') {
       Scenario $shell "$s-update" '^tasks-win32-x64- 0.6' 'tasks-win32' 'opum update' 'opum update; [^\r\n]*' {
         Install-Or-Stop 'OLD' @('install', '-g', '@opum-ai/tasks@1.0.1', '@opum-ai/context@1.0.1', '--ignore-scripts')
@@ -195,3 +235,4 @@ try {
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   Write-Result "END fails=$($script:Fails) $(Get-Date -Format o)"
 }
+if ($script:Fails) { exit 1 }

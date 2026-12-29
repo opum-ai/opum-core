@@ -129,3 +129,4 @@ try {
   Stop-Process -Id $script:Bystander.Id -Force -ErrorAction SilentlyContinue
   Write-Result "END fails=$($script:Fails)"
 }
+if ($script:Fails) { exit 1 }
