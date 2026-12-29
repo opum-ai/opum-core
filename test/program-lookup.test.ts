@@ -259,6 +259,15 @@ posixTest("12: child's PATH is cleaned", () => {
   }
 });
 
+test("one of our own variables replaces every spelling of its name", () => {
+  const env = { ...lookupEnv(tree()), extraEnv: { npm_config_force: "false" } };
+  const base = { NPM_CONFIG_FORCE: "true", Npm_Config_Force: "true", npm_config_force: "true", NPM_CONFIG_REGISTRY: "https://registry.example" };
+  const got = childEnvironment(env, false, base);
+  expect(Object.entries(got).filter(([key]) => key.toLowerCase() === "npm_config_force")).toEqual([["npm_config_force", "false"]]);
+  // Nothing else of the person's settings is lost.
+  expect(got.NPM_CONFIG_REGISTRY).toBe("https://registry.example");
+});
+
 posixTest("13: a module of ours gets the PATH as received, which keeps the user's PATH for hooks", () => {
   const at = tree();
   const env = lookupEnv(at);

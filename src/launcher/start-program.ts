@@ -275,7 +275,13 @@ export function childEnvironment(
   ownModule: boolean,
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const result: NodeJS.ProcessEnv = { ...base, ...env.extraEnv };
+  // One of our own variables replaces every spelling of its name: npm reads
+  // NPM_CONFIG_FORCE too, and on Windows both are the same variable.
+  const ours = new Set(Object.keys(env.extraEnv ?? {}).map((key) => key.toLowerCase()));
+  const result: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(Object.entries(base).filter(([key]) => !ours.has(key.toLowerCase()))),
+    ...env.extraEnv,
+  };
   const names = Object.keys(base).filter(
     (key) => (WINDOWS ? key.toUpperCase() : key) === "PATH",
   );
