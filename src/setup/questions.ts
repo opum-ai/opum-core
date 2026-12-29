@@ -13,7 +13,7 @@
  */
 import { createInterface, type Interface } from "node:readline";
 
-import { ANSWER_Y_OR_N, noSuchName, noSuchNumber } from "./texts.js";
+import { ANSWER_Y_OR_N, noSuchName, noSuchNumber, wrap } from "./texts.js";
 import type { PickItem, Questions } from "./types.js";
 
 export function parseYesNo(line: string): boolean | null {
@@ -198,13 +198,17 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
   /** After a wrong answer, what was pasted or typed behind it answers nothing. */
   const wrong = (text: string): void => {
     typedAhead.length = 0;
-    output.write(text);
+    output.write(wrap(text));
   };
 
   return {
-    async confirm(question) {
+    async confirm(text) {
+      // Only the last line is the prompt: a prompt of one line is redrawn right in every terminal.
+      const question = wrap(text);
+      const asks = question.slice(question.lastIndexOf("\n") + 1);
       for (;;) {
-        const line = await ask(question);
+        if (!stopped) output.write(question.slice(0, question.length - asks.length));
+        const line = await ask(asks);
         if (line === null) return null;
         const value = doubt && line.trim() === "" ? null : parseYesNo(line);
         doubt = false;
@@ -212,7 +216,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
         wrong(ANSWER_Y_OR_N);
       }
     },
-    async pick(list, items) {
+    async pick(text, items) {
+      const list = wrap(text);
       // The list once; a wrong answer repeats only its last line, which asks.
       const asks = list.slice(list.lastIndexOf("\n") + 1);
       if (!stopped) output.write(list.slice(0, list.length - asks.length));

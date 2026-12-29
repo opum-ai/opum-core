@@ -29,6 +29,10 @@ each module). This list equals the set recorded on OCORE-7 and OCORE-2, and a
 change to it is made in all three places and in
 `first-publication-stubs-for-the-opum-core-npm-name.md`.
 
+A release of Core alone, ahead of Tasks and Context, is checked in opum-e2e with
+Core declared as a candidate ahead of the published pair. opum-e2e has no
+checklist for it on its `dev` branch yet.
+
 | package | first version | release path |
 | --- | --- | --- |
 | `@opum-ai/core` | `0.0.0` stub (operator, 18 December), then `1.0.0-rc.N`, then `1.0.0` | `release.yml`, then `release-verify.yml` |

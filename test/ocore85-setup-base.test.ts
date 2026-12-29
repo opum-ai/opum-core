@@ -251,9 +251,9 @@ test("the other texts of section 2, word for word", () => {
   for (const [made, plan] of pairs) expect(made).toBe(plan);
 });
 
-test("the opum command reaches no part of setup but its texts", () => {
+test("the library reaches no part of setup but its texts", () => {
   const read = (file: string) => readFileSync(join(__dirname, "..", file), "utf8");
-  for (const file of ["bin/opum.cjs", "src/cli.ts", "src/index.ts"])
+  for (const file of ["src/cli.ts", "src/index.ts"])
     expect(read(file).match(/setup\/[a-z]+/g)?.filter((part) => part !== "setup/texts") ?? []).toEqual([]);
   expect(read("src/cli.ts")).toContain("./setup/texts.js");
 });

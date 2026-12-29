@@ -104,9 +104,9 @@ interface Selection {
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
   outlastTerminal();
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
-    io.stderr.write(text);
+    io.stderr.write(texts.wrap(text));
     return code;
   };
   const parsed = parseOptions(argv);
@@ -134,9 +134,9 @@ async function checkAndInstall(
   setupDeps: SetupDeps,
   stopped: () => Promise<boolean>,
 ): Promise<number> {
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
-    io.stderr.write(text);
+    io.stderr.write(texts.wrap(text));
     return code;
   };
   const ask = !options.yes && io.terminal;
@@ -154,6 +154,8 @@ async function checkAndInstall(
   say(options.dryRun ? texts.DRY_RUN_TITLE : texts.TITLE);
   say(texts.CHECKING);
   const checked = await runChecks(remarks, { agents: options.agents?.length !== 0 });
+  // A stop during a lookup leaves it unanswered: that is no missing Git and no broken npm.
+  if (await stopped()) return stoppedEarly();
   if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
   const absent = options.agents?.find((id) => !facts.agents.some((agent) => agent.id === id));
@@ -183,10 +185,10 @@ async function checkAndInstall(
   const plan = makePlan(facts, { ...chosen, agents }, find);
   if (plan.outOfStep.length > 0) {
     const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
-    io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
+    io.stderr.write(texts.wrap(outOfStep(members, plan.outOfStep.map(({ version }) => version))));
   }
   for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
-  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
+  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(texts.wrap(text)), say);
   if (await stopped()) return stoppedEarly();
   if (options.dryRun) {
     say(dryRun(facts, plan, deps));
@@ -227,7 +229,7 @@ async function installProducts(
   ask: boolean,
   stopped: () => Promise<boolean>,
 ): Promise<{ readonly done: string[]; readonly without: ReadonlySet<string>; readonly olderBun: string | null } | null> {
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const manager = facts.manager.usable ? facts.manager.name : null;
   const npm = texts.npmCommand(facts.system.platform);
   // Planned before anything runs: the npm question blocks.
@@ -651,7 +653,7 @@ function lastScreen(
   if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + bun + (chosen.missing.length > 0 ? texts.NOT_INSTALLED + chosen.missing.join("") : "");
   else if (!changed) text += texts.NOTHING_TO_CHANGE;
   else {
-    text += texts.DONE + (items.length > 0 ? texts.installed(items) : "") + bun;
+    text += (olderBun === null ? texts.DONE : texts.DONE_WITHOUT_TRACKER) + (items.length > 0 ? texts.installed(items) : "") + bun;
     const paned = present.filter((id) => PRODUCT_PLUGINS[id] !== undefined);
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
