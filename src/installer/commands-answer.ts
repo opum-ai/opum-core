@@ -34,8 +34,8 @@ export function commandFolder(manager: UsableManager, root: string, platform: No
   return platform === "win32" ? dirname(root) : join(dirname(dirname(root)), "bin");
 }
 
-/** Bun's bin folder can be moved on its own, and then only Bun can name it. */
-function movedBunFolder(env: ManagerEnv): string | null {
+/** Bun's bin folder can be moved on its own, so Bun is asked where it is. */
+function saidBunFolder(env: ManagerEnv): string | null {
   const said = runManager("bun", ["pm", "bin", "-g"], env);
   return said.status === 0 ? said.stdout.trim().split(/\r?\n/).pop() || null : null;
 }
@@ -43,7 +43,8 @@ function movedBunFolder(env: ManagerEnv): string | null {
 /**
  * The installed version of a package whose every command answers it, each run by
  * its full path from the manager's own folder and never looked up on PATH; else
- * null. Tracker without a Bun that can start it is judged by its files.
+ * null. The files alone judge Tracker without a Bun that can start it, and a
+ * product whose commands Bun can't locate.
  *
  * Not to be called while npm or Bun is installing: `bun add -g --force` writes
  * every global package anew.
@@ -65,15 +66,15 @@ export function answeringVersion(
   const { version } = manifest;
   const commands = Object.keys(manifest.bin ?? {});
   if (typeof version !== "string" || commands.length === 0) return null;
-  let folder = commandFolder(manager, root, platform);
+  const said = manager === "bun" ? saidBunFolder(env) : null;
+  const folder = said ?? commandFolder(manager, root, platform);
   // Windows: npm writes `name.cmd`, Bun `name.exe`.
   const file = (command: string): string | undefined =>
     (platform === "win32" ? [".cmd", ".exe"] : [""]).map((ext) => join(folder, command + ext)).find((path) => existsSync(path));
-  if (manager === "bun" && file(commands[0]!) === undefined) folder = movedBunFolder(env) ?? folder;
-  if (trackerCannotStart(name, env)) {
-    const entries = Object.values(manifest.bin!).every((entry) => existsSync(join(root, ...name.split("/"), entry)));
-    return entries && commands.every((command) => file(command) !== undefined) ? version : null;
-  }
+  const entries = (): boolean => Object.values(manifest.bin!).every((entry) => existsSync(join(root, ...name.split("/"), entry)));
+  // Where Bun won't name its folder and nothing is in the usual one, only the files can tell.
+  if (manager === "bun" && said === null && commands.every((command) => file(command) === undefined)) return entries() ? version : null;
+  if (trackerCannotStart(name, env)) return entries() && commands.every((command) => file(command) !== undefined) ? version : null;
   const answers = commands.every((command) => {
     const path = file(command);
     if (path === undefined) return false;

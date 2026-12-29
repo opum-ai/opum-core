@@ -659,7 +659,12 @@ export async function updateAllWaiting(
       return INTERRUPTED;
     }
     const code = report({ status: result.status, stdout: result.stdout, stderr: result.stderr + (result.error === undefined ? "" : `${result.error}\n`) }, io);
-    if (code !== 0) return finish(failedPair(io, manager, plan, index, result.stderr !== "", code));
+    if (code !== 0) {
+      const failed = failedPair(io, manager, plan, index, result.stderr !== "", code);
+      // A failed install can still have taken the old commands away.
+      io.stderr.write(repairs(manager, platform, pair, deps));
+      return finish(failed);
+    }
     // npm and Bun can say they worked and leave a command that doesn't start.
     const broken = repairs(manager, platform, pair, deps);
     if (broken !== "") {

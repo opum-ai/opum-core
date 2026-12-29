@@ -110,6 +110,13 @@ test("on Windows the window is to stay open and the repair names npm.cmd; Bun is
   expect(bun.out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
 }, 90_000);
 
+test("a manager that ends with an error and leaves a command silent: the repair is named too", () => {
+  const got = update("fail", 0, { whole: false });
+  expect(got.code).not.toBe(0);
+  expect(got.out).toContain("To try again:\n    opum update\n");
+  expect(got.out).toContain("Opum Context may not start now. To repair it, run:\n");
+}, 90_000);
+
 test("without a press both pairs are installed, and a failure reads as before", () => {
   const ok = update("ok", 0);
   expect([ok.code, ok.out]).toEqual([0, ""]);

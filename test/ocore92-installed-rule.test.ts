@@ -76,16 +76,26 @@ describe("does not count", () => {
   }, 40_000);
 });
 
-test.skipIf(windows)("Bun's moved bin folder is asked of Bun", () => {
+test.skipIf(windows)("Bun says where its commands are; where it can't, the files judge", () => {
   const home = join(base, "bun");
   const modules = join(home, "install", "global", "node_modules");
-  const moved = join(base, "moved");
-  const tools = join(base, "bun-tools");
-  for (const folder of [join(modules, "@opum-ai", "tasks"), moved, tools]) mkdirSync(folder, { recursive: true });
-  writeFileSync(join(modules, "@opum-ai", "tasks", "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" } }));
-  program(moved, "opum-tasks", "echo 1.0.2", "");
+  const folder = join(modules, "@opum-ai", "tasks");
+  const [usual, moved, tools] = [join(home, "bin"), join(base, "moved"), join(base, "bun-tools")] as const;
+  for (const made of [folder, usual, moved, tools]) mkdirSync(made, { recursive: true });
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" } }));
+  const asked = () => answeringVersion("bun", modules, NAME, { packageRoot: base, path: tools });
   program(tools, "bun", `echo "${moved}"`, "");
-  expect(answeringVersion("bun", modules, NAME, { packageRoot: base, path: tools })).toBe("1.0.2");
+  // An old command left in the usual folder is not the one Bun runs.
+  program(usual, "opum-tasks", "echo 1.0.0", "");
+  program(moved, "opum-tasks", "echo 1.0.2", "");
+  expect(asked()).toBe("1.0.2");
+  rmSync(join(moved, "opum-tasks"));
+  expect(asked()).toBeNull();
+  program(tools, "bun", "exit 1", "");
+  rmSync(join(usual, "opum-tasks"));
+  expect(asked()).toBeNull(); // the entry file is missing
+  writeFileSync(join(folder, "cli.js"), "");
+  expect(asked()).toBe("1.0.2");
 });
 
 test.skipIf(windows)("Tracker is judged by its files where no Bun can start it, and by its answer where one can", () => {
