@@ -38,8 +38,9 @@ const cutPoints = (text: string, from: number) => {
 
 const made: string[] = [];
 afterAll(() => {
+  for (const pid of groups) endGroup(pid);
   for (const dir of made) {
-    Bun.spawnSync(["/bin/chmod", "-R", "u+w", dir]);
+    Bun.spawnSync(["/bin/chmod", "-R", "u+rwx", dir]);
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -106,6 +107,7 @@ function machine(options: Machine = {}) {
     npm: npmStub(fx, join(fx, "npm-global")),
     git: "exit 0",
     mktemp: 'exec /usr/bin/mktemp "$@"',
+    pkill: 'exec /usr/bin/pkill "$@"',
     rm: 'exec /bin/rm "$@"',
     rmdir: 'exec /bin/rmdir "$@"',
     sleep: 'exec /bin/sleep "$@"',
@@ -137,10 +139,27 @@ function folders(fx: string): string[] {
     .sort();
 }
 
+/** argv behind the guard: at most `seconds`, and gone with this test run. */
+const guarded = (argv: string[], seconds = 75) => ["/bin/sh", join(fixtures, "guard.sh"), String(seconds), ...argv];
+const groups = new Set<number>();
+const endGroup = (pid: number) => {
+  groups.delete(pid);
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // Nothing of it is left.
+  }
+};
+
 async function spawn(m: Fixture, argv: string[], input: string, env: Record<string, string> = m.env) {
-  const run = Bun.spawn(argv, { env, cwd: m.cwd, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe" });
-  const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
-  return { code, out, err };
+  const run = Bun.spawn(guarded(argv), { env, cwd: m.cwd, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe", detached: true });
+  groups.add(run.pid);
+  try {
+    const [out, err, code] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+    return { code, out, err };
+  } finally {
+    endGroup(run.pid);
+  }
 }
 
 const checked = new Set<string>();
@@ -170,13 +189,17 @@ async function cutsThatRan(m: Fixture, shell: string[], text: string, from: numb
   const left = cutPoints(text, from);
   const worker = async () => {
     for (let length = left.shift(); length !== undefined; length = left.shift()) {
-      await Bun.spawn([...shell, "-s", "--", ...CUT_ARGS], {
+      const run = Bun.spawn(guarded([...shell, "-s", "--", ...CUT_ARGS], 20), {
         env: { ...m.env, STUB_CUT: String(length) },
         cwd: m.cwd,
         stdin: Buffer.from(text.slice(0, length)),
         stdout: "ignore",
         stderr: "ignore",
-      }).exited;
+        detached: true,
+      });
+      groups.add(run.pid);
+      await run.exited;
+      endGroup(run.pid);
     }
   };
   await Promise.all(Array.from({ length: availableParallelism() * 2 }, worker));
@@ -971,6 +994,154 @@ esac`,
     expect(m.log().filter((line) => line.startsWith("read:"))).toEqual([]);
   });
 
+  // `curl ... | sh -e` and the like: options of the person's shell change nothing.
+  describe.each(Object.entries(SHELLS))("in %s", (_name, shell) => {
+    test.each([["-e"], ["-u"], ["-C"]])("started with %s it goes on as without", async (option) => {
+      const run = await install(machine(), ["--yes"], [...shell, option]);
+      expect(run.code, run.out + run.err).toBe(0);
+      expect(run.err).toBe("");
+    });
+  });
+
+  test("with pipefail set from outside it goes on as without", async () => {
+    const run = await install(machine(), ["--yes"], ["/bin/bash", "-o", "pipefail"]);
+    expect([run.code, run.err]).toEqual([0, ""]);
+  });
+
+  // Bun's lookup is asked again when it fails, and writes its answer to the same file.
+  test("with -C a lookup by Bun that fails once is asked again", async () => {
+    const m = machine({
+      without: ["npm"],
+      stubs: (fx) => ({
+        bun: `${bunBin(fx)}
+case "$1" in
+  --version) echo 1.3.14 ;;
+  pm) echo x >> "${fx}/tries"
+    n=0; while read -r line; do n=$((n+1)); done < "${fx}/tries"
+    [ "$n" -gt 1 ] || { echo "ConnectionRefused" >&2; exit 1; }
+    echo 1.0.3 ;;
+  add) /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
+    /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
+    ${bunCommand(fx)} ;;
+esac`,
+      }),
+    });
+    const run = await install(m, ["--yes"], [...FIRST, "-C"]);
+    expect(run.code, run.err).toBe(0);
+  });
+
+  // `docker run --user 1234` gives HOME=/.
+  describe.each(Object.entries(SHELLS))("in %s", (_name, shell) => {
+    test.each([["/", "/"], ["//", "//"], ["empty", ""], ["unset", undefined]])("HOME %s installs", async (_label, home) => {
+      const m = machine();
+      if (home === undefined) delete (m.env as Record<string, string | undefined>).HOME;
+      else m.env.HOME = home;
+      const run = await install(m, ["--yes"], shell);
+      expect(run.code, run.err).toBe(0);
+      expect(installs(m)).toHaveLength(1);
+    });
+  });
+
+  test.each(["nowhere", "~", "a/b"])("HOME set to %s ends with a sentence", async (home) => {
+    const m = machine({ env: () => ({ HOME: home }) });
+    const run = await install(m);
+    expect(run.err).toBe(`HOME must be the full path of your home folder. It is "${home}".\n\nNothing was changed.\n`);
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+  }, 20_000);
+
+  test("an npm set to say nothing isn't pointed at for a message", async () => {
+    const m = machine({
+      stubs: (fx) => ({
+        npm: `case "$1 $2" in
+  "root -g") echo "${fx}/npm-global/lib/node_modules" ;;
+  "prefix -g") echo "${fx}/npm-global" ;;
+  "view @opum-ai/core") echo 1.0.3 ;;
+  "config get") echo silent ;;
+  "install -g") exit 1 ;;
+  *) echo 10.9.9 ;;
+esac`,
+      }),
+    });
+    const run = await install(m);
+    expect(run.err).toBe("npm could not install Opum Core.\nTo try again, run the same command.\n");
+    expect(run.code).toBe(1);
+  });
+
+  // A deleted folder has no name a script could count on.
+  test.each(Object.entries(SHELLS))("in %s, a start folder that is gone ends with a sentence", async (_name, shell) => {
+    const m = machine({ cwd: "home/gone", setup: (fx) => mkdirSync(join(fx, "home/gone"), { recursive: true }) });
+    await preflight(m, shell);
+    const run = await spawn(m, ["/bin/sh", "-c", `export PWD; /bin/rmdir "$PWD" && exec ${shell.join(" ")} -s -- --yes`], m.text);
+    expect(run.err).toContain("The folder you are in no longer exists.\nRun the command again from another folder, for example your home folder.\n\nNothing was changed.\n");
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+  });
+
+  // As after `sudo -u` from inside another person's folder: it is there, and can't be looked at.
+  test.skipIf(process.getuid?.() === 0).each(Object.entries(SHELLS))("in %s, a start folder below one that can't be searched installs", async (_name, shell) => {
+    const m = machine({ cwd: "home/locked/sub", setup: (fx) => mkdirSync(join(fx, "home/locked/sub"), { recursive: true }) });
+    await preflight(m, shell);
+    const run = await spawn(m, ["/bin/sh", "-c", `export PWD; /bin/chmod 600 .. && exec ${shell.join(" ")} -s -- --yes`], m.text);
+    chmodSync(join(m.fx, "home/locked"), 0o755);
+    // Core is installed, as before. Setup's own start in such a folder is Node.js's to refuse.
+    expect(run.err).not.toContain("no longer exists");
+    expect(installs(m)).toHaveLength(1);
+  });
+
+  test.each(Object.entries(SHELLS))("in %s, a start folder deleted during the run doesn't hold it", async (_name, shell) => {
+    const m = machine({
+      cwd: "home/gone",
+      setup: (fx) => mkdirSync(join(fx, "home/gone"), { recursive: true }),
+      stubs: (fx) => ({ npm: `[ "$1" != view ] || /bin/rmdir "${fx}/home/gone"\n${npmStub(fx, join(fx, "npm-global"))}` }),
+    });
+    const started = Date.now();
+    await install(m, ["--yes"], shell);
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(installs(m)).toHaveLength(1);
+  });
+
+  test.each(Object.entries(SHELLS))("in %s, the script's temporary folder deleted under it ends the run", async (_name, shell) => {
+    const m = machine({ stubs: (fx) => ({ npm: `[ "$1" != view ] || /bin/rm -rf "${fx}"/opum.*\n${npmStub(fx, join(fx, "npm-global"))}` }) });
+    const run = await install(m, ["--yes"], shell);
+    expect(run.code).toBe(1);
+    expect(run.err).toBe("npm could not install Opum Core.\nTo try again, run the same command.\n\nNothing was changed.\n");
+    expect(installs(m)).toEqual([]);
+  });
+
+  // Another tool's opum that never answers is ended like the script's own.
+  const hanging = (folder: string, body: string): Machine => ({
+    setup: (fx) => {
+      mkdirSync(join(fx, folder), { recursive: true });
+      program(join(fx, folder, "opum"), body);
+    },
+    env: (fx) => ({ PATH: `${fx}/bin:${fx}/${folder}` }),
+  });
+  const NEVER = (m: Fixture, folder: string, command: string) =>
+    `The command of Opum Core does not answer:\n  ${m.fx}/${folder}/opum\nInstall Core again with:\n  ${command}\nThen run this script again.\n\nNothing was changed.\n`;
+
+  test.each([
+    ["pnpm", "home/Library/pnpm", "pnpm add -g @opum-ai/core@1.0.3", 'exec /bin/sleep 60'],
+    ["Yarn", "home/.yarn/bin", "yarn global add @opum-ai/core@1.0.3", 'case "$1" in --version) echo 1.0.2 ;; *) exec /bin/sleep 60 ;; esac'],
+    ["Volta", "home/.volta/bin", "volta install @opum-ai/core@1.0.3", 'exec /bin/sleep 60'],
+    ["Bun without bun", "home/.bun/bin", "bun add -g --force @opum-ai/core@1.0.3", 'exec /bin/sleep 60'],
+  ])("an opum of %s that hangs is named, with its command", async (_name, folder, command, body) => {
+    const m = machine(hanging(folder, body));
+    const run = await install(m);
+    expect(run.err).toBe(NEVER(m, folder, command));
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+  }, 80_000);
+
+  // A launcher that waits for a program of its own: both are ended.
+  test("what a hanging command started is ended with it", async () => {
+    const seconds = `${3000 + Math.floor(Math.random() * 900)}`;
+    const m = machine(hanging("home/Library/pnpm", `/bin/sleep ${seconds}\necho 1.0.2`));
+    expect((await install(m)).code).toBe(1);
+    const running = Bun.spawnSync(["/bin/ps", "-A", "-o", "command="]).stdout.toString();
+    expect(running.split("\n").filter((line) => line === `/bin/sleep ${seconds}`)).toEqual([]);
+  }, 80_000);
+
   test("npm's lookup has a limit and one quick retry", async () => {
     const m = machine();
     await install(m);
@@ -983,12 +1154,15 @@ describe.skipIf(!posixHost).concurrent("install.sh in a terminal", () => {
   // The outer shell stands for the person's own, which Ctrl-C doesn't end.
   const onTerminal = async (m: Fixture, shell: string[], steps: string[]) => {
     await preflight(m, shell);
+    // Behind a closed terminal the guard must not end what is left, or the test couldn't see it.
+    const env = steps.some((step) => step.endsWith("=@close")) ? { ...m.env, GUARD_KEEP: "1" } : m.env;
     writeFileSync(join(m.fx, "install.sh"), m.text);
     const python = Bun.which("python3")!;
     return spawn(
       m,
-      [python, join(fixtures, "pty-run.py"), ...steps, "--", "/bin/sh", "-c", `trap : INT; /bin/cat "$0" | ${shell.join(" ")}`, join(m.fx, "install.sh")],
+      [python, join(fixtures, "pty-run.py"), ...steps, "--", ...guarded(["/bin/sh", "-c", `trap : INT; /bin/cat "$0" | ${shell.join(" ")}`, join(m.fx, "install.sh")], 40)],
       "",
+      env,
     );
   };
 
@@ -1004,7 +1178,7 @@ describe.skipIf(!posixHost).concurrent("install.sh in a terminal", () => {
     await preflight(m, FIRST);
     writeFileSync(join(m.fx, "install.sh"), m.text);
     const python = Bun.which("python3")!;
-    const run = await spawn(m, [python, join(fixtures, "pty-run.py"), "--", "/bin/sh", "-c", `/bin/cat "$0" | ${FIRST.join(" ")} > "$0.out"`, join(m.fx, "install.sh")], "");
+    const run = await spawn(m, [python, join(fixtures, "pty-run.py"), "--", ...guarded(["/bin/sh", "-c", `/bin/cat "$0" | ${FIRST.join(" ")} > "$0.out"`, join(m.fx, "install.sh")], 40)], "");
     expect(run.out).toContain("There is no terminal here");
     expect(run.code).toBe(1);
   });
@@ -1032,6 +1206,38 @@ esac`,
     expect(run.out).toContain("The install was stopped. If Opum Core does not start, run the same command again.");
     expect(run.out).not.toContain("could not install");
     expect(run.code, run.out).toBe(130);
+  });
+
+  // The terminal closes: the script and everything it started end by themselves.
+  describe.each(Object.entries(SHELLS))("closing the terminal ends everything of %s", (_name, shell) => {
+    const npm = (fx: string, at: string) => `case "$1 $2" in
+  "root -g") echo "${fx}/npm-global/lib/node_modules" ;;
+  "prefix -g") echo "${fx}/npm-global" ;;
+  "view @opum-ai/core") if [ ${at} = view ]; then echo "waiting=" >/dev/tty; exec /bin/sleep 30; fi; echo 1.0.3 ;;
+  "install -g") echo "waiting="; exec /bin/sleep 30 ;;
+  *) echo 10.9.9 ;;
+esac`;
+    const closed = async (options: Machine, expected: string) => {
+      const m = machine(options);
+      const run = await onTerminal(m, shell, [`${expected}=@close`]);
+      expect(run.out).toMatch(/left: \[\] after [0-4]\./);
+    };
+    test.each(["view", "install"])("while npm does %s", async (at) => {
+      await closed({ stubs: (fx) => ({ npm: npm(fx, at) }) }, "waiting");
+    });
+    test("while Bun looks up the version", async () => {
+      await closed({ without: ["npm"], stubs: () => ({ bun: 'case "$1" in pm) echo "waiting=" >/dev/tty; exec /bin/sleep 30 ;; *) echo 1.3.14 ;; esac' }) }, "waiting");
+    });
+    test("while the installed command is asked for its version", async () => {
+      const m = machine();
+      core(m, "1.0.3");
+      program(join(m.fx, "npm-global/bin/opum"), 'echo "waiting=" >/dev/tty; exec /bin/sleep 30');
+      const run = await onTerminal(m, shell, ["waiting=@close"]);
+      expect(run.out).toMatch(/left: \[\] after [0-4]\./);
+    });
+    test("at a question of setup", async () => {
+      await closed({ env: () => ({ STUB_ASK: "1" }) }, "first? ");
+    });
   });
 
   test.each(Object.entries(SHELLS))("Ctrl-C at a question: %s waits for setup's last words and returns 130", async (_name, shell) => {
@@ -1069,10 +1275,10 @@ describe("the text of install.sh", () => {
     expect(end).toBeGreaterThan(start);
     const forbidden = /(^|[\s;&|("'])(sudo|su|doas|rm|rmdir|unlink|curl|wget)([\s;&|)"']|$)|\.(bashrc|zshrc|zshenv|profile|bash_profile)\b|>>/;
     // The system's own package command for Git and Node.js is a string for a text, not a command.
-    const own = 'rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"';
-    const answer = 'rm -f "$opum_dir/answer" && rmdir "$opum_dir"';
-    expect(code.map((line) => line.trim()).filter((line) => line === own || line === answer)).toHaveLength(2);
-    const commands = code.filter((line) => line.trim() !== own && line.trim() !== answer).map((line) => line.replace(/opum_command='sudo (apt|dnf|pacman|zypper) [A-Za-z -]+'/, ""));
+    // The only removals: the script's own temporary folders, file by file.
+    const own = ['rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null', 'rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null'];
+    expect(code.map((line) => line.trim()).filter((line) => own.includes(line))).toHaveLength(3);
+    const commands = code.filter((line) => !own.includes(line.trim())).map((line) => line.replace(/opum_command='sudo (apt|dnf|pacman|zypper) [A-Za-z -]+'/, ""));
     expect(commands.filter((line) => forbidden.test(line))).toEqual([]);
   });
 });
