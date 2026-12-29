@@ -206,7 +206,7 @@ export function realProbe(env: ManagerEnv): Probe {
         const bin = commandFolder(manager, root, process.platform);
         // Windows: npm writes `name.cmd` shims, Bun `name.exe`.
         // A bin folder moved by Bun's own settings can't be judged.
-        const linked = (command: string): boolean => (manager === "bun" && !existsSync(bin)) ||
+        const linked = (command: string): boolean => (manager === "bun" && (!existsSync(bin) || findExecutable(command, env) !== null)) ||
           (process.platform === "win32" ? [".cmd", ".exe"] : [""]).some((ext) => existsSync(join(bin, command + ext)));
         // The program itself comes in a package of its own for each platform.
         const platform = `${name}-${process.platform}-${process.arch}`;

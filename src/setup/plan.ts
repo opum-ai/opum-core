@@ -3,6 +3,9 @@ import { bunSuffices, PRODUCT_ORDER } from "./checks.js";
 import { BUN_INSTALL_ARGS } from "./texts.js";
 import type { AgentAction, AgentId, Choices, Facts, FindProduct, Plan, ProductId, ProductState, Step } from "./types.js";
 
+/** Bun leaves a package it has already unpacked as it is, a missing file included. Only this puts it back. */
+export const forced = (args: readonly string[]): readonly string[] => [...args.slice(0, -1), "--force", ...args.slice(-1)];
+
 /** The plugin of a product, where the marketplace has one. */
 export const PRODUCT_PLUGINS: Partial<Readonly<Record<ProductId, string>>> = { tasks: "opum-tasks", context: "opum-context" };
 
@@ -38,7 +41,8 @@ export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Pla
       continue;
     }
     if (needsBun) steps.push({ kind: "bun", args: BUN_INSTALL_ARGS });
-    steps.push({ kind: "product", id, version: found.version, args: found.args });
+    const args = state.kind === "broken" && found.manager === "bun" ? forced(found.args) : found.args;
+    steps.push({ kind: "product", id, version: found.version, args });
     present.push(id);
   }
 
