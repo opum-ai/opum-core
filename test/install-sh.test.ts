@@ -1061,7 +1061,7 @@ esac`,
     const m = machine({ cwd: "home/gone", setup: (fx) => mkdirSync(join(fx, "home/gone"), { recursive: true }) });
     await preflight(m, shell);
     const run = await spawn(m, ["/bin/sh", "-c", `/bin/rmdir "$PWD" && exec ${shell.join(" ")} -s -- --yes`], m.text);
-    expect(run.err).toContain("Run the command again from another folder, for example your home folder.");
+    expect(run.err).toContain("The folder you are in no longer exists.\nRun the command again from another folder, for example your home folder.\n\nNothing was changed.\n");
     expect(run.code).toBe(1);
     expect(installs(m)).toEqual([]);
   });

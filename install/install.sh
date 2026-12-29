@@ -146,6 +146,10 @@ opum_install() {
   text_other_folder() {
     opum_say 'Run the command again from another folder, for example your home folder.'
   }
+  text_gone_folder() {
+    opum_say 'The folder you are in no longer exists.'
+    text_other_folder
+  }
   # $1 npm or Bun, $2 what it answered.
   text_unusable() {
     opum_say "$1 gave an answer this script can't use: \"$2\". Nothing was changed. Check your npm settings, for example the file .npmrc in your home folder."
@@ -476,7 +480,7 @@ opum_install() {
   # above it or in /; else the nearest folder with .git below home, else this folder.
   # A folder that has been deleted can give an empty, an old or a relative name.
   opum_start=$(pwd -P 2>/dev/null)
-  { opum_absolute "$opum_start" && [ -d "$opum_start" ]; } || opum_stop text_other_folder
+  { opum_absolute "$opum_start" && [ -d "$opum_start" ]; } || opum_stop text_gone_folder
   opum_home=$(opum_real "${HOME:-/}")
   opum_absolute "$opum_home" || opum_stop text_bad_home "$HOME"
   opum_project=''
