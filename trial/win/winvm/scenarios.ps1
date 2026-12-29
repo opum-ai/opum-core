@@ -5,6 +5,8 @@ if ($env:USERNAME -eq $null -or $env:USERNAME -notlike $(if ($Set -eq 'main') { 
 $out = Join-Path $Trial "results\$env:USERNAME"
 Start-Log $out $Set
 
+# A machine-wide npm setting would win over the user's own folder. Taken off this process only, and said.
+Get-ChildItem Env: | Where-Object { $_.Name -like 'npm_config_*' } | ForEach-Object { Write-Result "IGNORED $($_.Name)=$($_.Value)"; Remove-Item "Env:$($_.Name)" }
 $node = Join-Path $env:USERPROFILE 'node22'
 $npmGlobal = Join-Path $env:APPDATA 'npm'
 # Node 22 of this user only; any Node of the machine is taken off this process's Path.

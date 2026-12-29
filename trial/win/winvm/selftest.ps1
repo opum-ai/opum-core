@@ -2,6 +2,8 @@
 param([string]$Trial, [string]$Pwsh, [string]$Set)
 . (Join-Path $PSScriptRoot 'drive.ps1')
 Start-Log (Join-Path $Trial 'results') $Set
+# A machine-wide npm setting would win over the user's own folder. Taken off this process only, and said.
+Get-ChildItem Env: | Where-Object { $_.Name -like 'npm_config_*' } | ForEach-Object { Write-Result "IGNORED $($_.Name)=$($_.Value)"; Remove-Item "Env:$($_.Name)" }
 $node = Join-Path $env:USERPROFILE 'node22'
 $env:Path = "$node;$env:APPDATA\npm;" + (($env:Path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'node.exe')) }) -join ';')
 $prefix = "$(& (Join-Path $node 'npm.cmd') prefix -g)".Trim()

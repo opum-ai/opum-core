@@ -23,20 +23,27 @@ foreach ($set in 'ascii', 'nonascii') {
   Copy-Item opum-ai-core-1.0.3.tgz "$trial\core.tgz"; Pop-Location
   Copy-Item "$src\install.ps1.under-test" "$trial\install.ps1"
   $command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$src\selftest.ps1`" -Trial $trial -Pwsh `"$pwsh`" -Set $set"
-  if ($set -eq 'ascii') {
-    Start-Process cmd.exe -ArgumentList "/c $command" -Wait
-  } else {
-    # The scheduled-task way, with the environment written into the file the task starts.
-    "@echo off`r`nchcp 65001 >nul`r`nset `"USERPROFILE=$env:USERPROFILE`"`r`nset `"APPDATA=$env:APPDATA`"`r`n$command" | ForEach-Object { [IO.File]::WriteAllText("$trial\task.cmd", $_, (New-Object Text.UTF8Encoding $false)) }
-    schtasks /Create /TN opumtrial /TR "$trial\task.cmd" /SC ONCE /ST 23:59 /IT /F 2>&1 | ForEach-Object { "R|T|$_" }
-    schtasks /Run /TN opumtrial 2>&1 | ForEach-Object { "R|T|$_" }
-    $log = "$trial\results\$set.log"
-    $end = (Get-Date).AddMinutes(7)
-    while ((Get-Date) -lt $end -and -not (Select-String -Path $log -Pattern '^END ' -Quiet -ErrorAction SilentlyContinue)) { Start-Sleep 5 }
-    schtasks /Query /TN opumtrial /V /FO LIST 2>&1 | Select-String 'Status|Last Result|Logon Mode' | ForEach-Object { "R|T|$_" }
-  }
+  Start-Process cmd.exe -ArgumentList "/c $command > $trial\direct.out 2>&1" -Wait
+  Get-Content "$trial\direct.out" -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object { "R|E|$set|$_" }
   Get-Content "$trial\results\$set.log" -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { "R|S|$_" }
   Get-ChildItem "$trial\results" -Filter '*-install-end.txt' -ErrorAction SilentlyContinue | ForEach-Object { $f = $_.BaseName; Get-Content $_.FullName -Encoding UTF8 | Where-Object { $_ } | ForEach-Object { "R|O|$f|$_" } }
   Get-ChildItem "$trial\results" -Filter '*-at-fail.txt' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*control*' } | ForEach-Object { $f = $_.BaseName; Get-Content $_.FullName -Encoding UTF8 | Where-Object { $_ } | Select-Object -Last 12 | ForEach-Object { "R|X|$f|$_" } }
   $env:USERPROFILE = $real.profile; $env:APPDATA = $real.appdata
 }
+
+# The scheduled-task way of starting it in the desktop, as on the VM.
+$t = 'C:\trial-task'
+New-Item -ItemType Directory -Force -Path $t | Out-Null
+[IO.File]::WriteAllText("$t\probe.ps1", @"
+. '$src\drive.ps1'
+Start-Log '$t' 'task'
+try { Open-Window `"`$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe`" 'task'; Send-Line 'Write-Host TYPED-BY-TASK'; [void](Wait-Screen 'TYPED-BY-TASK\n' 30 'keys from a task'); Close-Window } catch { Write-Result "FAIL `$(`$_.Exception.Message)" }
+Write-Result 'END'
+"@)
+[IO.File]::WriteAllText("$t\task.cmd", "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File $t\probe.ps1 > $t\task.out 2>&1`r`n")
+schtasks /Create /TN opumtrial /TR "$t\task.cmd" /SC ONCE /ST 23:59 /IT /F 2>&1 | ForEach-Object { "R|T|$_" }
+schtasks /Run /TN opumtrial 2>&1 | ForEach-Object { "R|T|$_" }
+$end = (Get-Date).AddSeconds(150)
+while ((Get-Date) -lt $end -and -not (Select-String -Path "$t\task.log" -Pattern '^END' -Quiet -ErrorAction SilentlyContinue)) { Start-Sleep 3 }
+Get-Content "$t\task.log", "$t\task.out" -ErrorAction SilentlyContinue | ForEach-Object { "R|T|$_" }
+schtasks /Query /TN opumtrial /V /FO LIST 2>&1 | Select-String 'Status|Last Result|Run As' | ForEach-Object { "R|T|$_" }

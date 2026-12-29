@@ -29,6 +29,8 @@ if ($psZip) {
   'pwsh unpacked'
 }
 
+# A machine-wide npm setting would win over the user's own folder. Taken off this process only, and said.
+Get-ChildItem Env: | Where-Object { $_.Name -like 'npm_config_*' } | ForEach-Object { "ignoring $($_.Name)=$($_.Value)"; Remove-Item "Env:$($_.Name)" }
 $env:Path = "$node;$env:Path"
 $npm = Join-Path $node 'npm.cmd'
 $folder = "$(& $npm prefix -g)".Trim()
