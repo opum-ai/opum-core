@@ -44,9 +44,10 @@ test("both install scripts know the options src/setup lists, and print its help"
   const inPs1 = (op: string) => [...source.match(new RegExp(`\\$option ${op} ((?:'--[a-z-]+'(?:, )?)+)`))![1]!.matchAll(/--[a-z-]+/g)].map((m) => m[0]);
   const known = [...inPs1("-cin").map((o) => `${o} <list>`), ...inPs1("-cnotin"), "--help"];
   expect(known.sort()).toEqual(listed);
-  // install.sh is step 4's: compared once it is here.
-  const sh = join(__dirname, "..", "install", "install.sh");
-  if (existsSync(sh)) for (const line of HELP.split("\n").filter(Boolean)) expect(readFileSync(sh, "utf8")).toContain(line.replaceAll("'", `'\\''`));
+  // Each line stands in install.sh in single quotes, or in double quotes where it holds an apostrophe.
+  const sh = readFileSync(join(__dirname, "..", "install", "install.sh"), "utf8");
+  const missing = HELP.split("\n").filter((line) => line && !sh.includes(`'${line.replaceAll("'", `'\\''`)}'`) && !sh.includes(`"${line}"`));
+  expect(missing).toEqual([]);
 });
 
 const STUB = `
