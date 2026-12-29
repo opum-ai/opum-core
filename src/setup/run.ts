@@ -104,9 +104,9 @@ interface Selection {
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
   outlastTerminal();
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
-    io.stderr.write(text);
+    io.stderr.write(texts.wrap(text));
     return code;
   };
   const parsed = parseOptions(argv);
@@ -134,9 +134,9 @@ async function checkAndInstall(
   setupDeps: SetupDeps,
   stopped: () => Promise<boolean>,
 ): Promise<number> {
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
-    io.stderr.write(text);
+    io.stderr.write(texts.wrap(text));
     return code;
   };
   const ask = !options.yes && io.terminal;
@@ -185,10 +185,10 @@ async function checkAndInstall(
   const plan = makePlan(facts, { ...chosen, agents }, find);
   if (plan.outOfStep.length > 0) {
     const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
-    io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
+    io.stderr.write(texts.wrap(outOfStep(members, plan.outOfStep.map(({ version }) => version))));
   }
   for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
-  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
+  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(texts.wrap(text)), say);
   if (await stopped()) return stoppedEarly();
   if (options.dryRun) {
     say(dryRun(facts, plan, deps));
@@ -229,7 +229,7 @@ async function installProducts(
   ask: boolean,
   stopped: () => Promise<boolean>,
 ): Promise<{ readonly done: string[]; readonly without: ReadonlySet<string>; readonly olderBun: string | null } | null> {
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const manager = facts.manager.usable ? facts.manager.name : null;
   const npm = texts.npmCommand(facts.system.platform);
   // Planned before anything runs: the npm question blocks.

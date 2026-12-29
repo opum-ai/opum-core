@@ -35,6 +35,37 @@ function series(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
+// ---- the width of everything setup says --------------------------------------
+
+const WIDTH = 80;
+/** A path inside a sentence: from here to the end of its line nothing is broken. */
+const PATH_START = /^(\/|~\/|[A-Za-z]:\\)/;
+
+/** One line broken at blanks, never inside a word; a longer word keeps a line of its own. */
+function fold(line: string, width: number): readonly string[] {
+  const end = line.length - line.trimEnd().length;
+  const words = line.trimEnd().split(" ");
+  const path = words.findIndex((word) => PATH_START.test(word));
+  if (path >= 0) words.splice(path, words.length - path, words.slice(path).join(" "));
+  const out: string[] = [];
+  let at = words[0] as string;
+  for (const word of words.slice(1)) {
+    if (at.length + 1 + word.length <= width) at += ` ${word}`;
+    else {
+      out.push(at);
+      at = word;
+    }
+  }
+  return [...out, at + " ".repeat(end)];
+}
+
+/** Every text setup prints goes through this. An indented line is one to copy, and stays whole. */
+export const wrap = (text: string): string =>
+  text
+    .split("\n")
+    .map((line) => (line.startsWith(" ") || line.trimEnd().length <= WIDTH ? line : fold(line, WIDTH).join("\n")))
+    .join("\n");
+
 // ---- 2.2, the stops setup makes itself --------------------------------------
 
 function stop(...text: readonly string[]): string {
@@ -149,13 +180,17 @@ export function skillList(skills: readonly SkillLine[]): string {
   const rows = skills.flatMap((skill, index) => {
     // The names stand in a column of 22, with at least one space after a longer one.
     const name = skill.name.length < 22 ? skill.name.padEnd(22) : `${skill.name} `;
-    const first = `  ${index + 1}  ${name}${skill.text}${skill.installed ? "  installed" : ""}`;
+    // What doesn't fit goes on below, in the column where it began.
+    const column = 27;
+    const hanging = (head: string, words: string): string[] =>
+      fold(words, WIDTH - column).map((part, at) => `${at === 0 ? head : " ".repeat(column)}${part}`);
+    const first = hanging(`  ${index + 1}  ${name}`, `${skill.text}${skill.installed ? "  installed" : ""}`);
     const remarks = [
       ...(skill.only === null ? [] : [`${AGENT_NAMES[skill.only]} only`]),
       ...(skill.needs === null ? [] : [`Needs ${skill.needs}`]),
       ...skill.notes,
     ];
-    return remarks.length === 0 ? [first] : [first, `${" ".repeat(27)}${remarks.join(". ")}`];
+    return remarks.length === 0 ? first : [...first, ...hanging(" ".repeat(column), remarks.join(". "))];
   });
   return `\n${lines("Which skills do you want for your agents?", ...rows)}Numbers with commas, "all", or Enter for none: `;
 }
@@ -339,12 +374,10 @@ export const stoppedWhileInstalling = (done: readonly string[], underWay: string
 
 /** At the first Ctrl-C during an install, which is not ended by force. */
 export const waitingFor = (manager: "npm" | "bun", platform: NodeJS.Platform): string =>
-  lines(
-    `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes.`,
+  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. ${
     // Closing the window ends npm with it there, and can leave the product broken.
-    ...(platform === "win32" ? ["Keep this window open."] : []),
-    "Press Ctrl-C again to stop at once.",
-  );
+    platform === "win32" ? "Keep this window open. " : ""
+  }Press Ctrl-C again to stop at once.\n`;
 
 /** After a stop that left an install incomplete. */
 export const stoppedBroken = (done: readonly string[], name: string, repair: string): string =>

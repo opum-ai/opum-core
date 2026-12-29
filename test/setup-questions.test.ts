@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import { openQuestions, parsePick, parseYesNo } from "../src/setup/questions.js";
-import { PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js";
+import { wrap, PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js";
 
 /**
  * The questions of `opum setup`. Core runs under Node, so the compiled module
@@ -679,6 +679,9 @@ describe.skipIf(!posix)("in a terminal", () => {
     const seen = terminal([{ ask: long }], [{ expect: "[Y/n]" }, { send: "x\x7fn\r" }], { columns: 24 });
     ended(seen, 0);
     expect(results(seen.text)).toEqual(["false"]);
-    expect(seen.text).toContain(long.trimEnd());
+    // Broken at 80 columns, the answer behind the question's last line.
+    const [head, tail] = wrap(long).trimEnd().split("\n");
+    expect(seen.text).toContain(head as string);
+    expect(seen.text).toContain(tail as string);
   });
 });
