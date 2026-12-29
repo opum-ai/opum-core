@@ -606,3 +606,87 @@ runTest("Windows opum add reaches the package manager through the shell-free pat
   expect(normalizedCwd).toBe(realpathSync(repoRoot).toLowerCase());
   expect(normalizedCwd).not.toBe(realpathSync(hostile).toLowerCase());
 });
+
+/** A Node installation's npm.cmd whose npm says where its global folder is. */
+function npmInstallation(prefix: string, answer: "prefix script" | "older npm" | "failure") {
+  const dir = fixtureDir();
+  const shim = join(dir, "npm.cmd");
+  writeFileSync(shim, NPM_CMD);
+  const bundled = writeEntry(dir, "node_modules/npm/bin/npm-cli.js");
+  const say = `process.stdout.write(${JSON.stringify(prefix)} + "\\n");\n`;
+  if (answer === "older npm")
+    writeFileSync(bundled, `if (process.argv.slice(2).join(" ") === "prefix -g") ${say}`);
+  else
+    writeFileSync(
+      join(dirname(bundled), "npm-prefix.js"),
+      answer === "failure" ? `${say}process.exitCode = 1;\n` : say,
+    );
+  return { shim, bundled };
+}
+
+test("npm.cmd starts the npm of the global folder first, then Node's own", () => {
+  const upgraded = fixtureDir();
+  const global = writeEntry(upgraded, "node_modules/npm/bin/npm-cli.js");
+  for (const answer of ["prefix script", "older npm"] as const) {
+    const { shim } = npmInstallation(upgraded, answer);
+    expect(planLaunch(shim, ["a b"], WIN).argv).toEqual([global, "a b"]);
+    const none = npmInstallation(fixtureDir(), answer);
+    expect(planLaunch(none.shim, ["a b"], WIN).argv).toEqual([none.bundled, "a b"]);
+  }
+  const failed = npmInstallation(upgraded, "failure");
+  expect(planLaunch(failed.shim, ["a b"], WIN).argv).toEqual([failed.bundled, "a b"]);
+});
+
+test("npm from the global folder is refused when that folder is in the project", () => {
+  const project = fixtureDir();
+  writeEntry(project, "prefix", "node_modules/npm/bin/npm-cli.js");
+  const { shim } = npmInstallation(join(project, "prefix"), "prefix script");
+  const env = { ...WIN, startFolder: project, home: fixtureDir() };
+  expect(() => planLaunch(shim, SAFE, env)).toThrow("doesn't start programs from there");
+});
+
+/** The file cmd-shim writes for a program it starts itself. */
+const EXE_CMD = [
+  "@ECHO off",
+  "GOTO start",
+  ":find_dp0",
+  "SET dp0=%~dp0",
+  "EXIT /b",
+  ":start",
+  "SETLOCAL",
+  "CALL :find_dp0",
+  '"%dp0%\\node_modules\\x\\bin\\claude.exe"   %*',
+  "",
+].join("\n");
+
+for (const [ending, convert] of BOTH_ENDINGS) {
+  test(`a shim to an .exe starts the .exe itself, also in a folder with & (${ending})`, () => {
+    for (const folder of ["plain", "R&D"]) {
+      const dir = join(fixtureDir(), folder);
+      const exe = writeEntry(dir, "node_modules/x/bin/claude.exe");
+      writeFileSync(join(dir, "claude.cmd"), convert(EXE_CMD));
+      expect(planLaunch(join(dir, "claude.cmd"), HOSTILE, WIN)).toEqual({ file: exe, argv: HOSTILE });
+    }
+  });
+}
+
+test("in a folder with &, a shim that can't be read for certain is refused, never given to cmd.exe", () => {
+  const unsure = [
+    EXE_CMD.replace('"   %*', '" --flag %*'),
+    EXE_CMD.replace("SETLOCAL\n", "SETLOCAL\nSET X=1\n"),
+    `${EXE_CMD}ECHO more\n`,
+    EXE_CMD.replace("claude.exe", "missing.exe"),
+    EXE_CMD.replace("%dp0%\\node_modules", "%dp0%\\..\\..\\node_modules"),
+  ];
+  for (const [folder, safe] of [["R&D", false], ["plain", true]] as const) {
+    const root = join(fixtureDir(), "a", "b");
+    const shim = join(root, folder, "claude.cmd");
+    writeEntry(root, "..", "node_modules/x/bin/claude.exe");
+    writeEntry(root, folder, "node_modules/x/bin/claude.exe");
+    for (const body of unsure) {
+      writeFileSync(shim, body);
+      if (safe) expect(planLaunch(shim, SAFE, WIN).file).toBe("cmd.exe");
+      else expect(() => planLaunch(shim, SAFE, WIN)).toThrow("has an & in its name");
+    }
+  }
+});
