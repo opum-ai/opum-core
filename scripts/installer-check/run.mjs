@@ -167,7 +167,8 @@ const sshLogs = [];
 
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
 async function world(agents) {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "opum-check-")));
+  // The native form also turns a short Windows name (RUNNER~1) into the full one, as where.exe prints it.
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "opum-check-")));
   worlds.push(base);
   const home = join(base, "home");
   const prefix = join(base, "prefix");
