@@ -35,6 +35,8 @@ export interface ProgramOptions {
   readonly packageRoot: string;
   readonly env?: LaunchEnv;
   readonly start?: Start;
+  /** After how long a plugin counts as slow; for tests. */
+  readonly slowAfterMs?: number;
 }
 
 const failed = (error: string): AsyncStartResult => ({
@@ -179,7 +181,7 @@ export function createAgents(options: ProgramOptions): Agents {
     command,
 
     async run(agent, action, slow) {
-      const timer = setTimeout(slow, SLOW_MS);
+      const timer = setTimeout(slow, options.slowAfterMs ?? SLOW_MS);
       try {
         return await act(agent, action);
       } catch (error) {

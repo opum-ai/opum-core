@@ -98,6 +98,18 @@ test("installs a plugin with a limit and a second try, and says how it ended", a
   expect(s.agents.command("codex", plugin)).toBe("codex plugin add a@opum");
 });
 
+test("says once that a plugin is slow, and nothing for a quick one", async () => {
+  const slow = async (took: number, after: number) => {
+    let said = 0;
+    const start: Start = () => new Promise((later) => setTimeout(() => later(answer("done")), took));
+    await createAgents({ packageRoot: "/", start, slowAfterMs: after }).run(found("claude"), plugin, () => said++);
+    await new Promise((later) => setTimeout(later, 60));
+    return said;
+  };
+  expect(await slow(50, 5)).toBe(1);
+  expect(await slow(1, 40)).toBe(0);
+});
+
 test("nothing is changed for a marketplace that is someone else's", async () => {
   const s = stand({ [`claude ${MARKETS}`]: JSON.stringify([ELSEWHERE[1]]) });
   expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "elsewhere" });
