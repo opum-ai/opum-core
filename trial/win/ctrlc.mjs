@@ -44,7 +44,7 @@ for (const [sh, exe] of shells) {
     };
     say("ctrlc", `${name} before`, await works());
 
-    const call = `& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '${script}'))) --yes`;
+    const call = `Set-Location -LiteralPath $env:USERPROFILE; & ([scriptblock]::Create((Get-Content -Raw -LiteralPath '${script}'))) --yes`;
     const registryEnv = { ...env, npm_config_registry: `http://127.0.0.1:${registry.address().port}/` };
     const t = form === "command"
       ? terminal(exe, [...base, "-ExecutionPolicy", "Bypass", "-Command", call], { env: registryEnv })
