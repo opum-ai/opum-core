@@ -1,12 +1,15 @@
 # Real installs with the real agents on the six kinds of machine, started by
 # hand before a release (source: pack) and after publishing (source: npm).
+#
+# After publishing, in this order: first put the scripts on opum.ai (a change in
+# opum-web), then start this check with source: npm. Before that it can't pass.
 name: installer check
 
 on:
   workflow_dispatch:
     inputs:
       source:
-        description: "pack: this commit, from a registry on the machine. npm: what is published."
+        description: "pack: this commit, from a registry on the machine. npm: what is published; only after opum.ai serves the scripts."
         type: choice
         options: [pack, npm]
         default: pack
