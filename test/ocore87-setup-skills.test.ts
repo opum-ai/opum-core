@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import type { Start } from "../src/setup/agents.js";
@@ -116,4 +117,69 @@ test("reads a fresh shallow clone and removes it", async () => {
 test("a clone that fails or is stopped", async () => {
   expect(await createSkillReader({ packageRoot: "/", start: git("failed").start })()).toEqual({ kind: "unreadable" });
   expect(await createSkillReader({ packageRoot: "/", start: git("stopped").start })()).toEqual({ kind: "stopped" });
+});
+
+test.skipIf(process.platform === "win32")("never throws without a temporary folder", async () => {
+  const before = process.env["TMPDIR"];
+  process.env["TMPDIR"] = join(before ?? "/tmp", "opum-no-such-folder", "x");
+  try {
+    expect(tmpdir()).toBe(process.env["TMPDIR"]);
+    expect(await createSkillReader({ packageRoot: "/", start: git("done").start })()).toEqual({ kind: "unreadable" });
+  } finally {
+    if (before === undefined) delete process.env["TMPDIR"];
+    else process.env["TMPDIR"] = before;
+  }
+});
+
+/** Windows and root remove a folder whatever its permissions. */
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a clone that can't be removed is left behind", async () => {
+  let folder = "";
+  const start: Start = async (_command, args) => {
+    folder = args.at(-1) as string;
+    mkdirSync(join(folder, "locked"));
+    writeFileSync(join(folder, "locked", "file"), "");
+    chmodSync(join(folder, "locked"), 0o500);
+    return { outcome: "done", status: 0, stdout: "", stderr: "", tries: 1 };
+  };
+  expect(await createSkillReader({ packageRoot: "/", start })()).toEqual({ kind: "unreadable" });
+  expect(existsSync(folder)).toBe(true);
+  chmodSync(join(folder, "locked"), 0o700);
+  rmSync(folder, { recursive: true, force: true });
+});
+
+test("a file that is too large or a link is not read", async () => {
+  const plain = { ".claude-plugin/marketplace.json": list(...ALL), ".agents/plugins/marketplace.json": list(...ALL) };
+  const read = async (fill: (file: string) => void) => {
+    const stand = git("done", plain);
+    const start: Start = async (command, args, limit) => {
+      const result = await stand.start(command, args, limit);
+      fill(join(args.at(-1) as string, "installer.json"));
+      return result;
+    };
+    return (await createSkillReader({ packageRoot: "/", start })()).kind;
+  };
+  // Padding with spaces keeps the text readable, so only the size decides.
+  expect(await read((file) => writeFileSync(file, data(good).padEnd(1 << 20)))).toBe("read");
+  expect(await read((file) => writeFileSync(file, data(good).padEnd((1 << 20) + 1)))).toBe("unreadable");
+  if (process.platform === "win32") return;
+  const outside = mkdtempSync(join(tmpdir(), "opum-outside-"));
+  writeFileSync(join(outside, "installer.json"), data(good));
+  expect(await read((file) => symlinkSync(join(outside, "installer.json"), file))).toBe("unreadable");
+  rmSync(outside, { recursive: true });
+});
+
+/** The marketplace's skills on 29 December 2026. Core learns them from there only. */
+test("no skill of the marketplace is named in src/", () => {
+  const names = [
+    "diagram-skills", "housekeeping-skills", "opum-output-styles", "plain-english-styles",
+    "proof-skills", "test-skills", "yaml-lsp",
+  ];
+  const source = join(__dirname, "..", "src");
+  const files = readdirSync(source, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts"));
+  expect(files).toContain(join("setup", "skills.ts"));
+  const named = files.flatMap((file) => {
+    const text = readFileSync(join(source, file), "utf8");
+    return names.filter((name) => text.includes(name)).map((name) => `${file}: ${name}`);
+  });
+  expect(named).toEqual([]);
 });

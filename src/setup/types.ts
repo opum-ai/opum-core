@@ -193,10 +193,16 @@ export type ActionResult =
   | { readonly kind: "timed-out"; readonly tries: number }
   /** A marketplace named `opum` points elsewhere and is left alone. */
   | { readonly kind: "elsewhere" }
+  /** The agent's marketplaces can't be listed, so nothing was done in it. */
+  | { readonly kind: "unreadable" }
   | Stopped;
 
 export interface AgentState {
-  readonly marketplace: "added" | "missing" | "elsewhere";
+  /**
+   * "unreadable": the agent's marketplaces can't be listed. Setup does nothing
+   * in that agent: no add, no refresh, no plugin.
+   */
+  readonly marketplace: "added" | "missing" | "elsewhere" | "unreadable";
   /** Names of the installed plugins of the `opum` marketplace. */
   readonly plugins: readonly string[];
 }
@@ -205,7 +211,7 @@ export interface Agents {
   /** On "stopped" run.ts starts nothing new and ends with 130. */
   find(): Promise<{ readonly kind: "found"; readonly agents: readonly AgentFound[] } | Stopped>;
   /**
-   * Null when the lists can't be read; setup then just installs. On "stopped"
+   * Null when the list of plugins can't be read; setup then just installs. On "stopped"
    * run.ts starts nothing new and ends with 130.
    */
   state(agent: AgentFound): Promise<AgentState | null | Stopped>;

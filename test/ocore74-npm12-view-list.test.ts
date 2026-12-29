@@ -174,7 +174,7 @@ test("opum update reads npm 12's answers for both pair members", () => {
   expect(good.runs).toEqual([
     {
       manager: "npm",
-      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.0.0`, `${TASKS}@1.0.0`],
+      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.0.0`, `${TASKS}@1.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"],
     },
   ]);
 

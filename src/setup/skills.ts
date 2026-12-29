@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { KNOWN_MODULES } from "../modules/known-modules.js";
-import { AGENT_IDS, programStarter, type ProgramOptions } from "./agents.js";
+import { AGENT_IDS, PLUGIN_NAME, programStarter, type ProgramOptions } from "./agents.js";
 import type { AgentId, ProductId, ReadSkills, Skill, SkillList } from "./types.js";
 
 export const MARKETPLACE_URL = "https://github.com/opum-ai/opum-marketplace.git";
@@ -25,7 +25,6 @@ const LIST_FILES: Readonly<Record<AgentId, string>> = {
   claude: ".claude-plugin/marketplace.json",
   codex: ".agents/plugins/marketplace.json",
 };
-const PLUGIN_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 /** The earlier names of Tasks and Context, never offered. */
 const RETIRED = ["opum-lore", "opum-quest"];
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
@@ -136,12 +135,16 @@ function readPlain(file: string): string | null {
   }
 }
 
-/** Read the marketplace from a new shallow clone, which is removed again. */
+/**
+ * Read the marketplace from a new shallow clone, which is removed again. It
+ * never throws: the products are installed whether or not this works.
+ */
 export function createSkillReader(options: ProgramOptions): ReadSkills {
   const start = options.start ?? programStarter(options);
   return async () => {
-    const folder = mkdtempSync(join(tmpdir(), "opum-marketplace-"));
+    let folder: string | undefined;
     try {
+      folder = mkdtempSync(join(tmpdir(), "opum-marketplace-"));
       const cloned = await start("git", ["clone", "--quiet", "--depth", "1", "--", MARKETPLACE_URL, folder], {
         timeoutMs: 15_000,
       });
@@ -152,8 +155,14 @@ export function createSkillReader(options: ProgramOptions): ReadSkills {
         codex: readPlain(join(folder, LIST_FILES.codex)),
         data: readPlain(join(folder, "installer.json")),
       });
+    } catch {
+      return { kind: "unreadable" };
     } finally {
-      rmSync(folder, { recursive: true, force: true });
+      try {
+        if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+      } catch {
+        // A copy left in the temporary folder is no reason to stop.
+      }
     }
   };
 }

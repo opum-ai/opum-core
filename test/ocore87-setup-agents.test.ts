@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from "node:path";
 import ts from "typescript";
 
 import type { AsyncStartResult } from "../src/launcher/start-program.js";
-import { createAgents, type Start } from "../src/setup/agents.js";
+import { createAgents, programStarter, type Start } from "../src/setup/agents.js";
 import type { AgentAction, AgentFound, AgentId } from "../src/setup/types.js";
 
 const answer = (outcome: AsyncStartResult["outcome"], stdout = ""): AsyncStartResult => ({
@@ -25,7 +25,7 @@ function stand(output: Record<string, string> = {}, fails: Record<string, AsyncS
     const call = [command, ...args].join(" ");
     calls.push(call);
     limits[call] = limit;
-    return answer(fails[call] ?? "done", output[call] ?? "");
+    return answer(fails[call] ?? "done", output[call] ?? (call.endsWith(MARKETS) ? "[]" : ""));
   };
   return { calls, limits, agents: createAgents({ packageRoot: "/", start }) };
 }
@@ -64,8 +64,7 @@ test("reads where the marketplace named opum comes from", async () => {
   expect(await read("codex", JSON.stringify(codex), JSON.stringify(installed))).toEqual({ marketplace: "added", plugins: ["a"] });
   const claude = [{ id: "a@opum", scope: "user" }, { id: "b@opum", scope: "project" }, { id: "c@opum", scope: "local" }, { id: "d@builtin" }];
   expect(await read("claude", "[]", JSON.stringify(claude))).toEqual({ marketplace: "missing", plugins: ["a"] });
-  expect(await read("claude", "[]", "no json")).toEqual({ marketplace: "missing", plugins: [] });
-  expect(await read("claude", "no json")).toBeNull();
+  expect(await read("claude", "[]", "no json")).toBeNull();
 });
 
 const LIST = "plugin list --json";
@@ -114,18 +113,56 @@ test("says so only when an installed opum plugin changed its version", async () 
   expect(await update(old, old, { codex: "timed-out" })).toEqual({ kind: "timed-out", tries: 2 });
 });
 
-test("with an unreadable list it adds, then updates", async () => {
-  const s = stand({}, { [`claude ${MARKETS}`]: "failed", [`claude ${ADD}`]: "failed" });
-  expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "done", alsoUpdated: false });
-  expect(s.calls).toEqual([`claude ${MARKETS}`, `claude ${ADD}`, `claude ${LIST}`, `claude ${UPDATE.claude}`, `claude ${LIST}`]);
-  expect(s.agents.command("claude", marketplace)).toBe(`claude ${UPDATE.claude}`);
+test("an agent whose marketplaces can't be listed is left alone", async () => {
+  const unread: Array<[Record<string, string>, Record<string, AsyncStartResult["outcome"]>]> = [
+    [{}, { failed: "failed" }],
+    [{}, { late: "timed-out" }],
+    [{ text: "opum  https://example.com/x.git" }, {}],
+    [{ text: '{"other": []}' }, {}],
+    [{ text: '["opum"]' }, {}],
+    [{ text: '[{"url": "https://example.com/x.git"}]' }, {}],
+  ];
+  for (const id of ["claude", "codex"] as const)
+    for (const [output, fails] of unread) {
+      const at = `${id} ${MARKETS}`;
+      const [outcome] = Object.values(fails);
+      const s = stand({ [at]: output["text"] ?? "[]" }, outcome === undefined ? {} : { [at]: outcome });
+      expect(await s.agents.state(found(id))).toEqual({ marketplace: "unreadable", plugins: [] });
+      expect(await s.agents.run(found(id), marketplace, none)).toEqual({ kind: "unreadable" });
+      expect(await s.agents.run(found(id), plugin, none)).toEqual({ kind: "unreadable" });
+      expect(s.calls.every((call) => call === at)).toBe(true);
+    }
+});
+
+test("a plugin asked for first still reads the marketplaces", async () => {
+  const s = stand({ [`claude ${MARKETS}`]: JSON.stringify([ELSEWHERE[1]]) });
+  expect(await s.agents.run(found("claude"), plugin, none)).toEqual({ kind: "elsewhere" });
+  expect(s.calls).toEqual([`claude ${MARKETS}`]);
+});
+
+test("only names a plugin may have come back as installed", async () => {
+  const ids = ["a@opum", "\u001b[2Jx@opum", "--help@opum", "A@opum", `${"a".repeat(65)}@opum`, "b c@opum"];
+  const s = stand({ "claude plugin list --json": JSON.stringify(ids.map((id) => ({ id }))) });
+  expect(await s.agents.state(found("claude"))).toEqual({ marketplace: "missing", plugins: ["a"] });
+});
+
+test("a launch that is refused is a failure and starts nothing", async () => {
+  // A .cmd file that names no program, in a folder with &: Core won't start it on Windows.
+  const top = mkdtempSync(join(tmpdir(), "opum-refused-"));
+  mkdirSync(join(top, "a&b"));
+  const path = join(top, "a&b", "claude.cmd");
+  writeFileSync(path, "");
+  const result = await programStarter({ packageRoot: top, env: { platform: "win32" } })(path, ["--version"], { timeoutMs: 1_000 });
+  expect(result).toMatchObject({ outcome: "failed", tries: 0 });
+  expect(result.error).toContain("&");
+  rmSync(top, { recursive: true });
 });
 
 test("installs a plugin with a limit and a second try, and says how it ended", async () => {
   const s = stand({}, { "claude plugin install b@opum": "failed", "codex plugin add b@opum": "timed-out" });
   expect(await s.agents.run(found("claude"), plugin, none)).toEqual({ kind: "done" });
   expect(await s.agents.run(found("codex"), plugin, none)).toEqual({ kind: "done" });
-  expect(s.calls).toEqual(["claude plugin install a@opum", "codex plugin add a@opum"]);
+  expect(s.calls).toEqual([`claude ${MARKETS}`, "claude plugin install a@opum", `codex ${MARKETS}`, "codex plugin add a@opum"]);
   expect(s.limits["codex plugin add a@opum"]).toEqual({ timeoutMs: 180_000, retry: true });
   expect(await s.agents.run(found("claude"), { kind: "plugin", name: "b" }, none)).toEqual({ kind: "failed", tries: 2 });
   expect(await s.agents.run(found("codex"), { kind: "plugin", name: "b" }, none)).toEqual({ kind: "timed-out", tries: 2 });
@@ -159,9 +196,9 @@ test("a stop is told apart from a failure", async () => {
 });
 
 test("a stop is never read as a list that can't be read", async () => {
-  // The stop comes after a marketplace list that is unreadable, then at the last call of each.
+  // The stop comes at the marketplace list, at the plugin list and at the update.
   for (const at of [`claude ${MARKETS}`, "claude plugin list --json", `claude ${UPDATE.claude}`]) {
-    const s = stand({ [`claude ${MARKETS}`]: "not json" }, { [at]: "stopped" });
+    const s = stand({ [`claude ${MARKETS}`]: THERE }, { [at]: "stopped" });
     expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "stopped" });
     expect(s.calls.at(-1)).toBe(at);
     if (at !== `claude ${UPDATE.claude}`) expect(await s.agents.state(found("claude"))).toEqual({ kind: "stopped" });
