@@ -109,6 +109,9 @@ function Open-Window([string]$shell, [string]$name) {
   $end = (Get-Date).AddSeconds(90)
   while ((Get-Date) -lt $end -and -not ((Test-Path -LiteralPath $pidFile) -and (Get-Content -LiteralPath $pidFile))) { Start-Sleep -Milliseconds 200 }
   if (-not (Test-Path -LiteralPath $pidFile)) { throw "the window of $shell did not start" }
+  # The window is open and may stop on Ctrl-C. This script reads its screen by attaching to its console,
+  # so a press that is still on its way would end the script too: ignore it here from now on.
+  [void][Win]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
   $script:W = @{ Name = $name; Id = [uint32](Get-Content -LiteralPath $pidFile); Mark = 0; Hwnd = [IntPtr]::Zero }
   [void](Wait-Screen 'PS [^\n>]*>' 90 'prompt')
   # A window that doesn't take typed text stops its run here, not after every later wait.

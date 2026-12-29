@@ -42,5 +42,9 @@ jobs:
         timeout-minutes: 14
         run: |
           $env:CORE = "$env:GITHUB_WORKSPACE\core"
-          try { ./trial/keys/run.ps1 -Results "$env:RUNNER_TEMP\keys" }
-          finally { Get-Content "$env:RUNNER_TEMP\keys\keys.log" -Encoding UTF8 -ErrorAction SilentlyContinue }
+          ./trial/keys/run.ps1 -Results "$env:RUNNER_TEMP\keys"
+      # A step of its own, so that the results are shown even when the driver is ended.
+      - name: results
+        if: always()
+        shell: pwsh
+        run: Get-Content "$env:RUNNER_TEMP\keys\keys.log" -Encoding UTF8 -ErrorAction SilentlyContinue
