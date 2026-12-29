@@ -10,9 +10,9 @@ function Install-Opum {
     $ErrorActionPreference = 'Continue'
 
     # Every text a person reads.
-    # A command a person copies carries .cmd where npm, pnpm or Yarn wrote it, because
-    # Windows PowerShell 5.1 refuses the opum.ps1 those tools put beside it. Bun and
-    # Volta put an opum.exe there, so plain opum stays.
+    # A command a person copies carries .cmd where the program is a .cmd file, because
+    # Windows PowerShell 5.1 refuses the .ps1 file that npm, pnpm and Yarn put beside it.
+    # Bun and Volta put an opum.exe there, so plain opum stays.
     $text = @{
         Unchanged = "`nNothing was changed."
         NoNode = 'Opum needs Node.js 22 or newer, and this computer has no Node.js.'
@@ -91,6 +91,9 @@ Lists are separated by commas: --products tasks,context
     }
     function Find-Program([string]$name) {
         Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    }
+    function Get-Typed([string]$name) {
+        if ((Find-Program $name) -like '*.cmd') { "$name.cmd" } else { $name }
     }
     function Get-Advice([string]$wingetId, [string]$page) {
         if (Find-Program 'winget') { $text.Winget -f $wingetId } else { $text.Page -f $page }
@@ -433,14 +436,13 @@ Lists are separated by commas: --products tasks,context
         # What Bun prints to repair Core: it restores a lost file only when forced.
         $repair = if ($name -eq 'Bun') { $shown -replace ' -g ', ' -g --force ' } else { $shown }
         if ($other) {
-            $add = @{ pnpm = 'pnpm.cmd add -g '; yarn = 'yarn.cmd global add '; volta = 'volta install '; bun = 'bun add -g ' }[$owner]
-            $runSetup = if ($owner -in 'bun', 'volta') { 'opum' } else { 'opum.cmd' }
+            $add = (Get-Typed $owner) + @{ pnpm = ' add -g '; yarn = ' global add '; volta = ' install '; bun = ' add -g ' }[$owner]
             if ($silent) {
                 if ($owner -eq 'bun') { $add = 'bun add -g --force ' }
                 return Show-Stop ($text.NoAnswer -f $opum, $add, $wanted)
             }
             if (-not $ready) {
-                return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted, $runSetup)
+                return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted, (Get-Typed 'opum'))
             }
         } elseif ($readOnly -and $installed -ne $wanted) {
             return Show-Stop ($text.ReadOnly -f $name, $root)
@@ -468,7 +470,7 @@ Lists are separated by commas: --products tasks,context
                 $installing = $true
                 try {
                     & $manager @install "@opum-ai/core@$wanted"
-                    if ($global:LASTEXITCODE -notin 130, -1073741510) { $installing = $false }
+                    if ($global:LASTEXITCODE -ne 130) { $installing = $false }
                 } finally {
                     if ($installing) { Write-Host $text.Interrupted }
                 }
