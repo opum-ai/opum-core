@@ -22,4 +22,4 @@ jobs:
         shell: pwsh
         run: |
           npm install --prefix "$env:RUNNER_TEMP\pty" node-pty
-          node trial/win/ctrlc.mjs
+          node trial/win/repair.mjs
