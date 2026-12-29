@@ -36,6 +36,7 @@ import {
   lookupFile,
   mayStartFile,
   partnerProgram,
+  startProgram,
   type Lookup,
   type LookupEnv,
 } from "./start-program.js";
@@ -253,7 +254,9 @@ function stripExtension(entry: string, extensions: readonly string[]): string | 
  *    characters; with any other argument nothing is started and
  *    {@link LaunchRefusedError} is thrown, because no escaping is trusted to
  *    carry free text through cmd.exe and a batch file unchanged;
- * 3. an `.exe`/`.com` runs directly.
+ * 3. an `.exe`/`.com` runs directly, and so does the `.exe` that a cmd-shim file
+ *    of exactly the known form names. In a folder with `&`, which cmd.exe can't
+ *    be trusted with, any other command file that would need cmd.exe is refused.
  */
 export interface LaunchPlan {
   readonly file: string;
@@ -268,11 +271,17 @@ const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
 /** The only arguments that may reach cmd.exe: none of them means anything to it. */
 const CMD_SAFE_ARGUMENT = /^[A-Za-z0-9@._\/:=+-]+$/;
 
-/** Thrown by {@link planLaunch} instead of handing free text to cmd.exe. */
+/** What to do when the folder Core was started in is what stops a start. */
+export const RUN_ELSEWHERE =
+  "Run the command again from another folder, for example your home folder.";
+
+/** Thrown by {@link planLaunch} when it starts nothing. */
 export class LaunchRefusedError extends Error {
-  constructor(commandPath: string) {
+  constructor(commandPath: string, reason?: string) {
     super(
-      `cannot start ${commandPath} safely with these arguments: Core found no Node program in that command file, so only cmd.exe could run it, and cmd.exe may change these arguments or run them as commands. Nothing was run.`,
+      reason === undefined
+        ? `cannot start ${commandPath} safely with these arguments: Core found no Node program in that command file, so only cmd.exe could run it, and cmd.exe may change these arguments or run them as commands. Nothing was run.`
+        : `cannot start ${commandPath}: ${reason}. Nothing was run.`,
     );
     this.name = "LaunchRefusedError";
   }
@@ -340,11 +349,75 @@ function resolveShimEntry(shimPath: string): string | null {
     return null;
   }
   if (reference === null) return null;
+  return namedByShim(shimDir, reference);
+}
+
+/** The file a shim names, if it is below the shim's folder or that folder's parent. */
+function namedByShim(shimDir: string, reference: string): string | null {
   const entry = join(shimDir, ...reference.split("\\"));
   const below = relative(dirname(shimDir), entry);
   if (below === ".." || below.startsWith(`..${sep}`) || isAbsolute(below))
     return null;
   return isFile(entry) ? entry : null;
+}
+
+/** The whole of the file cmd-shim writes for a program it starts itself. */
+const EXE_SHIM =
+  /^@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT \/b\n:start\nSETLOCAL\nCALL :find_dp0\n"%dp0%\\([^"\n%]+\.exe)"[ \t]+%\*\n?$/i;
+
+/** The `.exe` to start in place of such a command file, or null. */
+function resolveShimExe(shimPath: string): string | null {
+  try {
+    const body = readFileSync(shimPath, "utf8").replace(/\r\n/g, "\n");
+    const reference = EXE_SHIM.exec(body)?.[1];
+    return reference === undefined ? null : namedByShim(dirname(shimPath), reference);
+  } catch {
+    return null;
+  }
+}
+
+/** What npm answered for each `npm.cmd` or `npx.cmd` in this run; empty for none. */
+const npmPrefixes = new Map<string, string>();
+
+/** Why nothing is started when npm's global folder lies inside the project. */
+export function globalFolderInProject(folder: string): string {
+  return `npm's global folder lies inside the project folder you are in:\n  ${folder}\n${RUN_ELSEWHERE}`;
+}
+
+/** The global folder as npm names it, or an empty string. Asked once per run. */
+function npmPrefix(shimPath: string, bin: string, env: LaunchEnv): string {
+  const known = npmPrefixes.get(shimPath);
+  if (known !== undefined) return known;
+  const script = join(bin, "npm-prefix.js");
+  // In the shim's folder: in a project, npm would take `prefix` from its .npmrc.
+  const asked = startProgram(
+    env.execPath ?? process.execPath,
+    isFile(script) ? [script] : [join(bin, "npm-cli.js"), "prefix", "-g"],
+    { cwd: dirname(shimPath), timeout: 5_000, killSignal: "SIGKILL" },
+    env,
+  );
+  const said = asked.status === 0 ? (asked.stdout.trim().split(/\r?\n/).pop() ?? "") : "";
+  npmPrefixes.set(shimPath, said);
+  return said;
+}
+
+/**
+ * `npm.cmd` and `npx.cmd` run the npm of npm's global folder, when there is one,
+ * before the one Node came with, and so does Core. They ask npm for that folder.
+ */
+function globalNpmEntry(shimPath: string, bundled: string, env: LaunchEnv): string {
+  const tool = /^(npm|npx)\.cmd$/i.exec(basename(shimPath))?.[1]?.toLowerCase();
+  if (tool === undefined || basename(bundled) !== `${tool}-cli.js`) return bundled;
+  const prefix = npmPrefix(shimPath, dirname(bundled), env);
+  if (!prefix || !isAbsolute(prefix)) return bundled;
+  const entry = join(prefix, "node_modules", "npm", "bin", `${tool}-cli.js`);
+  if (!isFile(entry)) return bundled;
+  if (!mayStartFile(entry, namedFiles, env)) {
+    const refused = new LaunchRefusedError(shimPath);
+    refused.message = globalFolderInProject(prefix);
+    throw refused;
+  }
+  return entry;
 }
 
 function isFile(path: string): boolean {
@@ -392,8 +465,8 @@ export function escapeForCmdShim(file: string, args: readonly string[]): string 
   return tokens.join(" ");
 }
 
-/** The environment {@link planLaunch} reads: presence env plus the shell/node it may use. */
-export interface LaunchEnv extends PresenceEnv {
+/** The environment {@link planLaunch} reads: lookup env plus the shell/node it may use. */
+export interface LaunchEnv extends LookupEnv {
   /** cmd.exe to use for the fallback; defaults to ComSpec then System32. */
   readonly comspec?: string | undefined;
   /** Windows directory root for the absolute cmd.exe default. */
@@ -424,9 +497,9 @@ export function resolveComspec(env: CmdEnv = {}): string {
 
 /**
  * Plan how to start one resolved command on this platform (see
- * {@link LaunchPlan}). Pure apart from reading the shim file and checking the
- * wrapped entry, both of which decide between options (a) and (b). Throws
- * {@link LaunchRefusedError} when neither is safe.
+ * {@link LaunchPlan}). It reads the shim file and the files it names, and for
+ * `npm.cmd` and `npx.cmd` asks npm for its global folder. Throws
+ * {@link LaunchRefusedError} when nothing is safe to start.
  */
 export function planLaunch(
   commandPath: string,
@@ -442,7 +515,17 @@ export function planLaunch(
 
   const entry = resolveShimEntry(commandPath);
   if (entry !== null)
-    return { file: env.execPath ?? process.execPath, argv: [entry, ...args] };
+    return {
+      file: env.execPath ?? process.execPath,
+      argv: [globalNpmEntry(commandPath, entry, env), ...args],
+    };
+  const exe = resolveShimExe(commandPath);
+  if (exe !== null) return { file: exe, argv: [...args] };
+  if (commandPath.includes("&"))
+    throw new LaunchRefusedError(
+      commandPath,
+      "its folder has an & in its name, and Core can't tell for certain which program the file starts",
+    );
 
   if (!args.every((arg) => CMD_SAFE_ARGUMENT.test(arg)))
     throw new LaunchRefusedError(commandPath);

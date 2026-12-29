@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,15 +11,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 import { main } from "../src/cli.js";
+import { addModule, listInstalled, realInstallerDeps } from "../src/installer/install.js";
+import { detectManager, runManager } from "../src/installer/package-manager.js";
 import {
   findExecutable,
   LaunchRefusedError,
   parseNpmShimEntry,
   planLaunch,
 } from "../src/launcher/presence.js";
+import { startProgram } from "../src/launcher/start-program.js";
 
 /**
  * OCORE-5 AC5: real dispatch, stdio, exit-code and signal passthrough, proven
@@ -36,6 +40,7 @@ import {
 const integration = process.env.OPUM_LAUNCHER_INTEGRATION === "1";
 const runTest = integration ? test : test.skip;
 const isWindows = process.platform === "win32";
+const windowsTest = test.skipIf(!isWindows);
 const bin = join(__dirname, "..", "bin", "opum.cjs");
 
 // ---------------------------------------------------------------------------
@@ -605,4 +610,198 @@ runTest("Windows opum add reaches the package manager through the shell-free pat
   const normalizedCwd = realpathSync(recorded.cwd).toLowerCase();
   expect(normalizedCwd).toBe(realpathSync(repoRoot).toLowerCase());
   expect(normalizedCwd).not.toBe(realpathSync(hostile).toLowerCase());
+});
+
+/** A Node installation's npm.cmd whose npm says where its global folder is. */
+function npmInstallation(prefix: string, answer: "prefix script" | "older npm" | "failure") {
+  const dir = fixtureDir();
+  const shim = join(dir, "npm.cmd");
+  writeFileSync(shim, NPM_CMD);
+  const bundled = writeEntry(dir, "node_modules/npm/bin/npm-cli.js");
+  const say = `process.stdout.write(${JSON.stringify(prefix)} + "\\n");\n`;
+  if (answer === "older npm")
+    writeFileSync(bundled, `if (process.argv.slice(2).join(" ") === "prefix -g") ${say}`);
+  else
+    writeFileSync(
+      join(dirname(bundled), "npm-prefix.js"),
+      answer === "failure" ? `${say}process.exitCode = 1;\n` : say,
+    );
+  return { shim, bundled };
+}
+
+test("npm.cmd starts the npm of the global folder first, then Node's own", () => {
+  const upgraded = fixtureDir();
+  const global = writeEntry(upgraded, "node_modules/npm/bin/npm-cli.js");
+  for (const answer of ["prefix script", "older npm"] as const) {
+    const { shim } = npmInstallation(upgraded, answer);
+    expect(planLaunch(shim, ["a b"], WIN).argv).toEqual([global, "a b"]);
+    const none = npmInstallation(fixtureDir(), answer);
+    expect(planLaunch(none.shim, ["a b"], WIN).argv).toEqual([none.bundled, "a b"]);
+  }
+  const failed = npmInstallation(upgraded, "failure");
+  expect(planLaunch(failed.shim, ["a b"], WIN).argv).toEqual([failed.bundled, "a b"]);
+});
+
+test("npm from the global folder is refused when that folder is in the project", () => {
+  const project = fixtureDir();
+  writeEntry(project, "prefix", "node_modules/npm/bin/npm-cli.js");
+  const { shim } = npmInstallation(join(project, "prefix"), "prefix script");
+  const env = { ...WIN, startFolder: project, home: fixtureDir() };
+  const words = `npm's global folder lies inside the project folder you are in:\n  ${join(project, "prefix")}\nRun the command again from another folder, for example your home folder.`;
+  expect(() => planLaunch(shim, SAFE, env)).toThrow(words);
+
+  // `opum add`, `update` and `list` say the same, with what to do next.
+  const found = detectManager({
+    ...env,
+    packageRoot: fixtureDir(),
+    path: dirname(shim),
+    pathExt: ".cmd",
+  });
+  expect(found).toMatchObject({ ok: false, kind: "unreadable" });
+  let said = "";
+  const io = { stdout: { write: () => {} }, stderr: { write: (chunk: string) => void (said += chunk) } };
+  const deps = { ...realInstallerDeps({ packageRoot: project }), detect: () => found };
+  expect(addModule("context", io, deps)).toBe(6);
+  expect(said).toBe(`opum: ${words}\n`);
+  said = "";
+  listInstalled(io, deps);
+  expect(said).toEndWith(`: ${words}\n`);
+});
+
+test("started in the home folder, the npm of AppData\\Roaming\\npm below it runs", () => {
+  const home = fixtureDir();
+  const prefix = join(home, "AppData", "Roaming", "npm");
+  writeFileSync(
+    writeEntry(prefix, "node_modules/npm/bin/npm-cli.js"),
+    'process.stdout.write("global npm " + process.argv.slice(2).join(" "));\n',
+  );
+  const { shim } = npmInstallation(prefix, "prefix script");
+  const env = { ...WIN, startFolder: home, home };
+  const plan = planLaunch(shim, ["root", "-g"], env);
+  const result = startProgram(plan.file, plan.argv, { cwd: home }, env);
+  expect(result.stdout).toBe("global npm root -g");
+});
+
+/** The file cmd-shim writes for a program it starts itself. */
+const EXE_CMD = [
+  "@ECHO off",
+  "GOTO start",
+  ":find_dp0",
+  "SET dp0=%~dp0",
+  "EXIT /b",
+  ":start",
+  "SETLOCAL",
+  "CALL :find_dp0",
+  '"%dp0%\\node_modules\\x\\bin\\claude.exe"   %*',
+  "",
+].join("\n");
+
+for (const [ending, convert] of BOTH_ENDINGS) {
+  test(`a shim to an .exe starts the .exe itself, also in a folder with & (${ending})`, () => {
+    for (const folder of ["plain", "R&D"]) {
+      const dir = join(fixtureDir(), folder);
+      const exe = writeEntry(dir, "node_modules/x/bin/claude.exe");
+      writeFileSync(join(dir, "claude.cmd"), convert(EXE_CMD));
+      expect(planLaunch(join(dir, "claude.cmd"), HOSTILE, WIN)).toEqual({ file: exe, argv: HOSTILE });
+    }
+  });
+}
+
+test("in a folder with &, a shim that can't be read for certain is refused, never given to cmd.exe", () => {
+  const unsure = [
+    EXE_CMD.replace('"   %*', '" --flag %*'),
+    EXE_CMD.replace("SETLOCAL\n", "SETLOCAL\nSET X=1\n"),
+    `${EXE_CMD}ECHO more\n`,
+    EXE_CMD.replace("claude.exe", "missing.exe"),
+    EXE_CMD.replace("%dp0%\\node_modules", "%dp0%\\..\\..\\node_modules"),
+  ];
+  for (const [folder, safe] of [["R&D", false], ["plain", true]] as const) {
+    const root = join(fixtureDir(), "a", "b");
+    const shim = join(root, folder, "claude.cmd");
+    writeEntry(root, "..", "node_modules/x/bin/claude.exe");
+    writeEntry(root, folder, "node_modules/x/bin/claude.exe");
+    for (const body of unsure) {
+      writeFileSync(shim, body);
+      if (safe) expect(planLaunch(shim, SAFE, WIN).file).toBe("cmd.exe");
+      else expect(() => planLaunch(shim, SAFE, WIN)).toThrow("has an & in its name");
+    }
+  }
+});
+
+windowsTest("on Windows, a shim's .exe in a folder with & really starts, with its arguments", () => {
+  const dir = join(fixtureDir(), "R&D");
+  const exe = join(dir, "node_modules", "x", "bin", "claude.exe");
+  mkdirSync(dirname(exe), { recursive: true });
+  copyFileSync(findExecutable("node") as string, exe);
+  writeFileSync(join(dir, "claude.cmd"), EXE_CMD.replace(/\n/g, "\r\n"));
+  const script = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+  const plan = planLaunch(join(dir, "claude.cmd"), ["-e", script, ...HOSTILE]);
+  const result = startProgram(plan.file, plan.argv, {}, {});
+  expect(JSON.parse(result.stdout)).toEqual(HOSTILE);
+});
+
+test("npm is asked once per shim, in the shim's folder, and the last line counts", () => {
+  const upgraded = fixtureDir();
+  const global = writeEntry(upgraded, "node_modules/npm/bin/npm-cli.js");
+  const { shim, bundled } = npmInstallation(upgraded, "prefix script");
+  const asked = join(dirname(shim), "asked");
+  writeFileSync(
+    join(dirname(bundled), "npm-prefix.js"),
+    `require("node:fs").appendFileSync(${JSON.stringify(asked)}, process.cwd() + "\\n");
+process.stdout.write("npm warn something\\n" + ${JSON.stringify(upgraded)} + "\\n");\n`,
+  );
+  for (let times = 0; times < 2; times++)
+    expect(planLaunch(shim, ["a b"], WIN).argv).toEqual([global, "a b"]);
+  expect(readFileSync(asked, "utf8").trim().split("\n").map((line) => realpathSync.native(line)))
+    .toEqual([realpathSync.native(dirname(shim))]);
+});
+
+test("npx.cmd starts the npx of the global folder", () => {
+  const upgraded = fixtureDir();
+  const global = writeEntry(upgraded, "node_modules/npm/bin/npx-cli.js");
+  const { shim } = npmInstallation(upgraded, "prefix script");
+  const npx = join(dirname(shim), "npx.cmd");
+  writeFileSync(npx, NPM_CMD.replace(/NPM_CLI/g, "NPX_CLI"));
+  writeEntry(dirname(shim), "node_modules/npm/bin/npx-cli.js");
+  expect(planLaunch(npx, ["a b"], WIN).argv).toEqual([global, "a b"]);
+});
+
+test("a global folder that isn't an absolute path is not used", () => {
+  const upgraded = fixtureDir();
+  writeEntry(upgraded, "node_modules/npm/bin/npm-cli.js");
+  const { shim, bundled } = npmInstallation(basename(upgraded), "prefix script");
+  const before = process.cwd();
+  process.chdir(dirname(upgraded));
+  try {
+    expect(planLaunch(shim, ["a b"], WIN).argv).toEqual([bundled, "a b"]);
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test("a query that hangs is ended, and Node's own npm is used", () => {
+  const upgraded = fixtureDir();
+  writeEntry(upgraded, "node_modules/npm/bin/npm-cli.js");
+  const { shim, bundled } = npmInstallation(upgraded, "prefix script");
+  writeFileSync(
+    join(dirname(bundled), "npm-prefix.js"),
+    `setTimeout(() => process.stdout.write(${JSON.stringify(upgraded)}), 15_000);\n`,
+  );
+  const before = Date.now();
+  expect(planLaunch(shim, ["a b"], WIN).argv).toEqual([bundled, "a b"]);
+  expect(Date.now() - before).toBeLessThan(12_000);
+}, 40_000);
+
+test("the installer's starts judge the global npm by their own start folder and home", () => {
+  const home = fixtureDir();
+  const prefix = join(home, "AppData", "Roaming", "npm");
+  writeFileSync(
+    writeEntry(prefix, "node_modules/npm/bin/npm-cli.js"),
+    'process.stdout.write("global npm");\n',
+  );
+  const { shim } = npmInstallation(prefix, "prefix script");
+  const env = { packageRoot: home, path: dirname(shim), pathExt: ".cmd", platform: "win32" as const, home };
+  expect(runManager("npm", ["root", "-g"], { ...env, startFolder: home }).stdout).toBe("global npm");
+  const inside = runManager("npm", ["root", "-g"], { ...env, startFolder: join(home, "AppData") });
+  expect(inside.stderr).toStartWith("opum: npm's global folder lies inside the project folder");
 });

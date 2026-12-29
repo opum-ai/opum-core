@@ -21,6 +21,7 @@ import {
   findExecutable,
   findModuleCommand,
   listOpumCommandsOnPath,
+  RUN_ELSEWHERE,
   type DetectedCommand,
   type ResolvedCommand,
 } from "../launcher/presence.js";
@@ -28,6 +29,7 @@ import { KNOWN_MODULES, type KnownModule } from "../modules/known-modules.js";
 import {
   detectManager,
   globalRoot,
+  managerExecutable,
   PARTNER_VERSION_TIMEOUT_MS,
   runExecutable,
   runManager,
@@ -35,6 +37,7 @@ import {
   type ManagerEnv,
   type ManagerRunResult,
   type PackageManager,
+  type UsableManager,
 } from "./package-manager.js";
 
 /**
@@ -71,7 +74,14 @@ export interface InstallerDeps {
   detect(): ManagerDetection;
   globalRoot(manager: PackageManager): string | null;
   run(manager: PackageManager, args: readonly string[]): ManagerRunResult;
-  versionInfo(manager: PackageManager, packageName: string, version?: string): VersionInfo | null;
+  versionInfo(
+    manager: PackageManager,
+    packageName: string,
+    version?: string,
+    timeoutMs?: number,
+  ): VersionInfo | null;
+  /** Decides how a printed command is spelled; this machine's when left out. */
+  readonly platform?: NodeJS.Platform | undefined;
   installedVersion(manager: PackageManager, packageName: string): string | null;
   listOnPath(): readonly ResolvedCommand[];
   detectPresence(id: string): DetectedCommand | null;
@@ -225,23 +235,24 @@ function installFix(
  * `install` is per-module because the two CLIs name the same plugin
  * differently (`plugin install` vs `plugin add`).
  */
-const AGENT_PLUGINS: readonly {
-  readonly command: string;
+export const AGENT_PLUGINS: readonly {
+  readonly command: "claude" | "codex";
   readonly displayName: string;
   readonly marketplace: string;
-  readonly install: (moduleId: string) => string;
+  /** The command that installs one plugin of the marketplace, by its full name. */
+  readonly plugin: (name: string) => string;
 }[] = Object.freeze([
   Object.freeze({
     command: "claude",
     displayName: "Claude Code",
     marketplace: "claude plugin marketplace add opum-ai/opum-marketplace",
-    install: (moduleId: string) => `claude plugin install opum-${moduleId}@opum`,
+    plugin: (name: string) => `claude plugin install ${name}@opum`,
   }),
   Object.freeze({
     command: "codex",
     displayName: "Codex",
     marketplace: "codex plugin marketplace add opum-ai/opum-marketplace",
-    install: (moduleId: string) => `codex plugin add opum-${moduleId}@opum`,
+    plugin: (name: string) => `codex plugin add ${name}@opum`,
   }),
 ]);
 
@@ -269,7 +280,7 @@ function printPluginCommands(
   for (const agent of AGENT_PLUGINS) {
     if (!deps.executableOnPath(agent.command)) continue;
     blocks.push(
-      `To use ${display} in ${agent.displayName}, run (skip this if the plugin is already installed):\n${agent.marketplace}\n${agent.install(module.id)}`,
+      `To use ${display} in ${agent.displayName}, run (skip this if the plugin is already installed):\n${agent.marketplace}\n${agent.plugin(`opum-${module.id}`)}`,
     );
   }
   if (blocks.length > 0) io.stdout.write(`${blocks.join("\n\n")}\n`);
@@ -354,7 +365,7 @@ function installArgs(manager: PackageManager, specs: readonly string[]): string[
 type ManagerRefusal = Extract<ManagerDetection, { ok: false }>;
 
 /** The tool's own global-install command prefix in a refusal text. */
-function installCommandName(tool: "pnpm" | "yarn" | "volta"): string {
+export function installCommandName(tool: "pnpm" | "yarn" | "volta"): string {
   if (tool === "volta") return "volta install";
   return tool === "pnpm" ? "pnpm add -g" : "yarn global add";
 }
@@ -380,6 +391,9 @@ function managerRefusalText(
 ): string {
   if (refusal.kind === "other") {
     return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g @opum-ai/core\n`;
+  }
+  if (refusal.kind === "unreadable" && refusal.detail.endsWith(RUN_ELSEWHERE)) {
+    return `opum: ${refusal.detail}\n`;
   }
   if (refusal.kind === "unreadable") {
     return `opum: this opum could not tell which package manager installed it: ${refusal.detail}. Nothing was changed. Repair npm or PATH and try again.\n`;
@@ -425,24 +439,41 @@ function mateOf(module: KnownModule): KnownModule | undefined {
   );
 }
 
+/** What `opum add` would run, or the exit code of the refusal already written. */
+export type AddPlan =
+  | {
+      readonly ok: true;
+      readonly product: KnownModule;
+      readonly manager: UsableManager;
+      readonly version: string;
+      /** The manager's arguments for the install. */
+      readonly args: readonly string[];
+    }
+  | { readonly ok: false; readonly exitCode: number };
+
+function stop(exitCode: number): AddPlan {
+  return { ok: false, exitCode };
+}
+
 /**
- * `opum add <module>` (AC1). An unknown id installs nothing and exits non-zero
- * naming the accepted set. Q3 A: when the pair-mate is installed, install this
- * module at the mate's exact version; otherwise install the registry latest.
+ * Everything `opum add <module>` does before it installs: find the version and
+ * refuse a bad one, writing the refusal to `io`. Nothing is installed. An
+ * unknown id is refused naming the accepted set (AC1). Q3 A: when the pair-mate
+ * is installed, the mate's exact version; otherwise the registry latest.
  */
-export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): number {
+export function planAdd(id: string, io: InstallerIo, deps: InstallerDeps): AddPlan {
   const module = KNOWN_MODULES.find((candidate) => candidate.id === id);
   if (module === undefined) {
     io.stderr.write(
       `opum: unknown module ${JSON.stringify(id)}; accepted modules: ${acceptedSet()}\n`,
     );
-    return 1;
+    return stop(1);
   }
 
   const detection = deps.detect();
   if (!detection.ok) {
     io.stderr.write(managerRefusalText(detection, "add", id, deps));
-    return exitCodes.validationOrDrift;
+    return stop(exitCodes.validationOrDrift);
   }
   const manager = detection.manager;
   let version: string | null = null;
@@ -462,7 +493,7 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
         // A corrupt installed mate is a fact the user needs, not a reason to
         // silently fall back to the registry latest.
         if (!isExactVersion(mateVersion))
-          return refuseVersion(io, mate.packageName, mateVersion, "the installed mate version");
+          return stop(refuseVersion(io, mate.packageName, mateVersion, "the installed mate version"));
         // The mate's version is a registry version too, so read its metadata:
         // a pair-locked install must not take a deprecated version either.
         const info = deps.versionInfo(manager, module.packageName, mateVersion);
@@ -470,7 +501,7 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
           io.stderr.write(
             `opum: could not read the registry metadata for ${module.packageName}@${mateVersion} from ${manager}; refusing to install an unverified version\n`,
           );
-          return 1;
+          return stop(1);
         }
         version = info.version;
         deprecated = info.deprecated;
@@ -486,10 +517,10 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing to install an unpinned spec\n`,
       );
-      return 1;
+      return stop(1);
     }
     if (!isExactVersion(info.version))
-      return refuseVersion(io, module.packageName, info.version, "the registry version");
+      return stop(refuseVersion(io, module.packageName, info.version, "the registry version"));
     version = info.version;
     deprecated = info.deprecated;
   }
@@ -500,19 +531,26 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   // DEC-317 (a12) item 3. An unreadable or malformed registry answer is the exit-1 refusal above,
   // not exit 6: the ruling names only the floor and deprecation as exit 6.
   if (isBelowInstallFloor(version))
-    return refuseBelowFloor(io, module.packageName, version, {
+    return stop(refuseBelowFloor(io, module.packageName, version, {
       verb: "install",
       fix: installFix(hasMate, mateId, "floor"),
-    });
+    }));
   if (deprecated)
-    return refuseDeprecated(io, module.packageName, version, {
+    return stop(refuseDeprecated(io, module.packageName, version, {
       verb: "install",
       fix: installFix(hasMate, mateId, "deprecated"),
-    });
+    }));
 
   const spec = `${module.packageName}@${version}`;
-  const code = report(deps.run(manager, installArgs(manager, [spec])), io);
-  if (code === 0) printPluginCommands(module, io, deps);
+  return { ok: true, product: module, manager, version, args: installArgs(manager, [spec]) };
+}
+
+/** `opum add <module>` (AC1): {@link planAdd}, then the install it names. */
+export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): number {
+  const plan = planAdd(id, io, deps);
+  if (!plan.ok) return plan.exitCode;
+  const code = report(deps.run(plan.manager, plan.args), io);
+  if (code === 0) printPluginCommands(plan.product, io, deps);
   return code;
 }
 
@@ -525,7 +563,7 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
  * refused, and every pair is resolved before any install runs. The module table
  * is injectable (OCORE-51 N1) so a test can hold two pairs and prove that a
  * later pair's refusal leaves an earlier pair's install unrun; production
- * passes the one Core-owned table by default.
+ * passes the one Core-owned table by default. A newer Core is only named.
  */
 export function updateAll(
   io: InstallerIo,
@@ -537,7 +575,88 @@ export function updateAll(
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
-  const manager = detection.manager;
+  let unread = false;
+  const watched: InstallerDeps = {
+    ...deps,
+    versionInfo: (...query) => {
+      const info = deps.versionInfo(...query);
+      if (info === null) unread = true;
+      return info;
+    },
+  };
+  const code = updatePairs(detection.manager, io, watched, modules);
+  // A registry that did not answer for a product is not asked about Core too.
+  if (!unread) noteNewerCore(detection.manager, io, deps);
+  return code;
+}
+
+const CORE_PACKAGE = "@opum-ai/core";
+
+/** The line is an extra, so its lookup may not hold `opum update` up for longer. */
+const CORE_LOOKUP_TIMEOUT_MS = 10_000;
+
+/** The text of plan 2.14. */
+function coreBehind(
+  latest: string,
+  current: string,
+  manager: UsableManager,
+  platform: NodeJS.Platform,
+): string {
+  // Windows: `npm.cmd`, which PowerShell starts where it refuses `npm.ps1`.
+  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  const command = manager === "bun" ? "bun add -g" : `${npm} install -g`;
+  return (
+    `Opum Core ${latest} is out, and you have ${current}. opum update doesn't update Core itself. Run:\n` +
+    `  ${command} ${CORE_PACKAGE}@latest\n`
+  );
+}
+
+/** Plan 2.14. Prints nothing for an unreadable or deprecated latest; no part in the exit code. */
+function noteNewerCore(manager: UsableManager, io: InstallerIo, deps: InstallerDeps): void {
+  const current = deps.installedVersion(manager, CORE_PACKAGE);
+  if (current === null || !isExactVersion(current)) return;
+  const latest = deps.versionInfo(manager, CORE_PACKAGE, undefined, CORE_LOOKUP_TIMEOUT_MS);
+  if (latest === null || latest.deprecated || !isExactVersion(latest.version)) return;
+  if (isNewerVersion(latest.version, current)) {
+    const platform = deps.platform ?? process.platform;
+    io.stdout.write(coreBehind(latest.version, current, manager, platform));
+  }
+}
+
+/** Semver 2.0.0 precedence (section 11) of two exact versions: is `a` after `b`? */
+export function isNewerVersion(a: string, b: string): boolean {
+  const left = EXACT_VERSION.exec(a);
+  const right = EXACT_VERSION.exec(b);
+  if (left === null || right === null) return false;
+  for (const part of [1, 2, 3]) {
+    const difference = Number(left[part]) - Number(right[part]);
+    if (difference !== 0) return difference > 0;
+  }
+  const pre = left[4];
+  const other = right[4];
+  // A release is after its pre-releases.
+  if (pre === undefined || other === undefined) return pre === undefined && other !== undefined;
+  const mine = pre.split(".");
+  const theirs = other.split(".");
+  for (let index = 0; index < Math.min(mine.length, theirs.length); index += 1) {
+    const x = mine[index] ?? "";
+    const y = theirs[index] ?? "";
+    if (x === y) continue;
+    const xNumber = /^\d+$/.test(x);
+    const yNumber = /^\d+$/.test(y);
+    if (xNumber && yNumber) return Number(x) > Number(y);
+    if (xNumber !== yNumber) return yNumber;
+    return x > y;
+  }
+  return mine.length > theirs.length;
+}
+
+function updatePairs(
+  manager: UsableManager,
+  io: InstallerIo,
+  deps: InstallerDeps,
+  modules: readonly KnownModule[],
+): number {
   const installed = modules.filter(
     (module) => deps.installedVersion(manager, module.packageName) !== null,
   );
@@ -774,7 +893,8 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     detect: () => detectManager(env),
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
-    versionInfo: (manager, packageName, version) => {
+    platform: env.platform,
+    versionInfo: (manager, packageName, version, timeoutMs) => {
       // The lookup must not read a registry from the cwd (opum-doc review of
       // #10): npm and bun take `-g`; pnpm rejects `-g`, so it gets an explicit
       // registry. runManager additionally pins the cwd to packageRoot.
@@ -791,7 +911,11 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
           : manager === "npm"
             ? ["view", "-g", spec, "version", "deprecated", "--json"]
             : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
-      const result = runManager(manager, args, env);
+      const executable = timeoutMs === undefined ? null : managerExecutable(manager, env);
+      const result =
+        executable === null
+          ? runManager(manager, args, env)
+          : runExecutable(executable, args, env, timeoutMs);
       if (result.status !== 0) return null;
       // Strip exactly one trailing newline (LF or CRLF). Any other whitespace
       // or text survives and makes parseVersionInfo refuse, never accept.
