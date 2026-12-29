@@ -197,7 +197,78 @@ test("a failed install names the products and the command to try again", () => {
     );
     expect(code).toBe(7);
     expect(err).toBe(
-      `${stderr}opum: Opum Context and Opum Tasks: npm ended with an error${above}. To try again:\n    opum update\n`,
+      `${stderr}opum: Opum Context and Opum Tasks: npm ended with an error${above}. To try again:\n    opum update\n` +
+        "Opum Tracker was not tried, because the update before it failed.\n",
     );
   }
+});
+
+test("a product not tried after a failed install is named", () => {
+  let err = "";
+  const deps: InstallerDeps = {
+    platform: "linux",
+    detect: () => ({ ok: true, manager: "npm" }),
+    globalRoot: () => "/fake/global",
+    run: () => ({ status: 1, stdout: "", stderr: "" }),
+    versionInfo: () => ({ version: "1.0.2", deprecated: false }),
+    installedVersion: () => "1.0.0",
+    listOnPath: () => [],
+    detectPresence: () => null,
+    commandVersion: () => null,
+    executableOnPath: () => false,
+  };
+  updateAll({ stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } }, deps);
+  expect(err.split("\n").filter((line) => line.includes("was not tried"))).toEqual([
+    "Opum Tracker was not tried, because the update before it failed.",
+  ]);
+});
+
+// What npm 12.2.2 and bun 1.5 print for each, cut to the line that tells them apart.
+test.skipIf(process.platform === "win32")("only a failure of the network is one", () => {
+  for (const [said, network] of [
+    ["npm error code ECONNREFUSED", true],
+    ["npm error code ENOTFOUND", true],
+    ["npm error code E500", true],
+    ["npm error code E503", true],
+    ["npm error code FETCH_ERROR\nnpm error network timeout at: http://127.0.0.1/", true],
+    ["ConnectionRefused: could not send the request to the registry", true],
+    ["DNSResolveFailed: could not send the request to the registry", true],
+    ["503 Service Unavailable: http://127.0.0.1/x", true],
+    ["npm error code E404", false],
+    ["npm error code E401", false],
+    ["npm error code E403", false],
+    ["npm error code FETCH_ERROR\nnpm error invalid json response body", false],
+    ["404 Not Found: http://127.0.0.1/x", false],
+    ["401 Unauthorized: http://127.0.0.1/x", false],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), "ocore91-"));
+    writeFileSync(join(dir, "npm"), `#!/bin/sh\ncat <<'END' >&2\n${said}\nEND\nexit 1\n`);
+    chmodSync(join(dir, "npm"), 0o755);
+    const deps = realInstallerDeps({ packageRoot: dir, path: `${dir}${delimiter}/bin` });
+    let shown: string | undefined;
+    expect(deps.versionInfo("npm", CONTEXT, undefined, 4_000, (text) => (shown = text))).toBeNull();
+    expect([said, shown]).toEqual([said, network ? undefined : `${said}\n`]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a refusal that isn't the network's shows the manager's message and no advice", () => {
+  let err = "";
+  const deps: InstallerDeps = {
+    platform: "linux",
+    detect: () => ({ ok: true, manager: "npm" }),
+    globalRoot: () => "/fake/global",
+    run: () => ({ status: 0, stdout: "", stderr: "" }),
+    versionInfo: (_manager, _name, _version, _limit, notNetwork) => {
+      notNetwork?.("npm error code E404\n");
+      return null;
+    },
+    installedVersion: () => "1.0.0",
+    listOnPath: () => [],
+    detectPresence: () => null,
+    commandVersion: () => null,
+    executableOnPath: () => false,
+  };
+  updateAll({ stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } }, deps);
+  expect(err).toBe(`npm error code E404\nopum: could not read a registry version for ${CONTEXT} from npm; refusing\n`);
 });
