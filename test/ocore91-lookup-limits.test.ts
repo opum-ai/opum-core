@@ -227,6 +227,8 @@ test("a product not tried after a failed install is named", () => {
 test.skipIf(process.platform === "win32")("only a failure of the network is one", () => {
   for (const [said, network] of [
     ["npm error code ECONNREFUSED", true],
+    // As npm writes it with `color=always`.
+    ["npm \u001b[31merror\u001b[39m \u001b[94mcode\u001b[39m ECONNREFUSED", true],
     ["npm error code ENOTFOUND", true],
     ["npm error code E500", true],
     ["npm error code E503", true],
@@ -271,4 +273,41 @@ test("a refusal that isn't the network's shows the manager's message and no advi
   };
   updateAll({ stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } }, deps);
   expect(err).toBe(`npm error code E404\nopum: could not read a registry version for ${CONTEXT} from npm; refusing\n`);
+});
+
+test("the manager's message is shown without control characters, and cut", () => {
+  const shown = (said: string): string => {
+    let err = "";
+    updateAll(
+      { stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } },
+      {
+        detect: () => ({ ok: true, manager: "npm" }),
+        globalRoot: () => "/fake/global",
+        run: () => ({ status: 0, stdout: "", stderr: "" }),
+        versionInfo: (_manager, _name, _version, _limit, notNetwork) => {
+          notNetwork?.(said);
+          return null;
+        },
+        installedVersion: () => "1.0.0",
+        listOnPath: () => [],
+        detectPresence: () => null,
+        commandVersion: () => null,
+        executableOnPath: () => false,
+      },
+    );
+    return err.slice(0, err.indexOf("opum: could not read"));
+  };
+  expect(shown("\u001b[31mred\u001b[39m\tx\u0007\r\n\u202ey\n")).toBe("red x\ny\n");
+  expect(shown("x".repeat(300_000))).toBe(`${"x".repeat(2_000)}\n`);
+});
+
+test.skipIf(process.platform === "win32")("our own limit counts as the network", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ocore91-"));
+  writeFileSync(join(dir, "npm"), "#!/bin/sh\nexec sleep 5\n");
+  chmodSync(join(dir, "npm"), 0o755);
+  const deps = realInstallerDeps({ packageRoot: dir, path: `${dir}${delimiter}/bin` });
+  let shown: string | undefined;
+  expect(deps.versionInfo("npm", CONTEXT, undefined, 300, (text) => (shown = text))).toBeNull();
+  expect(shown).toBeUndefined();
+  rmSync(dir, { recursive: true, force: true });
 });
