@@ -22,6 +22,7 @@ import {
   type InstallerDeps,
   type WaitingDeps,
 } from "./installer/install.js";
+import { installedOpumIsCmd, watchOpum } from "./installer/powershell.js";
 import { KNOWN_MODULES } from "./modules/known-modules.js";
 import { NOT_FROM_MAIN } from "./setup/texts.js";
 
@@ -135,14 +136,25 @@ const defaultInstallerDeps: InstallerDeps & WaitingDeps = realInstallerDeps({
   packageRoot: join(__dirname, ".."),
 });
 
-/** The `opum update` of the command: it waits for npm after Ctrl-C, so it answers later (OCORE-92). */
+/**
+ * The `opum update` of the command: it waits for npm after Ctrl-C, so it answers later (OCORE-92).
+ * OCORE-93: the PowerShell line ends the run when it printed an `opum` command and the
+ * installed `opum` is a .cmd file; exit codes stay as they are. `isOpumCmd` is the
+ * made-up-lookups seam for tests; the real one is {@link installedOpumIsCmd}.
+ */
 export async function runUpdate(
   io: CliIo = { stdout: process.stdout, stderr: process.stderr },
   deps: LauncherDeps = defaultDeps,
   installer: InstallerDeps & WaitingDeps = defaultInstallerDeps,
+  isOpumCmd: () => boolean = () => installedOpumIsCmd(installer.platform ?? process.platform, installer),
 ): Promise<number> {
   if (folderIsGone(io, deps)) return 1;
-  return updateAllWaiting(io, installer);
+  const watched = watchOpum(io, installer.platform ?? process.platform, isOpumCmd);
+  try {
+    return await updateAllWaiting(watched, installer);
+  } finally {
+    watched.end();
+  }
 }
 
 function folderIsGone(io: CliIo, deps: LauncherDeps): boolean {

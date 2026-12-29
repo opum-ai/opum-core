@@ -14,6 +14,7 @@ import {
   type InstallerDeps,
 } from "../installer/install.js";
 import { isNewerVersion } from "../installer/install.js";
+import { opumCmdInManagerFolder, watchOpum } from "../installer/powershell.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
@@ -105,6 +106,23 @@ interface Selection {
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
   outlastTerminal();
+  const platform = deps.probe.system().platform;
+  // OCORE-93: the PowerShell line ends the run when it printed an `opum` command and
+  // the installed `opum` is a .cmd file. `watchOpum` is the ONE watcher, shared with
+  // the update of the command; its `end()` runs on every way out, Ctrl-C included.
+  const watched = watchOpum(io, platform, () => {
+    // The real probe's `where` is findExecutable("opum", ...): a path that ends in .cmd.
+    const found = deps.probe.where("opum");
+    return found === null ? opumCmdInManagerFolder(deps.installer, platform) : /\.cmd$/i.test(found);
+  });
+  try {
+    return await run(argv, watched, deps);
+  } finally {
+    watched.end();
+  }
+}
+
+async function run(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
   const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
     io.stderr.write(texts.wrap(text));
