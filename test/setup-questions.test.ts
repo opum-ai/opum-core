@@ -40,6 +40,15 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
       process.stdout.write("STOPPED\\n"); process.exitCode = 130; break;
     }
     if (step.wait) { say("WAITING"); await new Promise((later) => setTimeout(later, step.wait)); continue; }
+    if (step.npm) {
+      // As setup runs npm: a start that is never forced, except on a second press.
+      const { startProgramAsync } = require("./launcher/start-program.js");
+      const result = await startProgramAsync(process.execPath, step.npm,
+        { cwd: __dirname, show: true, neverForce: { onFirstPress: () => say("WAITING_FOR_NPM") } }, {});
+      say("NPM " + result.outcome + " " + result.ending);
+      if (result.outcome === "stopped") { process.exitCode = 130; break; }
+      continue;
+    }
     if (step.child) {
       const { startProgramAsync } = require("./launcher/start-program.js");
       const result = await startProgramAsync(process.execPath, step.child, { cwd: __dirname, timeoutMs: 30000, graceMs: 300 }, {});
@@ -63,6 +72,19 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
 const STAND_IN = `
 require("node:fs").writeFileSync(process.argv[2], String(process.pid));
 setTimeout(() => {}, 60000);
+`;
+
+/** A stand-in for npm: asked to end, \`tidy\` finishes its work and ends, \`stubborn\` goes on. */
+const NPM = `
+const fs = require("node:fs");
+const [mode, file] = process.argv.slice(2);
+let asked = 0;
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
+  console.log("NPM_ASKED " + ++asked);
+  if (mode === "tidy" && asked === 1) setTimeout(() => { console.log("NPM_TIDIED"); process.exit(1); }, 1500);
+});
+fs.writeFileSync(file, String(process.pid));
+setInterval(() => {}, 1000);
 `;
 
 /**
@@ -149,6 +171,7 @@ beforeAll(() => {
   if (built.status !== 0) throw new Error(built.stdout + built.stderr);
   writeFileSync(join(base, "harness.js"), HARNESS);
   writeFileSync(join(base, "stand-in.js"), STAND_IN);
+  writeFileSync(join(base, "npm.js"), NPM);
   writeFileSync(join(base, "terminal.py"), TERMINAL);
 });
 
@@ -500,6 +523,38 @@ describe.skipIf(!posix)("in a terminal", () => {
     expect(seen.text).toContain("CHILD stopped");
     expect(existsSync(pidFile)).toBe(true);
     expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+  });
+
+  /** The question is answered and the reader closed; then npm runs, and Ctrl-C is pressed. */
+  const handOver = (mode: "tidy" | "stubborn", presses: Step[]) => {
+    const pidFile = join(base, `npm-${mode}.pid`);
+    const seen = terminal(
+      [{ ask: TASKS }, { close: true }, { npm: [join(base, "npm.js"), mode, pidFile] }],
+      [{ expect: ASKS }, { send: "y\r" }, { file: pidFile }, ...presses],
+    );
+    expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+    return seen;
+  };
+
+  test("after close(), one Ctrl-C asks npm once and waits for it", () => {
+    const seen = handOver("tidy", [{ send: "\x03" }, { expect: "WAITING_FOR_NPM" }]);
+    ended(seen, 130);
+    expect(seen.text).toContain("NPM_ASKED 1");
+    expect(seen.text).not.toContain("NPM_ASKED 2");
+    expect(seen.text).toContain("NPM_TIDIED");
+    expect(seen.text).toContain("NPM stopped asked");
+  });
+
+  test("after close(), a second Ctrl-C ends an npm that goes on", () => {
+    const seen = handOver("stubborn", [
+      { send: "\x03" },
+      { expect: "NPM_ASKED 1" },
+      // Later than the second within which the same press arrives twice under `npm exec`.
+      { sleep: 1.5 },
+      { send: "\x03" },
+    ]);
+    ended(seen, 130);
+    expect(seen.text).toContain("NPM stopped forced");
   });
 
   test("after close(), Ctrl-C ends setup as usual", () => {
