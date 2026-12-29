@@ -1,0 +1,119 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+import { SetupStopped, type Start } from "../src/setup/agents.js";
+import { createSkillReader, MARKETPLACE_URL, readSkillList } from "../src/setup/skills.js";
+import type { SkillList } from "../src/setup/types.js";
+
+const list = (...names: string[]) => JSON.stringify({ name: "opum", plugins: names.map((name) => ({ name })) });
+const ALL = ["opum-tasks", "opum-context", "opum-tracker", "opum-lore", "opum-quest", "opum-output-styles", "two-agents"];
+const entry = { text: "Find bugs", needs: "Python 3", agents: ["claude", "codex"], notes: { codex: "One skill" } };
+const data = (skills: Record<string, unknown>, more: object = {}) =>
+  JSON.stringify({
+    schemaVersion: 1,
+    products: { "opum-tasks": { text: "Tasks", agents: ["claude"], notes: { codex: "Skills only." } } },
+    skills,
+    ...more,
+  });
+const good = { "two-agents": entry, "opum-output-styles": { text: "A style", agents: ["claude"] } };
+
+function read(skills: Record<string, unknown>, names = ALL, codex = names, more: object = {}) {
+  const result = readSkillList({ claude: list(...names), codex: list(...codex), data: data(skills, more) });
+  if (result.kind !== "read") throw new Error(result.kind);
+  return result;
+}
+const offered = (result: Extract<SkillList, { kind: "read" }>) =>
+  result.skills.filter((skill) => !skill.held).map((skill) => `${skill.name}:${skill.agents.join("+")}`);
+
+test("offers each skill where its entry and the agent's list name it", () => {
+  const result = read(good);
+  expect(offered(result)).toEqual(["opum-output-styles:claude", "two-agents:claude+codex"]);
+  expect(result.skills[1]).toEqual({ name: "two-agents", text: "Find bugs", needs: "Python 3", agents: ["claude", "codex"], notes: { codex: "One skill" }, held: false });
+  expect(result.withoutDetails).toEqual([]);
+  expect(result.productNotes).toEqual({ tasks: { codex: "Skills only." } });
+  expect(offered(read(good, ALL, ["opum-output-styles"]))).toEqual(["opum-output-styles:claude", "two-agents:claude"]);
+});
+
+test("a held skill is marked, not reported, whatever else its entry says", () => {
+  const result = read({ ...good, "two-agents": { hold: { ref: "v1.0.0" } } });
+  expect(offered(result)).toEqual(["opum-output-styles:claude"]);
+  expect(result.skills[1]).toEqual({ name: "two-agents", text: "", needs: null, agents: [], notes: {}, held: true });
+  expect(result.withoutDetails).toEqual([]);
+  expect(read({ ...good, "two-agents": { ...entry, hold: false } }).skills[1]).toMatchObject({ text: "Find bugs", agents: ["claude", "codex"], held: true });
+});
+
+test("an unknown agent and unknown fields are passed over", () => {
+  const skills = { ...good, "two-agents": { ...entry, agents: ["gemini", "codex"], later: true, notes: { gemini: 7 } } };
+  expect(offered(read(skills, ALL, ALL, { later: 1 }))).toEqual(["opum-output-styles:claude", "two-agents:codex"]);
+  const onlyUnknown = read({ ...good, "two-agents": { ...entry, agents: ["gemini"] } });
+  expect(offered(onlyUnknown)).toEqual(["opum-output-styles:claude"]);
+  expect(onlyUnknown.withoutDetails).toEqual([]);
+});
+
+for (const [what, wrong] of Object.entries({
+  "no entry": undefined,
+  "not an object": "text",
+  "no text": { ...entry, text: undefined },
+  "a long text": { ...entry, text: "x".repeat(61) },
+  "an escape sequence": { ...entry, text: "a\u001b[2J" },
+  "a direction override": { ...entry, needs: "a\u202e" },
+  "a long need": { ...entry, needs: "x".repeat(61) },
+  "no agents": { ...entry, agents: "claude" },
+  "a long remark": { ...entry, notes: { claude: "x".repeat(81) } },
+  "notes that are a list": { ...entry, notes: [] },
+})) {
+  test(`${what}: not offered, and named`, () => {
+    const result = read({ ...good, "two-agents": wrong });
+    expect(offered(result)).toEqual(["opum-output-styles:claude"]);
+    expect(result.withoutDetails).toEqual(["two-agents"]);
+  });
+}
+
+test("a name that could be an option or a command never gets through", () => {
+  const bad = ["--force", "../x", "a;id", "a b", "A", "a\u001b[2J", "a".repeat(65)];
+  const skills = Object.fromEntries(bad.map((name) => [name, entry]));
+  const result = read({ ...good, ...skills }, [...ALL, ...bad]);
+  expect(offered(result)).toEqual(["opum-output-styles:claude", "two-agents:claude+codex"]);
+  expect(result.withoutDetails).toEqual([]);
+});
+
+test("unreadable and newer data", () => {
+  const files = { claude: list(...ALL), codex: list(...ALL), data: data(good) };
+  for (const change of [{ data: null }, { data: "{" }, { data: "[]" }, { claude: null }, { codex: "{}" },
+    { data: JSON.stringify({ schemaVersion: "1", skills: good }) }, { data: JSON.stringify({ schemaVersion: 1 }) }])
+    expect(readSkillList({ ...files, ...change }).kind).toBe("unreadable");
+  expect(readSkillList({ ...files, data: JSON.stringify({ schemaVersion: 2 }) }).kind).toBe("core-too-old");
+});
+
+/** A stand-in for git: records its call and fills the folder it was given. */
+function git(outcome: "done" | "failed" | "stopped", files: Record<string, string> = {}) {
+  const calls: Array<readonly string[]> = [];
+  const limits: object[] = [];
+  const start: Start = async (command, args, limit) => {
+    calls.push([command, ...args]);
+    limits.push(limit);
+    for (const [name, text] of Object.entries(files)) {
+      const file = join(args.at(-1) as string, name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, text);
+    }
+    return { outcome, status: outcome === "done" ? 0 : 1, stdout: "", stderr: "", tries: 1 };
+  };
+  return { start, calls, limits };
+}
+
+test("reads a fresh shallow clone and removes it", async () => {
+  const stand = git("done", { ".claude-plugin/marketplace.json": list(...ALL), ".agents/plugins/marketplace.json": list(...ALL), "installer.json": data(good) });
+  const result = await createSkillReader({ packageRoot: "/", start: stand.start })();
+  expect(result.kind).toBe("read");
+  const folder = stand.calls[0]?.at(-1) as string;
+  expect(stand.calls).toEqual([["git", "clone", "--quiet", "--depth", "1", "--", MARKETPLACE_URL, folder]]);
+  expect(stand.limits).toEqual([{ timeoutMs: 15_000 }]);
+  expect(existsSync(folder)).toBe(false);
+});
+
+test("a clone that fails or is stopped", async () => {
+  expect(await createSkillReader({ packageRoot: "/", start: git("failed").start })()).toEqual({ kind: "unreadable" });
+  await expect(createSkillReader({ packageRoot: "/", start: git("stopped").start })()).rejects.toBeInstanceOf(SetupStopped);
+});

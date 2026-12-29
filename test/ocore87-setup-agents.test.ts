@@ -1,0 +1,171 @@
+import { afterAll, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import ts from "typescript";
+
+import type { AsyncStartResult } from "../src/launcher/start-program.js";
+import { createAgents, SetupStopped, type Start } from "../src/setup/agents.js";
+import type { AgentAction, AgentFound, AgentId } from "../src/setup/types.js";
+
+const answer = (outcome: AsyncStartResult["outcome"], stdout = ""): AsyncStartResult => ({
+  outcome,
+  status: outcome === "done" ? 0 : 1,
+  stdout,
+  stderr: "",
+  tries: 2,
+});
+
+/** A stand-in for both agents: records each call; `fails` names calls that don't work. */
+function stand(output: Record<string, string> = {}, fails: Record<string, AsyncStartResult["outcome"]> = {}) {
+  const calls: string[] = [];
+  const limits: Record<string, object> = {};
+  const start: Start = async (command, args, limit) => {
+    const call = [command, ...args].join(" ");
+    calls.push(call);
+    limits[call] = limit;
+    return answer(fails[call] ?? "done", output[call] ?? "");
+  };
+  return { calls, limits, agents: createAgents({ packageRoot: "/", start }) };
+}
+
+const found = (id: AgentId): AgentFound => ({ id, path: id, version: null });
+const MARKETS = "plugin marketplace list --json";
+const ADD = "plugin marketplace add opum-ai/opum-marketplace";
+const UPDATE = { claude: "plugin marketplace update opum", codex: "plugin marketplace upgrade opum" };
+const marketplace: AgentAction = { kind: "marketplace" };
+const plugin: AgentAction = { kind: "plugin", name: "a" };
+const none = () => {};
+
+const CLAUDE_OURS = [
+  { name: "opum", source: "github", repo: "opum-ai/opum-marketplace" },
+  { name: "opum", source: "git", url: "https://github.com/opum-ai/opum-marketplace.git" },
+  { name: "opum", source: "git", url: "git@github.com:Opum-AI/opum-marketplace" },
+];
+const ELSEWHERE = [
+  { name: "opum", source: "directory", path: "/x/opum-ai/opum-marketplace" },
+  { name: "opum", source: "github", repo: "someone/opum-marketplace" },
+  { name: "opum", source: "git", url: "https://example.com/opum-ai/opum-marketplace.git" },
+  { name: "opum", marketplaceSource: { sourceType: "local", source: "/tmp/market" } },
+];
+
+test("reads where the marketplace named opum comes from", async () => {
+  const read = async (id: AgentId, markets: string, plugins = "[]") => {
+    const s = stand({ [`${id} ${MARKETS}`]: markets, [`${id} plugin list --json`]: plugins });
+    const state = await s.agents.state(found(id));
+    expect(Object.values(s.limits)).toEqual([{ timeoutMs: 60_000 }, { timeoutMs: 60_000 }]);
+    return state;
+  };
+  for (const entry of CLAUDE_OURS) expect((await read("claude", JSON.stringify([entry])))?.marketplace).toBe("added");
+  for (const entry of ELSEWHERE) expect((await read("claude", JSON.stringify([entry])))?.marketplace).toBe("elsewhere");
+  const codex = { marketplaces: [{ name: "opum", marketplaceSource: { sourceType: "git", source: "https://github.com/opum-ai/opum-marketplace.git" } }] };
+  const installed = { installed: [{ pluginId: "a@opum" }, { pluginId: "b@other" }] };
+  expect(await read("codex", JSON.stringify(codex), JSON.stringify(installed))).toEqual({ marketplace: "added", plugins: ["a"] });
+  const claude = [{ id: "a@opum", scope: "user" }, { id: "b@opum", scope: "project" }, { id: "c@opum", scope: "local" }, { id: "d@builtin" }];
+  expect(await read("claude", "[]", JSON.stringify(claude))).toEqual({ marketplace: "missing", plugins: ["a"] });
+  expect(await read("claude", "[]", "no json")).toEqual({ marketplace: "missing", plugins: [] });
+  expect(await read("claude", "no json")).toBeNull();
+});
+
+test("the marketplace action adds a missing one and updates one that is there", async () => {
+  for (const id of ["claude", "codex"] as const) {
+    const missing = stand({ [`${id} ${MARKETS}`]: "[]" });
+    expect(await missing.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
+    expect(missing.calls).toEqual([`${id} ${MARKETS}`, `${id} ${ADD}`]);
+    expect(missing.limits[`${id} ${ADD}`]).toEqual({ timeoutMs: 180_000, retry: true });
+
+    const there = stand({ [`${id} ${MARKETS}`]: JSON.stringify([CLAUDE_OURS[0]]) });
+    expect(await there.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
+    expect(there.calls).toEqual([`${id} ${MARKETS}`, `${id} ${UPDATE[id]}`]);
+    expect(there.agents.command(id, marketplace)).toBe(`${id} ${UPDATE[id]}`);
+    expect(missing.agents.command(id, marketplace)).toBe(`${id} ${ADD}`);
+
+    const unread = stand({}, { [`${id} ${MARKETS}`]: "failed", [`${id} ${ADD}`]: "failed" });
+    expect(await unread.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
+    expect(unread.calls).toEqual([`${id} ${MARKETS}`, `${id} ${ADD}`, `${id} ${UPDATE[id]}`]);
+  }
+});
+
+test("installs a plugin with a limit and a second try, and says how it ended", async () => {
+  const s = stand({}, { "claude plugin install b@opum": "failed", "codex plugin add b@opum": "timed-out" });
+  expect(await s.agents.run(found("claude"), plugin, none)).toEqual({ kind: "done" });
+  expect(await s.agents.run(found("codex"), plugin, none)).toEqual({ kind: "done" });
+  expect(s.calls).toEqual(["claude plugin install a@opum", "codex plugin add a@opum"]);
+  expect(s.limits["codex plugin add a@opum"]).toEqual({ timeoutMs: 180_000, retry: true });
+  expect(await s.agents.run(found("claude"), { kind: "plugin", name: "b" }, none)).toEqual({ kind: "failed", tries: 2 });
+  expect(await s.agents.run(found("codex"), { kind: "plugin", name: "b" }, none)).toEqual({ kind: "timed-out", tries: 2 });
+  expect(s.agents.command("codex", plugin)).toBe("codex plugin add a@opum");
+});
+
+test("nothing is changed for a marketplace that is someone else's", async () => {
+  const s = stand({ [`claude ${MARKETS}`]: JSON.stringify([ELSEWHERE[1]]) });
+  expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "elsewhere" });
+  expect(await s.agents.run(found("claude"), plugin, none)).toEqual({ kind: "elsewhere" });
+  expect(s.calls).toEqual([`claude ${MARKETS}`]);
+});
+
+test("a stop is told apart from a failure", async () => {
+  const s = stand({}, { "claude plugin install a@opum": "stopped", [`claude ${MARKETS}`]: "stopped" });
+  expect(await s.agents.run(found("claude"), plugin, none)).toEqual({ kind: "stopped" });
+  expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "stopped" });
+  await expect(s.agents.state(found("claude"))).rejects.toBeInstanceOf(SetupStopped);
+});
+
+/** The real starter, under `node` as Core runs, against stand-in programs on PATH. */
+const posixTest = test.skipIf(process.platform === "win32");
+const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum-agents-"));
+afterAll(() => rmSync(base, { recursive: true, force: true }));
+
+posixTest("finds both agents and git on PATH and runs them in Core's folder", () => {
+  const source = join(__dirname, "..", "src");
+  for (const file of readdirSync(source, { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".ts"))) {
+    const out = join(base, "dist", file.replace(/\.ts$/, ".js"));
+    mkdirSync(dirname(out), { recursive: true });
+    const options = { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } };
+    writeFileSync(out, ts.transpileModule(readFileSync(join(source, file), "utf8"), options).outputText);
+  }
+  const node = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
+  for (const folder of ["bin", "work", "core", "home"]) mkdirSync(join(base, folder));
+  const standIn = `#!${node}
+const fs = require("node:fs");
+const name = require("node:path").basename(process.argv[1]);
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(join(base, "calls"))}, JSON.stringify([name, process.cwd(), ...args]) + "\\n");
+if (args.includes("--json")) console.log("[]");
+if (args[0] === "--version") console.log(name + " 1.2.3 (stand-in)");
+`;
+  for (const name of ["claude", "codex", "git"]) {
+    writeFileSync(join(base, "bin", name), standIn);
+    chmodSync(join(base, "bin", name), 0o755);
+  }
+  writeFileSync(join(base, "driver.js"), `
+const { createAgents } = require("./dist/setup/agents.js");
+const { createSkillReader } = require("./dist/setup/skills.js");
+const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.stringify(join(base, "home"))}, packageRoot: ${JSON.stringify(join(base, "core"))} };
+(async () => {
+  const options = { packageRoot: env.packageRoot, env };
+  const agents = createAgents(options);
+  const found = await agents.find();
+  for (const agent of found) {
+    await agents.run(agent, { kind: "marketplace" }, () => {});
+    await agents.run(agent, { kind: "plugin", name: "a" }, () => {});
+  }
+  console.log(JSON.stringify({ found, skills: await createSkillReader(options)() }));
+})();
+`);
+  const run = spawnSync(node, [join(base, "driver.js")], {
+    encoding: "utf8",
+    env: { PATH: [join(base, "bin"), dirname(node)].join(delimiter), HOME: join(base, "home"), TMPDIR: base },
+  });
+  expect(run.stderr).toBe("");
+  const out = JSON.parse(run.stdout);
+  expect(out.found).toEqual(["claude", "codex"].map((id) => ({ id, path: join(base, "bin", id), version: "1.2.3" })));
+  expect(out.skills).toEqual({ kind: "unreadable" });
+  const calls = readFileSync(join(base, "calls"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+  expect(calls.every(([, cwd]) => cwd === join(base, "core"))).toBe(true);
+  expect(calls.filter(([name]) => name === "claude").map((c) => c.slice(2).join(" "))).toEqual([
+    "--version", MARKETS, ADD, "plugin install a@opum",
+  ]);
+  expect(calls.filter(([name]) => name === "git").length).toBe(1);
+});
