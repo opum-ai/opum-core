@@ -568,16 +568,17 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     // The global folder first on PATH, so that a bare opum resolves there.
     const first = { ...env, PATH: [prefix, ...env.PATH!.split(";")].join(";") };
     const refused = await shell(exe, "opum --version", first, home, "Restricted");
-    const fine = await shell(exe, "opum.cmd --version", first, home, "Restricted");
+    const fine = await shell(exe, '$said = & opum.cmd --version; Write-Output "@@ code=$LASTEXITCODE said=$said"', first, home, "Restricted");
+    const answer = fine.out.split("@@ ")[1]?.trim();
     // The refusal's error id, not a translated sentence; the version proves whether it ran.
     const said = `${refused.out}\n${refused.errors}`;
     const id = said.match(/FullyQualifiedErrorId\s*:\s*(UnauthorizedAccess|PSSecurityException)/)?.[1] ?? said.match(/(UnauthorizedAccess|PSSecurityException)/)?.[1];
-    if (refused.code !== 1 || !id || said.includes("9.9.9") || fine.code !== 0 || fine.out.trim() !== "9.9.9") {
+    if (refused.code !== 1 || !id || said.includes("9.9.9") || answer !== "code=0 said=9.9.9") {
       console.log(`opum --version: code=${refused.code}`, refused.out, refused.errors, `opum.cmd --version: code=${fine.code}`, fine.out, fine.errors);
     }
     expect([refused.code, id]).toEqual([1, expect.stringMatching(/^(UnauthorizedAccess|PSSecurityException)$/)]);
     expect(said).not.toContain("9.9.9");
-    expect([fine.code, fine.out.trim()]).toEqual([0, "9.9.9"]);
+    expect(answer).toBe("code=0 said=9.9.9");
   }, 90_000);
 
   test("control: the usual decoding garbles that folder on each of those code pages", async () => {
