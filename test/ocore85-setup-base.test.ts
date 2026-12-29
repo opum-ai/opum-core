@@ -2,8 +2,6 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createAgents } from "../src/setup/agents.js";
-import { createSkillReader } from "../src/setup/skills.js";
 import * as t from "../src/setup/texts.js";
 
 // OCORE-85: the screens of plan section 2, copied here as they stand there, built from texts.ts.
@@ -251,12 +249,6 @@ test("the other texts of section 2, word for word", () => {
     [t.unknownSkill("test-skill", ["a", "b"]), 'opum: --skills doesn\'t know "test-skill". Known: a, b.\n'],
   ];
   for (const [made, plan] of pairs) expect(made).toBe(plan);
-});
-
-test("the parts not built yet throw", () => {
-  const nothing = undefined as never;
-  const now = [() => createAgents(nothing), () => createSkillReader(nothing)];
-  for (const call of now) expect(call).toThrow("is not built yet");
 });
 
 test("the opum command reaches no part of setup but its texts", () => {
