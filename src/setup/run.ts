@@ -154,6 +154,8 @@ async function checkAndInstall(
   say(options.dryRun ? texts.DRY_RUN_TITLE : texts.TITLE);
   say(texts.CHECKING);
   const checked = await runChecks(remarks, { agents: options.agents?.length !== 0 });
+  // A stop during a lookup leaves it unanswered: that is no missing Git and no broken npm.
+  if (await stopped()) return stoppedEarly();
   if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
   const absent = options.agents?.find((id) => !facts.agents.some((agent) => agent.id === id));
@@ -651,7 +653,7 @@ function lastScreen(
   if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + bun + (chosen.missing.length > 0 ? texts.NOT_INSTALLED + chosen.missing.join("") : "");
   else if (!changed) text += texts.NOTHING_TO_CHANGE;
   else {
-    text += texts.DONE + (items.length > 0 ? texts.installed(items) : "") + bun;
+    text += (olderBun === null ? texts.DONE : texts.DONE_WITHOUT_TRACKER) + (items.length > 0 ? texts.installed(items) : "") + bun;
     const paned = present.filter((id) => PRODUCT_PLUGINS[id] !== undefined);
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }

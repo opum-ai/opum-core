@@ -162,7 +162,7 @@ export function skillList(skills: readonly SkillLine[]): string {
 
 export const noSuchNumber = (entry: string): string => `There is no number ${entry}. Please try again.\n`;
 /** What was typed, fit to be printed back: without control characters, and not long. */
-export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("");
+export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "")].slice(0, 40).join("");
 const typed = (entry: string): string => `"${cleaned(entry)}"`;
 export const noSuchName = (entry: string): string => `There is no skill ${typed(entry)}. Please try again.\n`;
 export const NO_SKILLS_YET = "There are no extra skills to choose from yet.\n";
@@ -200,6 +200,8 @@ export const marketplacesUnread = (agent: AgentId): string =>
 // ---- the last screen --------------------------------------------------------
 
 export const DONE = "\nDone.\n";
+/** An older Bun comes first on PATH: nothing failed, and yet Tracker doesn't start. */
+export const DONE_WITHOUT_TRACKER = "\nDone, but Opum Tracker can't start yet.\n";
 export const NOTHING_TO_CHANGE = "\nDone. Nothing had to be changed.\n";
 export const INCOMPLETE = "\nDone, but not everything was installed.\n";
 
@@ -337,10 +339,12 @@ export const stoppedWhileInstalling = (done: readonly string[], underWay: string
 
 /** At the first Ctrl-C during an install, which is not ended by force. */
 export const waitingFor = (manager: "npm" | "bun", platform: NodeJS.Platform): string =>
-  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. ${
+  lines(
+    `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes.`,
     // Closing the window ends npm with it there, and can leave the product broken.
-    platform === "win32" ? "Keep this window open. " : ""
-  }Press Ctrl-C again to stop at once.\n`;
+    ...(platform === "win32" ? ["Keep this window open."] : []),
+    "Press Ctrl-C again to stop at once.",
+  );
 
 /** After a stop that left an install incomplete. */
 export const stoppedBroken = (done: readonly string[], name: string, repair: string): string =>

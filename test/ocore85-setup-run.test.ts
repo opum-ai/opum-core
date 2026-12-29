@@ -95,7 +95,10 @@ async function setup(argv: string[], world: World = {}) {
     installer,
     probe: {
       system: () => ({ platform: "linux", os: "Linux", arch: "x64", nodeVersion: "24.4.0", glibc: true, sudo: false, linuxIds: ["ubuntu", "debian"], ...world.system }),
-      version: (command) => (command === "git" ? (world.git === undefined ? "2.51.0" : world.git) : command === "bun" ? (world.bun ?? null) : "11.21.3"),
+      version: (command) => {
+        world.during?.(`version ${command}`);
+        return command === "git" ? (world.git === undefined ? "2.51.0" : world.git) : command === "bun" ? (world.bun ?? null) : "11.21.3";
+      },
       onPath: (command) => command === "opum" || (command === "npm" && !world.noNpm),
       wholeVersion: (_manager, _root, name) => world.whole?.[name] ?? (world.halfway?.includes(name) ? null : (world.installed?.[name] ?? null)),
       present: (_root, name) => (world.halfway?.includes(name) ?? false) || world.installed?.[name] !== undefined,
@@ -575,7 +578,7 @@ test("an install: the first press and the long wait are said, and a second press
   });
   expect([pressed.code, pressed.installs]).toEqual([130, ["@opum-ai/tasks@1.0.2"]]);
   expect(pressed.out).toContain(
-    "Installing Opum Tasks ...            (still downloading) \nWaiting for npm to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n",
+    "Installing Opum Tasks ...            (still downloading) \nWaiting for npm to finish cleanly. This can take a few minutes.\nPress Ctrl-C again to stop at once.\n",
   );
   expect(pressed.out).toEndWith(screen(
     "Stopped.",
@@ -762,8 +765,8 @@ test("a product that is not all there is installed again, without a question", a
 test("the wait for npm or Bun names the open window on Windows only", () => {
   const rest = "Press Ctrl-C again to stop at once.\n";
   for (const [tool, name] of [["npm", "npm"], ["bun", "Bun"]] as const) {
-    const start = `Waiting for ${name} to finish cleanly. This can take a few minutes. `;
-    expect(t.waitingFor(tool, "win32")).toBe(`${start}Keep this window open. ${rest}`);
+    const start = `Waiting for ${name} to finish cleanly. This can take a few minutes.\n`;
+    expect(t.waitingFor(tool, "win32")).toBe(`${start}Keep this window open.\n${rest}`);
     expect(t.waitingFor(tool, "linux")).toBe(`${start}${rest}`);
     expect(t.waitingFor(tool, "darwin")).toBe(`${start}${rest}`);
   }
@@ -780,7 +783,7 @@ test("an older Bun that PATH still finds is said right below what was installed,
   const installed: Record<string, string> = {};
   const old = await setup([], { ...world, answers: [false, false, true, true], installed, during: (what) => void (what.startsWith("install bun") && (installed.bun = "1.3.14")) });
   expect([run.code, old.code]).toEqual([6, 6]);
-  expect(old.out).toContain(`Installed: Tracker and Bun.\n${remark}`);
+  expect(old.out).toContain(`\nDone, but Opum Tracker can't start yet.\nInstalled: Tracker and Bun.\n${remark}`);
 });
 
 test("a failed product is not named under Next, and a failed marketplace add is named first", async () => {
@@ -899,4 +902,20 @@ test("a Bun-installed product that is not all there is put back with --force", a
   const halfway: string[] = [];
   const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
   expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
+});
+
+test("a Ctrl-C while git or npm is asked ends with the stop words, not with a fault of theirs", async () => {
+  const press = (what: string) => void (what === "version git" && process.emit("SIGINT"));
+  // The stop left the question unanswered, which looks like no Git.
+  const run = await setup(["--yes"], { git: null, during: press });
+  expect([run.code, run.err, run.installs]).toEqual([130, "", []]);
+  expect(run.out).toEndWith(t.stoppedAtQuestion("1.0.3"));
+});
+
+test("names that can't be looked up in an unreadable list are still cleaned before they are printed", async () => {
+  const typed = `a\u001b[31m\u2028\u2029${"b".repeat(60)}`;
+  const run = await setup(["--yes", "--skills", typed], { agents: [CLAUDE], skills: { kind: "unreadable" } });
+  const shown = `a[31m${"b".repeat(35)}`;
+  expect(run.out).toContain(`  ${shown}: ${t.skillsUnread}. To try again:\n    opum setup --skills ${shown}\n`);
+  expect(t.noSuchName("\u2028x\u2029")).toBe('There is no skill "x". Please try again.\n');
 });
