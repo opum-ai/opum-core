@@ -85,7 +85,7 @@ function jsFilesUnder(dir: string): string[] {
 
 test("a fixture of exactly EXPECTED_FILES is the clean control for the file-list check", () => {
   // AC1: the positive control the OCORE-16 test lacked (it only proved refusal).
-  expect(assertNodeOnlyTree(exactPackage())).toBe(22);
+  expect(assertNodeOnlyTree(exactPackage())).toBe(23);
 });
 
 test("the same exact fixture with one extra file is refused", () => {

@@ -271,6 +271,14 @@ export const restart = (agents: readonly AgentId[]): string =>
   `Restart ${series(agents.map((id) => AGENT_NAMES[id]))} to use the new plugins.\n`;
 export const OTHER_AGENTS = "For Gemini CLI and other agents, see https://opum.ai/docs/agents\n";
 
+/**
+ * OCORE-93: the one line that ends setup and update on Windows when a printed
+ * command begins with `opum` and the installed command is a .cmd file.
+ * PowerShell's default settings refuse the `opum.ps1` that npm installs;
+ * `opum.cmd` starts. The words are fixed.
+ */
+export const POWERSHELL = "If PowerShell refuses opum, type opum.cmd instead.";
+
 export function next(products: readonly ProductId[]): string {
   const commands = products.filter((id) => id !== "tracker").map((id) => `  opum ${id} init`);
   return commands.length === 0 ? "" : `\n${lines("Next, in your repository:", ...commands)}`;
