@@ -450,13 +450,14 @@ esac`,
 
 // S5. The script comes through a pipe; setup reads what a person types on the terminal.
 describe.skipIf(!posixHost)("install.sh in a terminal", () => {
+  // The outer shell stands for the person's own, which Ctrl-C doesn't end.
   const onTerminal = (m: Fixture, shell: string[], steps: string[]) => {
     preflight(m, shell);
     writeFileSync(join(m.fx, "install.sh"), m.text);
     const python = Bun.which("python3")!;
     return spawn(
       m,
-      [python, join(fixtures, "pty-run.py"), ...steps, "--", "/bin/sh", "-c", `/bin/cat "$0" | ${shell.join(" ")}`, join(m.fx, "install.sh")],
+      [python, join(fixtures, "pty-run.py"), ...steps, "--", "/bin/sh", "-c", `trap : INT; /bin/cat "$0" | ${shell.join(" ")}`, join(m.fx, "install.sh")],
       "",
     );
   };
