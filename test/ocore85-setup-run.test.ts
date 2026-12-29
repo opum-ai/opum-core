@@ -918,21 +918,54 @@ test("a Bun-installed product that is not all there is put back with --force", a
 
 test("a plugin that failed in an agent older than the marketplace asks for says so", async () => {
   const failed: ActionResult = { kind: "failed", tries: 2 };
-  const world = (oldest: Record<string, string>) => ({ agents: [CLAUDE, CODEX], actions: { "opum-tasks": failed }, skills: { ...SKILLS, oldest } });
-  const old = await setup(["--yes"], world({ claude: "2.1.400" }));
-  expect(old.out).toContain(screen(
+  const run = (agents: AgentFound[], oldest: Record<string, string>) =>
+    setup(["--yes"], { agents, actions: { "opum-tasks": failed }, skills: { ...SKILLS, oldest } });
+  // The whole block, word for word: the command to update stands alone on its line.
+  const claude = await run([CLAUDE], { claude: "2.1.400" });
+  expect(claude.out).toContain(screen(
+    "Not installed:",
     "  opum-tasks in Claude Code: it needs Claude Code 2.1.400 or newer; you have 2.1.358. To update:",
-    "    claude update. To try again:",
+    "    claude update",
+    "  Then try again:",
     "    claude add opum-tasks",
   ));
-  expect(old.out).toContain("Codex ended with an error");
-  const both = await setup(["--yes"], world({ claude: "2.1.358", codex: "999.0.0" }));
-  expect(both.out).not.toContain("it needs Claude Code");
-  expect(both.out).toContain(screen(
+  const codex = await run([CODEX], { codex: "999.0.0" });
+  expect(codex.out).toContain(screen(
+    "Not installed:",
     `  opum-tasks in Codex: it needs Codex 999.0.0 or newer; you have ${CODEX.version}. To update, if you installed Codex with npm:`,
-    "    npm install -g @openai/codex@latest. To try again:",
+    "    npm install -g @openai/codex@latest",
+    "  Then try again:",
     "    codex add opum-tasks",
   ));
+  // With the marketplace add failed too, its command stands first, both under "Then try again:".
+  const first = await setup(["--yes"], {
+    agents: [CLAUDE],
+    actions: { marketplace: failed, "opum-tasks": failed },
+    skills: { ...SKILLS, oldest: { claude: "2.1.400" } },
+  });
+  expect(first.out).toContain(screen(
+    "    claude update",
+    "  Then try again:",
+    "    claude add marketplace",
+    "    claude add opum-tasks",
+  ));
+  // Every other reason stays exactly as it is, also at the version the marketplace asks for.
+  const ordinary = await run([CLAUDE], { claude: "2.1.358" });
+  expect(ordinary.out).toContain(screen(
+    "Not installed:",
+    "  opum-tasks in Claude Code: Claude Code ended with an error, tried twice. To try again:",
+    "    claude add opum-tasks",
+  ));
+  expect(ordinary.out).not.toContain("or newer");
+  // In these blocks, no line indented by four contains ". " or ends with . or :.
+  for (const out of [claude.out, codex.out, first.out, ordinary.out]) {
+    const commands = out.split("Not installed:\n", 2)[1]?.split("\n").filter((line) => line.startsWith("    ")) ?? [];
+    expect(commands.length).toBeGreaterThan(0);
+    for (const line of commands) {
+      expect(line).not.toContain(". ");
+      expect(line).not.toMatch(/[.:]$/);
+    }
+  }
 });
 
 test("a Ctrl-C while the list is read for the last failure still ends with Stopped. and 130", async () => {
