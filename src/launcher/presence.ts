@@ -379,6 +379,11 @@ function resolveShimExe(shimPath: string): string | null {
 /** What npm answered for each `npm.cmd` or `npx.cmd` in this run; empty for none. */
 const npmPrefixes = new Map<string, string>();
 
+/** Why nothing is started when npm's global folder lies inside the project. */
+export function globalFolderInProject(folder: string): string {
+  return `npm's global folder lies inside the project folder you are in:\n  ${folder}\n${RUN_ELSEWHERE}`;
+}
+
 /** The global folder as npm names it, or an empty string. Asked once per run. */
 function npmPrefix(shimPath: string, bin: string, env: LaunchEnv): string {
   const known = npmPrefixes.get(shimPath);
@@ -409,7 +414,7 @@ function globalNpmEntry(shimPath: string, bundled: string, env: LaunchEnv): stri
   if (!isFile(entry)) return bundled;
   if (!mayStartFile(entry, namedFiles, env)) {
     const refused = new LaunchRefusedError(shimPath);
-    refused.message = `npm's global folder lies inside the project folder you are in:\n  ${prefix}\n${RUN_ELSEWHERE}`;
+    refused.message = globalFolderInProject(prefix);
     throw refused;
   }
   return entry;
