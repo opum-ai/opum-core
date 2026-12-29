@@ -4,8 +4,9 @@
 #   python3 terminal.py '<steps as JSON>' command [args...]
 #
 # A step is [text to wait for, what to type, seconds to wait first]. Prints what
-# the terminal showed and ends with the command's exit code, or 99 when a text
-# never came or the command didn't end.
+# the terminal showed and ends with the command's exit code as a shell tells it
+# (128 and the signal for one that a signal ended), or 99 when a text never came
+# or the command didn't end.
 import json, os, pty, select, signal, sys, time
 
 steps, command = json.loads(sys.argv[1]), sys.argv[2:]
@@ -28,6 +29,14 @@ def read(seconds):
     sys.stdout.buffer.write(more)
     sys.stdout.flush()
     return bool(more)
+
+
+def end_like(status):
+    code = os.waitstatus_to_exitcode(status)
+    if code < 0:
+        print("\nterminal.py: ended by signal %d" % -code)
+        code = 128 - code
+    sys.exit(code)
 
 
 def give_up(why):
@@ -53,5 +62,5 @@ while read(1):
     if done:
         while select.select([terminal], [], [], 0)[0] and read(0):
             pass
-        sys.exit(os.waitstatus_to_exitcode(status))
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+        end_like(status)
+end_like(os.waitpid(pid, 0)[1])

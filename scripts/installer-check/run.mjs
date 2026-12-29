@@ -42,13 +42,15 @@ function world(agents) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "opum-check-")));
   const home = join(base, "home");
   const prefix = join(base, "prefix");
-  for (const folder of [home, prefix, join(base, "tmp")]) mkdirSync(folder);
+  for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh")]) mkdirSync(folder);
+  // An empty home doesn't keep ssh from a real key, and Claude Code runs ssh by itself.
+  writeFileSync(join(base, "no-ssh", "ssh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const bin = WINDOWS ? prefix : join(prefix, "bin");
   const system = WINDOWS
     ? [`${process.env.SystemRoot}\\System32`, `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0`,
         dirname(where("git")), dirname(where("pwsh"))]
     : ["/usr/bin", "/bin"];
-  const path = [bin, value("--npm"), ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)),
+  const path = [!WINDOWS && join(base, "no-ssh"), bin, value("--npm"), ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)),
     ...system];
   const env = {
     PATH: path.filter(Boolean).join(delimiter),
@@ -61,6 +63,9 @@ function world(agents) {
     ...(source === "pack" && { npm_config_registry: `${server}/` }),
     TMPDIR: join(base, "tmp"),
     TERM: "xterm",
+    GIT_SSH_COMMAND: "false",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_GLOBAL: WINDOWS ? "NUL" : "/dev/null",
     ...(WINDOWS && {
       USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
       TEMP: join(base, "tmp"), TMP: join(base, "tmp"), SystemRoot: process.env.SystemRoot,
@@ -68,6 +73,10 @@ function world(agents) {
     }),
   };
   const at = { base, home, prefix, env, agents, earlier: new Set(processes().map(([id]) => id)) };
+  if (!WINDOWS && where("ssh", env) !== join(base, "no-ssh", "ssh")) {
+    console.log(`ssh in this world is "${where("ssh", env)}", not the stand-in; stopping`);
+    process.exit(1);
+  }
   // No agent of the machine's own may be found, only the ones installed for this run.
   for (const name of ["claude", "codex"]) {
     const found = where(name, env);
@@ -161,6 +170,10 @@ function processes() {
     ? spawnSync("powershell", ["-NoProfile", "-Command",
         "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], { encoding: "utf8" })
     : spawnSync("ps", ["-A", "-o", "pid=,command="], { encoding: "utf8" });
+  if (listed.status !== 0) {
+    console.log(`cannot list the processes (${listed.error?.message ?? listed.stderr}); stopping`);
+    process.exit(1);
+  }
   return listed.stdout.split(/\r?\n/).map((line) => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
     .map(([, id, command]) => [id, command]);
 }
