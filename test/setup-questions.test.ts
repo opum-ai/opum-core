@@ -1,0 +1,340 @@
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { parsePick, parseYesNo } from "../src/setup/questions.js";
+import { PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js";
+
+/**
+ * The questions of `opum setup`. Core runs under Node, so the compiled module
+ * runs under `node`: over a pipe on every system, and in a real terminal (a
+ * pseudo-terminal of Python's `pty`) on macOS and Linux.
+ */
+
+const posix = process.platform !== "win32";
+const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum-ask-"));
+
+const HARNESS = `
+const fs = require("node:fs");
+const { openQuestions } = require("./setup/questions.js");
+const spec = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const say = (line) => process.stdout.write("\\n" + line + "\\n");
+(async () => {
+  const questions = openQuestions(process.stdin, process.stdout);
+  for (const step of spec) {
+    if (step.close) { questions.close(); continue; }
+    if (step.wait) { say("WAITING"); await new Promise((later) => setTimeout(later, step.wait)); continue; }
+    if (step.child) {
+      const { startProgramAsync } = require("./launcher/start-program.js");
+      const result = await startProgramAsync(process.execPath, step.child, { cwd: __dirname, timeoutMs: 30000, graceMs: 300 }, {});
+      say("CHILD " + result.outcome);
+      if (result.outcome === "stopped") { process.exitCode = 130; break; }
+      continue;
+    }
+    const reply = step.list ? await questions.pick(step.list, step.items) : await questions.confirm(step.ask);
+    if (reply === null) { process.stdout.write("STOPPED\\n"); process.exitCode = 130; break; }
+    say("RESULT " + JSON.stringify(reply));
+  }
+  questions.close();
+})();
+`;
+
+/** Records its pid and stays until it is ended. */
+const STAND_IN = `
+require("node:fs").writeFileSync(process.argv[2], String(process.pid));
+setTimeout(() => {}, 60000);
+`;
+
+/**
+ * Runs a shell command as the leader of a session with its own terminal, waits
+ * for texts and types. A command that doesn't end is reported as hung.
+ */
+const TERMINAL = `
+import fcntl, json, os, pty, select, signal, struct, sys, termios, time
+spec = json.loads(sys.argv[1])
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, spec.get("columns", 80), 0, 0))
+    os.execv("/bin/sh", ["sh", "-c", spec["command"]])
+seen, at, open_ = b"", 0, True
+def read(limit):
+    global seen
+    if not open_:
+        time.sleep(limit)
+        return
+    if select.select([fd], [], [], limit)[0]:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b""
+        if data:
+            seen += data
+        else:
+            time.sleep(limit)
+failed = None
+for step in spec["steps"]:
+    if "expect" in step:
+        want, last = step["expect"].encode(), time.time() + 8
+        while want not in seen[at:]:
+            if time.time() > last:
+                failed = "never saw " + step["expect"]
+                break
+            read(0.02)
+        if failed:
+            break
+        at = seen.index(want, at) + len(want)
+    elif "file" in step:
+        last = time.time() + 8
+        while not os.path.exists(step["file"]) and time.time() < last:
+            read(0.02)
+    elif "send" in step:
+        os.write(fd, step["send"].encode())
+    elif "signal" in step:
+        os.kill(pid, getattr(signal, step["signal"]))
+    elif "hangup" in step:
+        os.close(fd)
+        open_ = False
+status, last = None, time.time() + 8
+while status is None and time.time() < last:
+    done, raw = os.waitpid(pid, os.WNOHANG)
+    if done:
+        status = os.waitstatus_to_exitcode(raw)
+    read(0.02)
+for _ in range(5):
+    read(0.02)
+if status is None:
+    os.killpg(pid, signal.SIGKILL)
+    failed = failed or "hung"
+time.sleep(0.1)
+try:
+    os.killpg(pid, 0)
+    left = True
+except (ProcessLookupError, PermissionError):
+    left = False
+print(json.dumps({"status": status, "failed": failed, "left": left, "text": seen.decode("utf-8", "replace")}))
+`;
+
+beforeAll(() => {
+  // The build's own settings, into a folder of this file, so that dist can't be stale.
+  const root = join(__dirname, "..");
+  const built = spawnSync(
+    "node",
+    [join(root, "node_modules", "typescript", "bin", "tsc"), "-p", join(root, "tsconfig.build.json"), "--outDir", base],
+    { encoding: "utf8" },
+  );
+  if (built.status !== 0) throw new Error(built.stdout + built.stderr);
+  writeFileSync(join(base, "harness.js"), HARNESS);
+  writeFileSync(join(base, "stand-in.js"), STAND_IN);
+  writeFileSync(join(base, "terminal.py"), TERMINAL);
+});
+
+afterAll(() => {
+  rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+let specs = 0;
+function specFile(spec: object[]): string {
+  const file = join(base, `spec-${++specs}.json`);
+  writeFileSync(file, JSON.stringify(spec));
+  return file;
+}
+
+type Step = { expect: string } | { send: string } | { signal: string } | { hangup: true } | { file: string };
+interface Seen {
+  readonly status: number | null;
+  readonly failed: string | null;
+  readonly left: boolean;
+  readonly text: string;
+}
+
+const quoted = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
+
+function terminal(spec: object[], steps: Step[], more: { columns?: number; command?: (run: string) => string } = {}): Seen {
+  const run = `node ${quoted(join(base, "harness.js"))} ${quoted(specFile(spec))}`;
+  const command = more.command?.(run) ?? `exec ${run}`;
+  const done = spawnSync("python3", [join(base, "terminal.py"), JSON.stringify({ command, steps, columns: more.columns })], {
+    encoding: "utf8",
+    timeout: 40_000,
+  });
+  if (done.status !== 0) throw new Error(done.stderr);
+  return JSON.parse(done.stdout) as Seen;
+}
+
+const results = (text: string): string[] =>
+  text.split(/\r?\n/).filter((line) => line.startsWith("RESULT ")).map((line) => line.slice(7));
+
+/** Ended by itself with this code, and nothing of its session is left. */
+function ended(seen: Seen, status: number): void {
+  expect({ failed: seen.failed, status: seen.status, left: seen.left }, seen.text).toEqual({
+    failed: null,
+    status,
+    left: false,
+  });
+}
+
+const TASKS = PRODUCT_QUESTIONS.tasks;
+/** What a terminal shows of it, without the space the answer follows. */
+const ASKS = TASKS.trimEnd();
+const NAMES = ["opum-output-styles", "proof-skills", "test-skills", "yaml-lsp"];
+const ITEMS = NAMES.map((name) => ({ name, installed: false }));
+const SKILLS = skillList(
+  NAMES.map((name) => ({ name, text: `About ${name}`, needs: null, only: null, notes: [], installed: false })),
+);
+const LAST = 'Numbers with commas, "all", or Enter for none:';
+
+describe("answers", () => {
+  test("y, yes, n, no and Enter, in any case", () => {
+    for (const yes of ["", "y", "Y", "yes", "YES", " y "]) expect(parseYesNo(yes)).toBe(true);
+    for (const no of ["n", "N", "no", "No"]) expect(parseYesNo(no)).toBe(false);
+    for (const wrong of ["j", "ye", "nope", "1", "é"]) expect(parseYesNo(wrong)).toBeNull();
+  });
+
+  test("numbers, names, all and nothing", () => {
+    expect(parsePick("", ITEMS)).toEqual({ names: [] });
+    expect(parsePick("3, 1,3", ITEMS)).toEqual({ names: ["opum-output-styles", "test-skills"] });
+    expect(parsePick("Test-Skills 4", ITEMS)).toEqual({ names: ["test-skills", "yaml-lsp"] });
+    expect(parsePick(" ALL ", ITEMS)).toEqual({ names: NAMES });
+  });
+
+  test("a number or a name that isn't on the list is refused", () => {
+    expect(parsePick("1, 9", ITEMS)).toEqual({ wrongNumber: "9" });
+    expect(parsePick("0", ITEMS)).toEqual({ wrongNumber: "0" });
+    expect(parsePick("all, 5", ITEMS)).toEqual({ wrongNumber: "5" });
+    expect(parsePick("yaml", ITEMS)).toEqual({ wrongName: "yaml" });
+    expect(parsePick("1-3", ITEMS)).toEqual({ wrongName: "1-3" });
+  });
+
+  test("what is installed isn't chosen again", () => {
+    const items = ITEMS.map((item, at) => ({ ...item, installed: at === 1 }));
+    expect(parsePick("all", items)).toEqual({ names: ["opum-output-styles", "test-skills", "yaml-lsp"] });
+    expect(parsePick("2,3", items)).toEqual({ names: ["test-skills"] });
+  });
+});
+
+describe("over a pipe, on every system", () => {
+  const piped = (spec: object[], input: string) =>
+    spawnSync("node", [join(base, "harness.js"), specFile(spec)], { input, encoding: "utf8", timeout: 20_000 });
+
+  test("answers that arrive at once are all read", () => {
+    const done = piped([{ ask: TASKS }, { ask: TASKS }, { list: SKILLS, items: ITEMS }], "n\r\n\r\n2\r\n");
+    expect(results(done.stdout)).toEqual(["false", "true", '["proof-skills"]']);
+    expect(done.status).toBe(0);
+  });
+
+  test("the end of input stops with 130", () => {
+    const done = piped([{ ask: TASKS }, { ask: TASKS }], "n\n");
+    expect(results(done.stdout)).toEqual(["false"]);
+    expect(done.stdout).toContain("STOPPED");
+    expect(done.status).toBe(130);
+  });
+
+  test("an input with nothing in it stops too", () => {
+    const done = piped([{ wait: 300 }, { ask: TASKS }], "");
+    expect(done.stdout).toContain("STOPPED");
+    expect(done.status).toBe(130);
+  });
+});
+
+describe.skipIf(!posix)("in a terminal", () => {
+  setDefaultTimeout(30_000);
+  test("a typed answer, Enter, a wrong answer and a list", () => {
+    const seen = terminal(
+      [{ ask: TASKS }, { ask: TASKS }, { list: SKILLS, items: ITEMS }],
+      [
+        { expect: ASKS },
+        { send: "n\r" },
+        { expect: ASKS },
+        { send: "maybe\r" },
+        { expect: "Please answer y or n." },
+        { expect: ASKS },
+        { send: "\r" },
+        { expect: LAST },
+        { send: "9\r" },
+        { expect: "There is no number 9. Please try again." },
+        { expect: LAST },
+        { send: "yaml\r" },
+        { expect: "There is no skill yaml. Please try again." },
+        { expect: LAST },
+        { send: "1, test-skills\r" },
+      ],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "true", '["opum-output-styles","test-skills"]']);
+    // The list is shown once; a wrong answer repeats only the line that asks.
+    expect(seen.text.split("About proof-skills").length).toBe(2);
+    expect(seen.text.split(LAST).length).toBeGreaterThanOrEqual(4);
+  });
+
+  test("lines typed ahead are all read", () => {
+    const seen = terminal([{ ask: "One?" }, { ask: "Two?" }, { ask: "Three?" }], [{ expect: "One?" }, { send: "n\ry\rn\r" }]);
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "true", "false"]);
+  });
+
+  for (const [what, step] of [
+    ["Ctrl-C", { send: "\x03" }],
+    ["Ctrl-D", { send: "\x04" }],
+    ["SIGINT from outside", { signal: "SIGINT" }],
+    ["SIGTERM", { signal: "SIGTERM" }],
+  ] as const) {
+    test(`${what} at a question stops with 130 and leaves nothing running`, () => {
+      const seen = terminal([{ ask: TASKS }, { ask: "Next?" }], [{ expect: ASKS }, step]);
+      ended(seen, 130);
+      // The caller's words begin on a line of their own.
+      expect(seen.text).toContain("\nSTOPPED");
+      expect(seen.text).not.toContain("Next?");
+    });
+  }
+
+  test("a closed terminal ends it with 130", () => {
+    ended(terminal([{ ask: TASKS }], [{ expect: ASKS }, { hangup: true }]), 130);
+  });
+
+  test("a closed terminal ends it where the hangup signal is ignored", () => {
+    const seen = terminal([{ ask: TASKS }], [{ expect: ASKS }, { hangup: true }], {
+      command: (run) => `trap '' HUP; exec ${run}`,
+    });
+    ended(seen, 130);
+  });
+
+  test("through `curl | sh`: the answers come from /dev/tty, and the script gets 130 after Ctrl-C", () => {
+    const piped = (run: string) => `echo ${quoted(`trap ':' INT; ${run} </dev/tty; echo "script got $?"`)} | sh`;
+    const answered = terminal([{ ask: TASKS }], [{ expect: ASKS }, { send: "n\r" }], { command: piped });
+    ended(answered, 0);
+    expect(results(answered.text)).toEqual(["false"]);
+    expect(answered.text).toContain("script got 0");
+    const stopped = terminal([{ ask: TASKS }], [{ expect: ASKS }, { send: "\x03" }], { command: piped });
+    expect(stopped.text).toContain("script got 130");
+  });
+
+  test("after close(), Ctrl-C reaches a program that is running", () => {
+    const pidFile = join(base, "child.pid");
+    const seen = terminal(
+      [{ ask: TASKS }, { close: true }, { child: [join(base, "stand-in.js"), pidFile] }],
+      [{ expect: ASKS }, { send: "y\r" }, { file: pidFile }, { send: "\x03" }],
+    );
+    ended(seen, 130);
+    expect(seen.text).toContain("CHILD stopped");
+    expect(existsSync(pidFile)).toBe(true);
+    expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+  });
+
+  test("after close(), Ctrl-C ends setup as usual", () => {
+    const seen = terminal(
+      [{ ask: TASKS }, { close: true }, { wait: 6000 }],
+      [{ expect: ASKS }, { send: "y\r" }, { expect: "WAITING" }, { send: "\x03" }],
+    );
+    // Ended by the signal itself; Python counts that as minus its number.
+    ended(seen, -2);
+  });
+
+  test("a narrow window: a long question, a correction and an answer", () => {
+    const long = bunQuestion("1.2.0");
+    const seen = terminal([{ ask: long }], [{ expect: "[Y/n]" }, { send: "x\x7fn\r" }], { columns: 24 });
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false"]);
+    expect(seen.text).toContain(long.trimEnd());
+  });
+});
