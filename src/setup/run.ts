@@ -408,6 +408,12 @@ async function installPlugins(
           continue;
         }
         const old = result.kind === "failed" ? await tooOld(id, agent.version) : null;
+        // `tooOld` can read the list of skills, which takes seconds: a stop in
+        // that time is not lost, even when this was the last step.
+        if (result.kind === "failed" && (await signalled())) {
+          stopped ??= { underWay: null };
+          return;
+        }
         const why = old ?? (result.kind === "timed-out" ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries));
         chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, `${addFirst}${again}`));
       }

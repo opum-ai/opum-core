@@ -44,6 +44,10 @@ interface World {
   agents?: AgentFound[];
   states?: Partial<Record<string, AgentState | null>>;
   skillsThrow?: boolean;
+  /** The read of the list of skills waits, as it does on the network. */
+  skillsHold?: boolean;
+  /** Set while the read waits; call it to let the read finish. */
+  skillsRelease?: () => void;
   terminal?: boolean;
   answers?: (boolean | null)[];
   picked?: readonly string[] | null;
@@ -128,6 +132,8 @@ async function setup(argv: string[], world: World = {}) {
     },
     readSkills: async () => {
       closed("skills");
+      world.during?.(`read skills`);
+      if (world.skillsHold) await new Promise<void>((resolve) => (world.skillsRelease = resolve));
       if (world.skillsThrow) throw new Error("unexpected");
       return world.stop === "skills" ? { kind: "stopped" } : (world.skills ?? SKILLS);
     },
@@ -337,9 +343,11 @@ test("S14: what did not install is listed with its command, and the exit code is
   expect(product.out).toContain(
     "Done, but not everything was installed.\nInstalled: Context.\nNot installed:\n  Opum Tasks: npm ended with an error (its message is above). To try again:\n    opum add tasks\n",
   );
-  const plugin = await setup(["--yes"], { actions: { "opum-tasks": { kind: "timed-out", tries: 2 } }, agents: [CODEX] });
+  // The list even asks for a newer Codex: the time limit is named, never the version.
+  const plugin = await setup(["--yes"], { actions: { "opum-tasks": { kind: "timed-out", tries: 2 } }, skills: { ...SKILLS, oldest: { codex: "999.0.0" } }, agents: [CODEX] });
   expect(plugin.code).toBe(6);
   expect(plugin.out).toContain("  opum-tasks in Codex: no answer after 3 minutes, tried twice. To try again:\n    codex add opum-tasks\n");
+  expect(plugin.out).not.toContain("or newer");
   const market = await setup(["--yes"], { actions: { marketplace: { kind: "failed", tries: 2 } }, agents: [CLAUDE] });
   expect([market.code, market.actions]).toEqual([0, ["claude marketplace", "claude opum-tasks", "claude opum-context"]]);
   const elsewhere = await setup(["--yes"], { states: { claude: { marketplace: "elsewhere", plugins: [] } }, agents: [CLAUDE] });
@@ -748,6 +756,13 @@ test("a skill reader that throws still lets the products install", async () => {
   expect(run.out).toContain("  both: setup couldn't read the list of skills. To try again:\n");
 });
 
+test("a list reader that throws for a failed plugin's reason leaves the ordinary reason", async () => {
+  const run = await setup(["--yes"], { skillsThrow: true, agents: [CLAUDE], actions: { "opum-tasks": { kind: "failed", tries: 2 } } });
+  expect([run.code, run.installs]).toEqual([6, BOTH]);
+  expect(run.out).toContain(`  opum-tasks in Claude Code: ${t.agentFailed("claude", 2)}. To try again:\n    claude add opum-tasks\n`);
+  expect(run.out).not.toContain("or newer");
+});
+
 test("a product that is not all there is installed again, without a question", async () => {
   const installed = { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2" };
   const run = await setup(["--products", "tasks,context"], { terminal: true, installed, halfway: [PACKAGES.tasks] });
@@ -905,9 +920,46 @@ test("a plugin that failed in an agent older than the marketplace asks for says 
   const failed: ActionResult = { kind: "failed", tries: 2 };
   const world = (oldest: Record<string, string>) => ({ agents: [CLAUDE, CODEX], actions: { "opum-tasks": failed }, skills: { ...SKILLS, oldest } });
   const old = await setup(["--yes"], world({ claude: "2.1.400" }));
-  expect(old.out).toContain("it needs Claude Code 2.1.400 or newer; you have 2.1.358. Update it with: claude update");
+  expect(old.out).toContain(screen(
+    "  opum-tasks in Claude Code: it needs Claude Code 2.1.400 or newer; you have 2.1.358. To update:",
+    "    claude update. To try again:",
+    "    claude add opum-tasks",
+  ));
   expect(old.out).toContain("Codex ended with an error");
   const both = await setup(["--yes"], world({ claude: "2.1.358", codex: "999.0.0" }));
   expect(both.out).not.toContain("it needs Claude Code");
-  expect(both.out).toContain(`it needs Codex 999.0.0 or newer; you have ${CODEX.version}. To update, if you installed Codex with npm: npm install -g @openai/codex@latest`);
+  expect(both.out).toContain(screen(
+    `  opum-tasks in Codex: it needs Codex 999.0.0 or newer; you have ${CODEX.version}. To update, if you installed Codex with npm:`,
+    "    npm install -g @openai/codex@latest. To try again:",
+    "    codex add opum-tasks",
+  ));
+});
+
+test("a Ctrl-C while the list is read for the last failure still ends with Stopped. and 130", async () => {
+  const world: World = {
+    agents: [CLAUDE],
+    actions: { "opum-context": { kind: "failed", tries: 2 } },
+    skills: { ...SKILLS, oldest: { claude: "2.1.400" } },
+    skillsHold: true,
+    during: (what) => void (what === "read skills" && process.emit("SIGINT")),
+  };
+  const done = setup(["--yes"], world);
+  // The read hangs as it does on the network, with the signal already in; let it finish.
+  while (world.skillsRelease === undefined) await new Promise((resolve) => setImmediate(resolve));
+  world.skillsRelease();
+  const run = await done;
+  expect(run.code).toBe(130);
+  expect(run.out).toEndWith(t.stoppedWhileInstalling(["Opum Core 1.0.3", "Tasks", "Context"], null));
+  expect(run.out).not.toContain("Not installed:");
+  expect(process.listenerCount("SIGINT")).toBe(0);
+});
+
+test("two agents and several failing plugins read the list once", async () => {
+  const failed: ActionResult = { kind: "failed", tries: 2 };
+  const skills = { ...SKILLS, oldest: { claude: "2.1.400", codex: "999.0.0" } };
+  const run = await setup(["--yes"], { agents: [CLAUDE, CODEX], actions: { "opum-tasks": failed, "opum-context": failed }, skills });
+  expect(run.code).toBe(6);
+  expect(run.events.filter((event) => event === "skills")).toHaveLength(1);
+  expect(run.out).toContain("it needs Claude Code 2.1.400");
+  expect(run.out).toContain("it needs Codex 999.0.0");
 });
