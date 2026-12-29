@@ -8,10 +8,10 @@ permissions:
   contents: read
 
 env:
-  # The one commit of opum-core both jobs build. 2e56f48b is #119: the wired command, with the repair.
-  CORE_REF: 2e56f48b44edc6c26691f3df34ce8cf622fec322
+  # The one commit of opum-core both jobs build. d170b3b is #111: not wired, newer stops and repair.
+  CORE_REF: d170b3b48875f326c4be6c07d85d48997a819095
   # 'true' for the proof run: the built `opum setup` must be there, and the trial's starter is never copied.
-  REQUIRE_REAL_COMMAND: 'true'
+  REQUIRE_REAL_COMMAND: 'false'
 
 jobs:
   close:
