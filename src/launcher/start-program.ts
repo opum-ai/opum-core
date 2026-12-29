@@ -11,7 +11,9 @@
  * project may start our other packages installed there.
  */
 import {
+  spawn,
   spawnSync,
+  type ChildProcess,
   type SpawnSyncOptionsWithStringEncoding,
   type SpawnSyncReturns,
 } from "node:child_process";
@@ -23,7 +25,16 @@ import {
   realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, parse, resolve, sep } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  join,
+  parse,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
 
 import type { PresenceEnv } from "./presence.js";
 
@@ -274,7 +285,7 @@ export function childEnvironment(
   return result;
 }
 
-/** The only start of a program in Core. `file` comes from a lookup or a launch plan. */
+/** Core starts programs only here. `file` comes from a lookup or a launch plan. */
 export function startProgram(
   file: string,
   argv: readonly string[],
@@ -287,4 +298,199 @@ export function startProgram(
     encoding: "utf8",
     env: childEnvironment(env, ownModule),
   });
+}
+
+export interface AsyncStartOptions {
+  readonly cwd: string;
+  /** The limit of one try. */
+  readonly timeoutMs: number;
+  /** Try once more after a failure or the limit. */
+  readonly retry?: boolean;
+  /** The program's output goes to the user instead of into the result. */
+  readonly show?: boolean;
+  readonly windowsVerbatimArguments?: boolean;
+  /** How long a program may take to end before it is forced. */
+  readonly graceMs?: number;
+}
+
+/** The last try. With "stopped" the caller ends too, and starts nothing else. */
+export interface AsyncStartResult {
+  readonly outcome: "done" | "failed" | "timed-out" | "stopped";
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly error?: string;
+  readonly signal?: NodeJS.Signals;
+  readonly tries: number;
+}
+
+/** Captured output is kept up to this length, from its end. */
+const MOST_OUTPUT = 1 << 20;
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
+/** One Ctrl-C arrives twice under `npm exec`: from the terminal and from npm. */
+const SAME_SIGNAL_MS = 1_000;
+
+/** Windows ends a program and its children with taskkill, by its full path. */
+export function windowsTreeKill(
+  pid: number,
+  systemRoot: string | undefined,
+): { readonly file: string; readonly argv: readonly string[] } {
+  const root = /^[a-z]:[\\/]/i.test(systemRoot ?? "") ? (systemRoot as string) : "C:\\Windows";
+  return {
+    file: win32.join(root, "System32", "taskkill.exe"),
+    argv: ["/T", "/F", "/PID", String(pid)],
+  };
+}
+
+/** One started program with its children. Nothing is signalled once it is gone. */
+function processTree(child: ChildProcess) {
+  const pid = child.pid;
+  let gone = pid === undefined || pid <= 1;
+  const exited = (): boolean => child.exitCode !== null || child.signalCode !== null;
+  // macOS and Linux: the program leads its own process group. While the group
+  // has a member, its number can't name another process.
+  const group = (signal: NodeJS.Signals | 0): void => {
+    if (gone) return;
+    try {
+      process.kill(-(pid as number), signal);
+    } catch (error) {
+      gone = (error as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  };
+  return {
+    end(force: boolean): void {
+      if (!WINDOWS) group(force ? "SIGKILL" : "SIGTERM");
+      else if (!gone && !exited()) {
+        const kill = windowsTreeKill(pid as number, process.env.SystemRoot);
+        spawnSync(kill.file, [...kill.argv], { stdio: "ignore", timeout: 30_000 });
+      }
+      // The program itself, should it have left its group or taskkill failed.
+      if (force) child.kill("SIGKILL");
+    },
+    gone(): boolean {
+      if (WINDOWS) return gone || exited();
+      group(0);
+      return gone;
+    },
+  };
+}
+
+async function until(done: () => boolean, ms: number): Promise<void> {
+  const last = Date.now() + ms;
+  while (!done() && Date.now() < last)
+    await new Promise((later) => setTimeout(later, 20));
+}
+
+/** The calls under way, each able to stop its program. */
+const calls = new Set<(signal: NodeJS.Signals | "exit") => void>();
+const onSignal = (signal: NodeJS.Signals): void => calls.forEach((stop) => stop(signal));
+const onExit = (): void => calls.forEach((stop) => stop("exit"));
+
+/** A program in its own group gets no Ctrl-C from the terminal; Core passes it on. */
+function listen(on: boolean): void {
+  const change = on ? "on" : "off";
+  for (const signal of STOP_SIGNALS) process[change](signal, onSignal);
+  process[change]("exit", onExit);
+}
+
+/**
+ * Start a program without waiting, with the same rules as {@link startProgram}.
+ * It gets no input. When this returns, the program and its children are ended.
+ */
+export async function startProgramAsync(
+  file: string,
+  argv: readonly string[],
+  options: AsyncStartOptions,
+  env: LookupEnv,
+  ownModule = false,
+): Promise<AsyncStartResult> {
+  const grace = options.graceMs ?? 5_000;
+  const childEnv = { ...childEnvironment(env, ownModule), GIT_TERMINAL_PROMPT: "0" };
+  let stoppedBy: NodeJS.Signals | undefined;
+  let stoppedAt = 0;
+  let endNow: ((force: boolean) => void) | undefined;
+  const stop = (signal: NodeJS.Signals | "exit"): void => {
+    if (signal === "exit") return endNow?.(true);
+    // A second signal, given later, doesn't wait.
+    const again = stoppedBy !== undefined && Date.now() - stoppedAt >= SAME_SIGNAL_MS;
+    if (stoppedBy === undefined) stoppedAt = Date.now();
+    stoppedBy ??= signal;
+    endNow?.(again);
+  };
+
+  const attempt = async (tries: number): Promise<AsyncStartResult> => {
+    const output = { stdout: "", stderr: "" };
+    const failed = (error: unknown): AsyncStartResult => ({
+      outcome: "failed",
+      status: null,
+      ...output,
+      error: (error as Error).message,
+      tries,
+    });
+    let child: ChildProcess;
+    try {
+      child = spawn(file, [...argv], {
+        cwd: options.cwd,
+        env: childEnv,
+        stdio: options.show ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
+        detached: !WINDOWS,
+        windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
+      });
+    } catch (error) {
+      return failed(error);
+    }
+    for (const name of ["stdout", "stderr"] as const)
+      child[name]?.setEncoding("utf8").on("data", (chunk: string) => {
+        output[name] = (output[name] + chunk).slice(-MOST_OUTPUT);
+      });
+    let closed = false;
+    child.once("close", () => (closed = true));
+
+    const tree = processTree(child);
+    let forced: NodeJS.Timeout | undefined;
+    const end = (force: boolean): void => {
+      tree.end(force);
+      if (!force) forced ??= setTimeout(() => tree.end(true), grace);
+    };
+    endNow = end;
+    let timedOut = false;
+    const limit = setTimeout(() => {
+      timedOut = true;
+      end(false);
+    }, options.timeoutMs);
+
+    const startError = await new Promise<Error | null>((settle) => {
+      child.once("exit", () => settle(null));
+      child.on("error", (error) => child.pid === undefined && settle(error));
+    });
+    clearTimeout(limit);
+    // Whatever the program leaves behind ends with it.
+    if (!tree.gone()) end(false);
+    await until(() => tree.gone(), 2 * grace);
+    clearTimeout(forced);
+    endNow = undefined;
+    // A process that left the group may still hold the output open.
+    await until(() => closed, 1_000);
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+
+    if (startError !== null) return failed(startError);
+    const status = child.exitCode;
+    const outcome = timedOut ? "timed-out" : status === 0 ? "done" : "failed";
+    return { outcome, status, ...output, tries };
+  };
+
+  if (calls.size === 0) listen(true);
+  calls.add(stop);
+  try {
+    let result = await attempt(1);
+    if (options.retry && result.outcome !== "done" && stoppedBy === undefined)
+      result = await attempt(2);
+    return stoppedBy === undefined
+      ? result
+      : { ...result, outcome: "stopped", signal: stoppedBy };
+  } finally {
+    calls.delete(stop);
+    if (calls.size === 0) listen(false);
+  }
 }

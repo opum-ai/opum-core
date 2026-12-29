@@ -1,0 +1,292 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import ts from "typescript";
+
+import { windowsTreeKill, type AsyncStartResult } from "../src/launcher/start-program.js";
+
+/**
+ * startProgramAsync with real processes. Core runs under Node, so a driver
+ * under `node` runs the compiled module; the stand-ins record their own pids.
+ */
+
+const posixTest = test.skipIf(process.platform === "win32");
+const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum-start-"));
+const started: ChildProcess[] = [];
+
+/** `<role> <folder> <mode>`: records itself in `<folder>/<role>.<pid>` once ready. */
+const STAND_IN = `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const [role, folder, mode] = process.argv.slice(2);
+const stubborn = mode === "stubborn" || (mode === "stubborn-child" && role === "child");
+if (stubborn) for (const s of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) process.on(s, () => {});
+// Needs a moment to tidy up, and says when it has.
+if (mode === "tidy") process.on("SIGTERM", () => setTimeout(() => {
+  fs.writeFileSync(folder + "/tidied-" + role, "");
+  process.exit(0);
+}, 500));
+const ready = () => fs.writeFileSync(folder + "/" + role + "." + process.pid, "");
+const starts = () => fs.readdirSync(folder).filter((n) => n.startsWith("parent.")).length;
+if (mode === "report") {
+  ready();
+  let input = "";
+  process.stdin.on("data", (d) => (input += d)).on("end", () => console.log(JSON.stringify(
+    { path: process.env.PATH, git: process.env.GIT_TERMINAL_PROMPT, input, cwd: process.cwd() })));
+} else if (mode === "fail" || mode === "fail-once") {
+  ready();
+  console.error("no luck");
+  process.exitCode = mode === "fail" || starts() === 1 ? 3 : 0;
+} else {
+  if (role === "parent") {
+    const child = spawn(process.execPath, [__filename, "child", folder, mode], { stdio: "inherit" });
+    if (mode === "leave") {
+      child.unref();
+      const wait = () => fs.readdirSync(folder).some((n) => n.startsWith("child.")) ? process.exit(0) : setTimeout(wait, 10);
+      wait();
+    }
+  }
+  ready();
+  setTimeout(() => {}, 60_000);
+}
+`;
+
+/** Runs every start of its spec at once, beside a bystander in its own group. */
+const DRIVER = `
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const { startProgramAsync } = require("./start-program.js");
+const spec = JSON.parse(process.argv[2]);
+// Every signal and probe sent to a process group, with what came back.
+const groups = [];
+const kill = process.kill.bind(process);
+process.kill = (pid, signal) => {
+  if (pid >= 0) return kill(pid, signal);
+  try { kill(pid, signal); groups.push([pid, signal, "sent"]); return true; }
+  catch (error) { groups.push([pid, signal, error.code]); throw error; }
+};
+const near = spawn(process.execPath, ["-e", "for(const s of ['SIGINT','SIGTERM','SIGHUP','SIGQUIT'])process.on(s,()=>{});setTimeout(()=>{},10000)"], { stdio: "ignore" });
+if (spec.exitAfter) setTimeout(() => process.exit(7), spec.exitAfter);
+Promise.all(spec.runs.map((r) => startProgramAsync(r.file, r.argv, r.options, r.env || {})))
+  // Asked while this driver runs: on Windows its own children end with it.
+  .then((results) => setTimeout(() => {
+    const nearLives = near.exitCode === null && near.signalCode === null;
+    near.kill("SIGKILL");
+    console.log(JSON.stringify({ results, nearLives, groups, left: process.listenerCount("SIGINT") }));
+  }, 200));
+`;
+
+beforeAll(() => {
+  const source = readFileSync(join(__dirname, "..", "src", "launcher", "start-program.ts"), "utf8");
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  writeFileSync(join(base, "start-program.js"), compiled.outputText);
+  writeFileSync(join(base, "driver.js"), DRIVER);
+  writeFileSync(join(base, "stand-in.js"), STAND_IN);
+});
+
+afterAll(() => {
+  // Only pids that this file's own programs recorded.
+  for (const folder of readdirSync(base, { withFileTypes: true }))
+    if (folder.isDirectory())
+      for (const { pid } of records(join(base, folder.name))) end(pid);
+  for (const child of started) child.kill("SIGKILL");
+  rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+function end(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function records(folder: string): Array<{ role: string; pid: number }> {
+  return readdirSync(folder)
+    .map((name) => /^(parent|child)\.(\d+)$/.exec(name))
+    .filter((hit) => hit !== null)
+    .map((hit) => ({ role: hit[1] as string, pid: Number(hit[2]) }));
+}
+
+async function until(done: () => boolean, what: string): Promise<void> {
+  const last = Date.now() + 8_000;
+  while (!done()) {
+    if (Date.now() > last) throw new Error(`timed out: ${what}`);
+    await new Promise((later) => setTimeout(later, 20));
+  }
+}
+
+/** All of `count` recorded processes end. */
+async function allGone(folder: string, count: number): Promise<void> {
+  const pids = records(folder).map(({ pid }) => pid);
+  expect(pids.length).toBe(count);
+  await until(() => !pids.some(alive), `still running: ${pids.filter(alive).join(" ")}`);
+}
+
+let folders = 0;
+function run(mode: string, options: object = {}, more: { env?: object; path?: string; times?: number; exitAfter?: number } = {}) {
+  const made = Array.from({ length: more.times ?? 1 }, () => {
+    const folder = join(base, `run-${++folders}`);
+    mkdirSync(folder);
+    return folder;
+  });
+  const runs = made.map((folder) => ({
+    file: process.platform === "win32" ? "node.exe" : "node",
+    argv: [join(base, "stand-in.js"), "parent", folder, mode],
+    options: { cwd: folder, timeoutMs: 8_000, graceMs: 300, ...options },
+    env: more.env,
+  }));
+  const driver = spawn("node", [join(base, "driver.js"), JSON.stringify({ runs, exitAfter: more.exitAfter })], {
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, ...(more.path === undefined ? {} : { PATH: more.path }) },
+  });
+  started.push(driver);
+  let out = "";
+  driver.stdout.on("data", (chunk) => (out += chunk));
+  const done = new Promise<number | null>((settle) => driver.on("close", settle)).then((code) => {
+    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; nearLives: boolean; left: number; groups: Array<[number, unknown, string]> }) : null;
+    return { code, nearLives: parsed?.nearLives, results: parsed?.results ?? [], left: parsed?.left, groups: parsed?.groups ?? [] };
+  });
+  return { folder: made[0] as string, folders: made, driver, done };
+}
+
+/** A process of someone else, in a group of its own. */
+function stranger(): ChildProcess {
+  const child = spawn("node", ["-e", "setTimeout(()=>{},60000)"], { detached: true, stdio: "ignore" });
+  started.push(child);
+  return child;
+}
+
+test("a failure is tried once more; the second result counts", async () => {
+  const once = run("fail-once", { retry: true });
+  expect((await once.done).results[0]).toMatchObject({ outcome: "done", status: 0, tries: 2 });
+  expect(records(once.folder).length).toBe(2);
+
+  const twice = run("fail", { retry: true });
+  const { results, left } = await twice.done;
+  expect(results[0]).toMatchObject({ outcome: "failed", status: 3, tries: 2, stderr: "no luck\n" });
+  expect(records(twice.folder).length).toBe(2);
+  expect(left).toBe(0);
+
+  const single = run("fail");
+  expect((await single.done).results[0]).toMatchObject({ outcome: "failed", tries: 1 });
+  expect(records(single.folder).length).toBe(1);
+});
+
+test("a program that can't start is a failed result, not an exception", async () => {
+  const gone = run("report", { cwd: join(base, "no-such-folder"), retry: true });
+  const result = (await gone.done).results[0];
+  expect(result).toMatchObject({ outcome: "failed", status: null, tries: 2 });
+  expect(result?.error).toContain("ENOENT");
+});
+
+test("at the limit the program and its own child end, on each of two tries", async () => {
+  const other = stranger();
+  const hung = run("hang", { timeoutMs: 3_000, retry: true });
+  const { results, nearLives } = await hung.done;
+  expect(results[0]).toMatchObject({ outcome: "timed-out", tries: 2 });
+  await allGone(hung.folder, 4);
+  expect(nearLives).toBe(true);
+  expect(alive(other.pid as number)).toBe(true);
+}, 30_000);
+
+posixTest("a program or a child that ignores the first signal is forced", async () => {
+  for (const mode of ["stubborn", "stubborn-child"]) {
+    const hung = run(mode, { timeoutMs: 3_000 });
+    expect((await hung.done).results[0]).toMatchObject({ outcome: "timed-out" });
+    await allGone(hung.folder, 2);
+  }
+}, 30_000);
+
+test("a child left holding the output doesn't hold up the result, and ends where it can", async () => {
+  const left = run("leave");
+  expect((await left.done).results[0]).toMatchObject({ outcome: "done", status: 0 });
+  // Windows: taskkill can't find the children of a program that has ended.
+  if (process.platform !== "win32") await allGone(left.folder, 2);
+});
+
+posixTest("Ctrl-C, Ctrl-\\, SIGTERM and a closed terminal end every program, without a retry", async () => {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
+    const other = stranger();
+    const both = run("stubborn-child", { retry: true }, { times: 2 });
+    await until(() => both.folders.every((folder) => records(folder).length === 2), "not ready");
+    expect(both.folders.flatMap(records).every(({ pid }) => alive(pid))).toBe(true);
+    // A terminal signals the whole group of the program in front.
+    process.kill(-(both.driver.pid as number), signal);
+    const { results, nearLives, left } = await both.done;
+    expect(results).toMatchObject([
+      { outcome: "stopped", signal, tries: 1 },
+      { outcome: "stopped", signal, tries: 1 },
+    ]);
+    for (const folder of both.folders) await allGone(folder, 2);
+    expect(left).toBe(0);
+    expect(nearLives).toBe(true);
+    expect(alive(other.pid as number)).toBe(true);
+  }
+}, 30_000);
+
+posixTest("a group that is gone is not signalled again", async () => {
+  const short = run("fail");
+  const { groups } = await short.done;
+  expect(groups.map(([, , answer]) => answer)).toEqual(["ESRCH"]);
+});
+
+posixTest("the same signal arriving twice at once doesn't force", async () => {
+  const tidy = run("tidy", { graceMs: 60_000 });
+  await until(() => records(tidy.folder).length === 2, "not ready");
+  tidy.driver.kill("SIGINT");
+  await new Promise((later) => setTimeout(later, 50));
+  tidy.driver.kill("SIGINT");
+  expect((await tidy.done).results[0]).toMatchObject({ outcome: "stopped" });
+  await allGone(tidy.folder, 2);
+  expect(readdirSync(tidy.folder).filter((name) => name.startsWith("tidied-")).length).toBe(2);
+});
+
+posixTest("a second signal doesn't wait for the grace time", async () => {
+  const hung = run("stubborn", { graceMs: 60_000 });
+  await until(() => records(hung.folder).length === 2, "not ready");
+  hung.driver.kill("SIGINT");
+  await new Promise((later) => setTimeout(later, 1_300));
+  hung.driver.kill("SIGINT");
+  expect((await hung.done).results[0]).toMatchObject({ outcome: "stopped" });
+  await allGone(hung.folder, 2);
+});
+
+posixTest("when Core exits during a run, the programs are forced to end", async () => {
+  const cut = run("stubborn", {}, { exitAfter: 3_000 });
+  expect((await cut.done).code).toBe(7);
+  await allGone(cut.folder, 2);
+}, 30_000);
+
+posixTest("no input, no Git questions, the folder given, and the cleaned PATH", async () => {
+  const project = join(base, "project");
+  mkdirSync(join(project, ".git"), { recursive: true });
+  const path = [join(project, "bin"), process.env.PATH].join(delimiter);
+  mkdirSync(join(project, "bin"));
+  const report = run("report", {}, { env: { startFolder: project, home: join(base, "home") }, path });
+  const seen = JSON.parse((await report.done).results[0]?.stdout ?? "") as Record<string, string>;
+  expect(seen).toMatchObject({ git: "0", input: "", cwd: report.folder });
+  expect(seen.path).not.toContain(project);
+  expect(existsSync(join(project, "bin"))).toBe(true);
+});
+
+test("taskkill is started only by its full path", () => {
+  expect(windowsTreeKill(42, "D:\\Win")).toEqual({
+    file: "D:\\Win\\System32\\taskkill.exe",
+    argv: ["/T", "/F", "/PID", "42"],
+  });
+  for (const root of [undefined, "", "Windows", ".\\x", "\\Windows"])
+    expect(windowsTreeKill(1234, root).file).toBe("C:\\Windows\\System32\\taskkill.exe");
+});
