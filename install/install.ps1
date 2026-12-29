@@ -30,13 +30,34 @@ function Install-Opum {
         Replacing = 'Replacing Opum Core {0} with {1} ...'
         Already = 'Opum Core {0} is already installed.'
         Failed = "{0} could not install Opum Core. The message above says why.`nTo try again, run the same command."
+        FailedSilently = "{0} could not install Opum Core.`nTo try again, run the same command."
+        BadAnswer = "{0} gave an answer this script can't use: `"{1}`". Nothing was changed. Check your npm settings, for example the file .npmrc in your home folder."
+        Interrupted = 'The install was stopped. If Opum Core does not start, run the same command again.'
+        Unknown = 'opum: unknown option {0}. Run opum setup --help.'
+        NoValue = 'opum: {0} needs a value. Run opum setup --help.'
+        Help = @'
+Usage: opum setup [options]
+
+Installs Opum's products, and its plugins for Claude Code and Codex.
+It asks before it installs. You can run it again at any time.
+
+Options:
+  --yes               Don't ask. Installs Tasks, Context, and Tracker if Bun is there
+  --products <list>   tasks, context, tracker, or none
+  --skills <list>     Names of skills, all, or none
+  --agents <list>     claude, codex
+  --no-agents         Leave the coding agents alone
+  --dry-run           Show the steps, change nothing
+  --help              Print this help
+
+Lists are separated by commas: --products tasks,context
+'@
         DryRun = "Nothing is changed. The script would run:`n  {0}@opum-ai/core@{1}`n  opum setup`nAfter Core is installed, opum setup --dry-run shows the rest."
         InProject = "{0}'s global folder lies inside the project folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         Stopped = 'The Opum installer stopped with code {0}.'
         Hidden = "{0} is only found inside the folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         NoFolder = "{0} did not name its global folder.`nRun {1} to see why, then run the Opum command again."
         Missing = "This file of Opum Core is missing:`n  {0}`nInstall Core again with:`n  {1}@opum-ai/core@{2}`nThen run the Opum command again."
-        BunReadOnly = "Bun can't write to its global folder:`n  {0}`nGive Bun a folder of your own:`n  `$env:BUN_INSTALL = `"`$HOME\bun-global`"`n  `$env:Path = `"`$HOME\bun-global\bin;`$env:Path`"`nSet BUN_INSTALL and add that bin folder to Path in the Windows settings too, so that they stay.`nThen run the Opum command again."
     }
 
     # PowerShell turns tasks,context into a list; join it again.
@@ -98,24 +119,57 @@ function Install-Opum {
     }
 
     # What a program prints, read as UTF-8, which npm and Bun write, whatever the
-    # console's code page is, and also where there is no console.
-    function Read-Program([string]$file, [string]$arguments) {
+    # console's code page is, and also where there is no console. With a time limit
+    # its error output is kept too, and it is ended at the limit.
+    function Read-Program([string]$file, [string]$arguments, [int]$limit = -1, [string]$folder = (Get-Location).ProviderPath) {
+        $utf8 = New-Object System.Text.UTF8Encoding $false
         $info = New-Object System.Diagnostics.ProcessStartInfo -Property @{
             FileName = $file
             Arguments = $arguments
             UseShellExecute = $false
             RedirectStandardOutput = $true
-            StandardOutputEncoding = New-Object System.Text.UTF8Encoding $false
-            WorkingDirectory = (Get-Location).ProviderPath
+            StandardOutputEncoding = $utf8
+            WorkingDirectory = $folder
+        }
+        if ($limit -gt 0) {
+            $info.RedirectStandardError = $true
+            $info.StandardErrorEncoding = $utf8
         }
         try {
             $process = [Diagnostics.Process]::Start($info)
-            $printed = $process.StandardOutput.ReadToEnd()
-            $process.WaitForExit()
+            $printed = $process.StandardOutput.ReadToEndAsync()
+            $errors = if ($limit -gt 0) { $process.StandardError.ReadToEndAsync() }
+            if (-not $process.WaitForExit($limit)) {
+                # With its own children: npm.cmd runs npm in a node of its own.
+                if ($env:SystemRoot) { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $process.Id *> $null }
+                else { $process.Kill() }
+                return @{ Code = -1; Text = ''; Errors = '' }
+            }
+            @{ Code = $process.ExitCode; Text = $printed.Result.Trim(); Errors = if ($errors) { $errors.Result.Trim() } }
         } catch {
-            return @{ Code = -1; Text = '' }
+            return @{ Code = -1; Text = ''; Errors = "$_" }
         }
-        @{ Code = $process.ExitCode; Text = $printed.Trim() }
+    }
+
+    # Options are checked before anything is installed.
+    for ($i = 0; $i -lt $options.Count; $i++) {
+        $option = $options[$i] -replace '=.*$'
+        if ($option -cin '--products', '--skills', '--agents') {
+            if ($options[$i] -notmatch '=') {
+                $i++
+                if ($i -ge $options.Count -or $options[$i] -match '^(--|$)') {
+                    Write-Host ($text.NoValue -f $option)
+                    return Complete-Install 2
+                }
+            }
+        } elseif ($option -cnotin '--yes', '--no-agents', '--dry-run', '--help') {
+            Write-Host ($text.Unknown -f $options[$i])
+            return Complete-Install 2
+        }
+    }
+    if ($options -ccontains '--help') {
+        Write-Host $text.Help
+        return Complete-Install 0
     }
 
     # Left out of PATH while this runs: relative folders, the start folder and, by
@@ -134,42 +188,38 @@ function Install-Opum {
     $env:NoDefaultCurrentDirectoryInExePath = '1'
 
     $wanted = $env:OPUM_VERSION
-    if ($wanted -and -not ($wanted -match '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z' -and [version]$wanted -ge [version]'1.0.3')) {
+    if ($wanted -and -not ($wanted -match '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z' -and [version]$wanted -ge [version]'1.0.3')) {
         return Show-Stop ($text.BadVersion -f $wanted)
     }
 
-    $node = Find-Program 'node'
-    $where = if (-not $node) { Find-Skipped 'node' }
-    if ($where) { return Show-Stop ($text.Hidden -f 'Node.js', $where) }
-    $nodeVersion = if ($node) { "$(& $node --version)".Trim().TrimStart('v') }
-    if ("$nodeVersion" -notmatch '^([0-9]+)\.' -or [int]$Matches[1] -lt 22) {
-        $first = if ($nodeVersion) { $text.OldNode -f $nodeVersion } else { $text.NoNode }
-        $advice = Get-Advice 'OpenJS.NodeJS.LTS' 'https://nodejs.org/en/download'
-        return Show-Stop (@($first) + $advice -join "`n")
-    }
-    if (-not (Find-Program 'git')) {
-        $where = Find-Skipped 'git'
-        if ($where) { return Show-Stop ($text.Hidden -f 'Git', $where) }
-        $advice = Get-Advice 'Git.Git' 'https://git-scm.com/downloads'
-        return Show-Stop (@($text.NoGit) + $advice -join "`n")
-    }
-    $npm = Find-Program 'npm.cmd'
-    $bun = Find-Program 'bun'
-    if (-not ($npm -or $bun)) {
-        $where = Find-Skipped 'npm'
-        if ($where) { return Show-Stop ($text.Hidden -f 'npm', $where) }
-        return Show-Stop $text.NoNpm
-    }
-    $processor = "$(& $node -p process.arch)".Trim()
-    if ($processor -notin 'x64', 'arm64') { return Show-Stop ($text.Processor -f $processor) }
-    if ($redirected -and $options -notcontains '--yes' -and $options -notcontains '--dry-run') {
-        return Show-Stop $text.NoTerminal
-    }
-
-    # npm, Bun and the other tools start from the root of the drive, so that no
-    # project's settings are read. The finally block gives the folder back.
+    # Every program from here to setup starts from the root of the drive, so that
+    # no project's settings are read. The finally block gives the folder back.
     Push-Location -LiteralPath ([IO.Path]::GetPathRoot($HOME))
     try {
+        if (-not (Find-Program 'git')) {
+            $where = Find-Skipped 'git'
+            if ($where) { return Show-Stop ($text.Hidden -f 'Git', $where) }
+            $advice = Get-Advice 'Git.Git' 'https://git-scm.com/downloads'
+            return Show-Stop (@($text.NoGit) + $advice -join "`n")
+        }
+        $node = Find-Program 'node'
+        $where = if (-not $node) { Find-Skipped 'node' }
+        if ($where) { return Show-Stop ($text.Hidden -f 'Node.js', $where) }
+        $nodeVersion = if ($node) { "$(& $node --version)".Trim().TrimStart('v') }
+        if ("$nodeVersion" -notmatch '^([0-9]+)\.' -or [int]$Matches[1] -lt 22) {
+            $first = if ($nodeVersion) { $text.OldNode -f $nodeVersion } else { $text.NoNode }
+            $advice = Get-Advice 'OpenJS.NodeJS.LTS' 'https://nodejs.org/en/download'
+            return Show-Stop (@($first) + $advice -join "`n")
+        }
+        $npm = Find-Program 'npm.cmd'
+        $bun = Find-Program 'bun'
+        if (-not ($npm -or $bun)) {
+            $where = Find-Skipped 'npm'
+            if ($where) { return Show-Stop ($text.Hidden -f 'npm', $where) }
+            return Show-Stop $text.NoNpm
+        }
+        $processor = "$(& $node -p process.arch)".Trim()
+        if ($processor -notin 'x64', 'arm64') { return Show-Stop ($text.Processor -f $processor) }
         $npmRoot = if ($npm) { Read-Program $npm 'root -g' }
 
         # Which tool owns the opum command that is here already, if it is not
@@ -195,74 +245,121 @@ function Install-Opum {
             $install = 'add', '-g', '--ignore-scripts'
             $version = "$(& $bun --version)".Trim()
             $bin = Read-Program $bun 'pm bin -g'
-            $root = ''
-            if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) {
-                $globalDir = if ($env:BUN_INSTALL_GLOBAL_DIR) { $env:BUN_INSTALL_GLOBAL_DIR } else { Join-Path (Split-Path -Parent $bin.Text) 'install/global' }
-                $root = Join-Path $globalDir 'node_modules'
-            }
+            # A Bun that has installed nothing yet cannot say; then its own settings do.
+            $bunHome = if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) { Split-Path -Parent $bin.Text }
+            elseif (-not $version) { '' }
+            elseif ($env:BUN_INSTALL) { $env:BUN_INSTALL }
+            else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.bun' }
+            $globalDir = if ($env:BUN_INSTALL_GLOBAL_DIR) { $env:BUN_INSTALL_GLOBAL_DIR } elseif ($bunHome) { Join-Path $bunHome 'install/global' }
+            $root = if ($globalDir) { Join-Path $globalDir 'node_modules' } else { '' }
             $asked = 'bun pm bin -g'
-            $view = 'info @opum-ai/core version'
+            $view = 'pm view @opum-ai/core version'
             $shown = 'bun add -g --ignore-scripts '
         } else {
             $manager = $npm
             $name = 'npm'
-            $install = 'install', '-g', '--ignore-scripts'
+            $install = 'install', '-g', '--ignore-scripts', '--fetch-timeout=120000', '--fetch-retries=1'
             $version = "$(& $npm --version)".Trim()
             $root = if ($npmRoot.Code -eq 0) { $npmRoot.Text } else { '' }
             $asked = 'npm.cmd root -g'
-            $view = 'view @opum-ai/core version'
+            $view = 'view @opum-ai/core version --fetch-retries=0 --fetch-timeout=10000'
             $shown = 'npm.cmd install -g --ignore-scripts '
         }
         if ($owner -notin 'pnpm', 'yarn', 'volta' -and -not (Test-Folder $root)) {
             return Show-Stop ($text.NoFolder -f $name, $asked)
         }
 
-        if (-not $wanted) {
-            $answer = Read-Program $manager $view
+        $core = if ($root) { Join-Path $root '@opum-ai/core' }
+        if ($owner -in 'pnpm', 'yarn', 'volta') {
+            $has = "$(& $opum --version)".Trim()
+            # That tool's Core runs setup itself, if it has the command.
+            $ready = "$(& $opum setup --help)" -cmatch '^Usage: opum setup'
+            $installed = $null
+        } else {
+            # A manifest that can't be read counts as no install.
+            $installed = try { (Get-Content -LiteralPath (Join-Path $core 'package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { $null }
+            if ($root -and (Test-InProject $root $start)) {
+                Write-Host ($text.Using -f $name, $version, $manager, $root)
+                return Show-Stop ($text.InProject -f $name, $root)
+            }
+            # A dry run without Core prints only what the script would run.
+            if ($installed -or $options -notcontains '--dry-run') { Write-Host ($text.Using -f $name, $version, $manager, $root) }
+        }
+
+        if (-not $wanted -and -not $ready) {
+            if ($name -eq 'Bun') {
+                # Bun asks a registry only from a folder with a package.json: our own, removed again.
+                $temporary = Join-Path ([IO.Path]::GetTempPath()) "opum-$PID-$(Get-Random)"
+                try {
+                    $null = [IO.Directory]::CreateDirectory($temporary)
+                    [IO.File]::WriteAllText((Join-Path $temporary 'package.json'), '{}')
+                    $answer = Read-Program $manager $view -limit 15000 -folder $temporary
+                } finally {
+                    if ([IO.Directory]::Exists($temporary)) { [IO.Directory]::Delete($temporary, $true) }
+                }
+            } else {
+                $answer = Read-Program $manager $view -limit 15000
+            }
+            if ($answer.Code -ne 0) {
+                if ($answer.Errors) {
+                    Write-Host $answer.Errors
+                    return Show-Stop ($text.Failed -f $name)
+                }
+                return Show-Stop ($text.FailedSilently -f $name)
+            }
             $wanted = $answer.Text
             # The number goes on a command line, so nothing but a number passes.
-            if ($answer.Code -ne 0 -or $wanted -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') {
-                return Show-Stop ($text.Failed -f $name)
+            if ($wanted -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') {
+                $shortened = $wanted -replace '\p{C}', ' '
+                if ($shortened.Length -gt 80) { $shortened = $shortened.Substring(0, 80) }
+                Write-Host ($text.BadAnswer -f $name, $shortened)
+                return Complete-Install 1
             }
         }
 
         if ($owner -in 'pnpm', 'yarn', 'volta') {
-            # That tool's Core runs setup itself, if it has the command.
-            if (-not (@(& $opum --help) -match '^\s+setup\s')) {
+            if (-not $ready) {
                 $add = @{ pnpm = 'pnpm add -g '; yarn = 'yarn global add '; volta = 'volta install ' }[$owner]
-                return Show-Stop ($text.OtherTool -f "$(& $opum --version)".Trim(), $owner, $add, $wanted)
+                return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted)
             }
+        } elseif ($options -contains '--dry-run' -and $installed -ne $wanted) {
+            Write-Host ($text.DryRun -f $shown, $wanted)
+            return Complete-Install 0
+        }
+        if ($redirected -and $options -notcontains '--yes' -and $options -notcontains '--dry-run') {
+            return Show-Stop $text.NoTerminal
+        }
+
+        if ($owner -in 'pnpm', 'yarn', 'volta') {
+            Write-Host ($text.Already -f $has)
             $entry = $null
         } else {
-            $core = Join-Path $root '@opum-ai/core'
-            $manifest = Join-Path $core 'package.json'
-            # A manifest that can't be read counts as no install.
-            $installed = try { (Get-Content -LiteralPath $manifest -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { $null }
-
-            if ($options -contains '--dry-run' -and $installed -ne $wanted) {
-                Write-Host ($text.DryRun -f $shown, $wanted)
-                return Complete-Install 0
-            }
-            Write-Host ($text.Using -f $name, $version, $manager, $root)
-            if ($root -and (Test-InProject $root $start)) { return Show-Stop ($text.InProject -f $name, $root) }
             if ($installed -eq $wanted) {
                 Write-Host ($text.Already -f $wanted)
             } else {
-                # Try to make a file in the folder, or in the nearest one that exists.
-                $folder = $root
-                while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
-                try {
-                    $probe = Join-Path $folder ".opum-write-test-$PID"
-                    [IO.File]::Create($probe).Dispose()
-                    [IO.File]::Delete($probe)
-                } catch {
-                    if ($name -eq 'Bun') { return Show-Stop ($text.BunReadOnly -f $root) }
-                    return Show-Stop ($text.ReadOnly -f $name, $root)
+                # Only npm's folder is tried: make a file in it, or in the nearest one that exists.
+                if ($name -eq 'npm') {
+                    $folder = $root
+                    while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
+                    try {
+                        $probe = Join-Path $folder ".opum-write-test-$PID"
+                        [IO.File]::Create($probe).Dispose()
+                        [IO.File]::Delete($probe)
+                    } catch {
+                        return Show-Stop ($text.ReadOnly -f $name, $root)
+                    }
                 }
                 if ($installed) { Write-Host ($text.Replacing -f $installed, $wanted) }
                 else { Write-Host ($text.Installing -f $wanted) }
                 $global:LASTEXITCODE = -1
-                & $manager @install "@opum-ai/core@$wanted"
+                # Ctrl-C ends this script here; the finally block still says what repairs it.
+                $installing = $true
+                try {
+                    & $manager @install "@opum-ai/core@$wanted"
+                    $installing = $false
+                } finally {
+                    if ($installing) { Write-Host $text.Interrupted }
+                }
                 if ($global:LASTEXITCODE -ne 0) {
                     Write-Host ($text.Failed -f $name)
                     return Complete-Install 1

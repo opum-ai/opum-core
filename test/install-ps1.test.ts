@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 
@@ -25,13 +25,13 @@ test("install.ps1 is ASCII, has no byte-order mark and no carriage return", () =
   expect(odd(Buffer.from("\ufeffa\r\n"))).toEqual([0xef, 0xbb, 0xbf, 13]);
 });
 
-test("install.ps1 asks for no elevation, changes no profile or setting, removes only its probe and calls no web address", () => {
+test("install.ps1 asks for no elevation, changes no profile or setting, removes only its own probe and temporary folder, and calls no web address", () => {
   const refused = [/\bsudo\b|RunAs|Start-Process|\$PROFILE|SetEnvironmentVariable|\bsetx\b|Set-ExecutionPolicy|Set-ItemProperty|HKCU:|HKLM:/i, /Remove-Item|\bdel\b|\brm\b|Set-Content|Add-Content|Out-File/i, /Invoke-WebRequest|Invoke-RestMethod|WebClient|HttpClient/i];
   expect(refused.filter((rule) => rule.test(source))).toEqual([]);
   expect(["Start-Process x -Verb RunAs", "Remove-Item x", "Invoke-WebRequest x"].map((bad, i) => refused[i]!.test(bad))).toEqual([true, true, true]);
   // Both streams decide whether a person is there; only the global exit code is read.
   expect(source).toContain("$redirected = [Console]::IsInputRedirected -or [Console]::IsOutputRedirected\n");
-  expect(source.match(/::Delete\([^)]*\)/g)).toEqual(["::Delete($probe)"]);
+  expect(source.match(/::Delete\([^)]*\)/g)).toEqual(["::Delete($temporary, $true)", "::Delete($probe)"]);
 });
 
 const STUB = `
@@ -50,20 +50,27 @@ if (tool === "node") {
   const root = tool === "npm" ? path.join(env.STUB_PREFIX, "node_modules") : path.join(env.STUB_PREFIX, "install", "global", "node_modules");
   if (args[0] === "--version") out("11.0.0");
   else if (args[0] === "root") out(env.STUB_ROOT ?? root);
-  else if (args[0] === "pm") out(path.join(env.STUB_PREFIX, "bin"));
-  else if (args[0] === "view" || args[0] === "info") { out(env.STUB_LATEST || "1.0.3"); process.exitCode = Number(env.STUB_VIEW_EXIT || 0); }
-  else if (env.STUB_INSTALL_FAILS) process.exit(1);
+  else if (args[0] === "pm" && args[1] === "bin") {
+    if (env.STUB_BUN_EMPTY) { process.stderr.write("error: No package.json was found\\n"); process.exit(1); }
+    out(path.join(env.STUB_PREFIX, "bin"));
+  } else if (args[0] === "view" || args[1] === "view") {
+    if (tool === "bun" && !fs.existsSync("package.json")) process.exit(1);
+    if (env.STUB_VIEW_HANGS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); out(env.STUB_LATEST || "1.0.3"); process.exitCode = Number(env.STUB_VIEW_EXIT || 0); }
+  else if (env.STUB_INSTALL_FAILS) process.exit(Number(env.STUB_INSTALL_FAILS));
   else {
     const at = path.join(root, "@opum-ai", "core");
     fs.mkdirSync(path.join(at, "bin"), { recursive: true });
     fs.writeFileSync(path.join(at, "package.json"), JSON.stringify({ version: args.at(-1).split("@").at(-1) }));
-    if (!env.STUB_NO_ENTRY) fs.writeFileSync(path.join(at, "bin", "opum.cjs"), core);
+    if (!env.STUB_NO_ENTRY) fs.writeFileSync(path.join(at, "bin", "opum.cjs"), env.STUB_CRASH ? "syntax error (" : core);
   }
 } else if (tool === "pnpm" || tool === "yarn" || tool === "bun-owner") {
   out(env.STUB_TOOL_BIN);
 } else if (tool === "opum") {
   if (args[0] === "--version") out("1.0.2");
-  else if (args[0] === "--help") out("Usage: opum\\n  add <name>" + (env.STUB_OPUM_HAS_SETUP ? "\\n  setup    Install products" : ""));
+  else if (args[0] === "setup" && args[1] === "--help") {
+    if (env.STUB_OPUM_HAS_SETUP) out("Usage: opum setup [options]");
+    else process.exitCode = 6;
+  }
 }
 `;
 
@@ -106,6 +113,7 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   const bin = join(base, "stand ins");
   const other = join(base, owner ?? "none");
   mkdirSync(bin);
+  mkdirSync(join(base, "tmp"));
   mkdirSync(other, { recursive: true });
   writeFileSync(join(base, "stub.cjs"), STUB);
   const add = (dir: string, tool: string) => {
@@ -159,6 +167,9 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
       PATH: [...path.map((entry) => (entry.startsWith("project") ? join(base, entry) : entry)), owner ? other : "", bin].filter(Boolean).join(windows ? ";" : ":"),
       HOME: base,
       USERPROFILE: base,
+      TEMP: join(base, "tmp"),
+      TMP: join(base, "tmp"),
+      TMPDIR: join(base, "tmp"),
       STUB_LOG: join(base, "calls"),
       STUB_PREFIX: prefix,
       STUB_TOOL_BIN: other,
@@ -184,13 +195,13 @@ function shell(exe: string, command: string, env: Record<string, string>, cwd = 
 const RUN = "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:SCRIPT)))";
 
 /** Run the script as a person would with options, and report what the window keeps. */
-async function run(exe: string, options: string, setup: World = {}, first = "", file = script) {
+async function run(exe: string, options: string, setup: World = {}, first = "", file = script, own = false) {
   const made = world(setup);
   const tree = () => (existsSync(made.prefix) ? readdirSync(made.prefix, { recursive: true }).map(String).sort() : []);
   const before = tree();
   made.env.SCRIPT = file;
   const command = `${first} $was = (Get-Location).Path; $path = $env:PATH; $threw = $false; $why = ''; try { ${RUN} ${options} } catch { $threw = $true; $why = "$_" }; $moved = (Get-Location).Path -ne $was -or $env:PATH -ne $path -or $env:NoDefaultCurrentDirectoryInExePath; Write-Output "@@ code=$global:LASTEXITCODE threw=$threw moved=$([bool]$moved) $why"`;
-  const result = await shell(exe, command, made.env, made.cwd);
+  const result = await shell(exe, own ? `& { $LASTEXITCODE = 0; ${command} }` : command, made.env, made.cwd);
   const [said = "", rest = ""] = result.out.split("@@ ");
   const [, end = "", why = ""] = /^(code=\S* threw=\S+ moved=\S+) ?([^]*)$/.exec(rest.trim()) ?? [];
   const calls: { tool: string; args: string[]; cwd?: string; env?: { path: string; cwd?: string } }[] = existsSync(made.env.STUB_LOG!)
@@ -203,7 +214,7 @@ async function run(exe: string, options: string, setup: World = {}, first = "", 
     why,
     calls,
     installs: calls.filter((c) => (c.tool === "npm" && c.args[0] === "install") || (c.tool === "bun" && c.args[0] === "add")).map((c) => `${c.tool} ${c.args.join(" ")}`),
-    setups: calls.filter((c) => c.tool === "setup" || (c.tool === "opum" && c.args[0] === "setup")).map((c) => c.args.join(" ")),
+    setups: calls.filter((c) => c.tool === "setup" || (c.tool === "opum" && c.args[0] === "setup" && c.args[1] !== "--help")).map((c) => c.args.join(" ")),
     unchanged: JSON.stringify(tree()) === JSON.stringify(before),
     prefix: made.prefix,
   };
@@ -224,10 +235,11 @@ const inProject = (prefix: string) => `Using npm 11.0.0 at @NPM@\nIts global fol
 const stops: [string, string, World, (prefix: string) => string][] = [
   ["a version that is a word", "--yes", { env: { OPUM_VERSION: "latest" } }, () => BAD_VERSION("latest")],
   ["a version below 1.0.3", "--yes", { env: { OPUM_VERSION: "1.0.2" } }, () => BAD_VERSION("1.0.2")],
-  ["a looked-up version that is no number", "--yes", { env: { STUB_LATEST: "1.0.3 other" } }, () => "npm could not install Opum Core. The message above says why.\nTo try again, run the same command."],
-  ["a looked-up version with digits outside ASCII", "--yes", { env: { STUB_LATEST: "1.0.\uff13" } }, () => NO_ANSWER],
-  ["a lookup that fails though it prints a number", "--yes", { env: { STUB_VIEW_EXIT: "1" } }, () => NO_ANSWER],
-  ["an npm that names no folder", "--yes", { env: { STUB_ROOT: "" } }, () => NO_FOLDER],
+  ["a version with a leading zero", "--yes", { env: { OPUM_VERSION: "1.00.3" } }, () => BAD_VERSION("1.00.3")],
+  ["Node.js 10", "--yes", { env: { STUB_NODE_VERSION: "10.24.1" } }, () => `Opum needs Node.js 22 or newer. This computer has 10.24.1.\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
+  ["Node.js 12", "--yes", { env: { STUB_NODE_VERSION: "12.22.12" } }, () => `Opum needs Node.js 22 or newer. This computer has 12.22.12.\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
+  ["no Git and no Node.js, of which Git comes first", "--yes", { tools: ["npm"] }, () => `Opum needs Git, and this computer has no Git.\nGet it from https://git-scm.com/downloads\n${REOPEN}`],
+  ["a start in the folder that holds the programs", "--yes", { start: "stand ins" }, () => HIDDEN("Git")],
   ["an npm that names no full path", "--yes", { env: { STUB_ROOT: "global" } }, () => NO_FOLDER],
   ["a Node.js that lies in the project", "--yes", { tools: ["git", "npm"], path: ["project/bin"], start: "project" }, () => HIDDEN("Node.js")],
   ["no Node.js, with winget", "--yes", { tools: ["git", "npm", "winget"] }, () => `${NO_NODE}\nInstall it with:\n  winget install OpenJS.NodeJS.LTS\n${REOPEN}`],
@@ -237,7 +249,7 @@ const stops: [string, string, World, (prefix: string) => string][] = [
   ["no Git, without winget", "--yes", { tools: ["node", "npm"] }, () => `Opum needs Git, and this computer has no Git.\nGet it from https://git-scm.com/downloads\n${REOPEN}`],
   ["no npm and no Bun", "--yes", { tools: ["node", "git"] }, () => "Opum needs npm, and this computer has no npm.\nIt normally comes with Node.js. Get both from https://nodejs.org/en/download"],
   ["another processor", "--yes", { env: { STUB_ARCH: "ia32" } }, () => "Opum runs on x64 and arm64 processors. This Node.js is built for ia32."],
-  ["no terminal and no --yes", "--products tasks", {}, () => "There is no terminal here to ask questions. To install Opum without questions, run:\n  & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes\nThis installs Core, Tasks and Context, and Tracker if Bun is there."],
+  ["no terminal and no --yes", "--products tasks", {}, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\n` + "There is no terminal here to ask questions. To install Opum without questions, run:\n  & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes\nThis installs Core, Tasks and Context, and Tracker if Bun is there."],
   ["a folder npm cannot write to", "--yes", { readOnly: true }, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\nnpm can't write to its global folder:\n  ${join(prefix, "node_modules")}\nGive npm a folder of your own:\n  mkdir "$HOME\\npm-global"\n  npm.cmd config set prefix "$HOME\\npm-global"\n  $env:Path = "$HOME\\npm-global;$env:Path"\nAdd that folder to Path in the Windows settings too, so that it stays.\nOr install Node.js with a version manager such as nvm or fnm.\nThen run the Opum command again.`],
   ["a start in a repository that holds npm's folder", "--yes", { at: "project/npm", start: "project/sub", repo: "project" }, (prefix) => inProject(prefix)],
   ["a start in a folder that holds npm's folder", "--yes", { at: "plain/npm", start: "plain" }, (prefix) => inProject(prefix)],
@@ -248,7 +260,11 @@ const stops: [string, string, World, (prefix: string) => string][] = [
 const cases: Record<string, [string, World]> = {
   fresh: ["--yes --products tasks,context", {}],
   fromHome: ["--yes", { at: "AppData/Roaming/npm" }],
-  noEntry: ["--yes", { env: { STUB_NO_ENTRY: "1" } }],
+  help: ["--help", {}],
+  unknown: ["--yes --product tasks", {}],
+  noValue: ["--yes --products", {}],
+  noValueBeforeOption: ["--skills --yes", {}],
+  values: ["--yes --products=tasks --skills all --agents claude --no-agents", {}],
   projectPath: ["--yes", { path: ["project/bin", "."], start: "project" }],
   yarnOwner: ["--yes", { tools: ["node", "git", "npm", "yarn"], owner: "global bin" }],
   pnpmOwner: ["--yes", { tools: ["node", "git", "npm", "pnpm"], owner: "another place" }],
@@ -256,12 +272,9 @@ const cases: Record<string, [string, World]> = {
   userNamedVolta: ["--yes", { owner: "volta/yarn/pnpm" }],
   bunOwner: ["--yes", { tools: ["node", "git", "npm", "bun"], owner: "prefix/bin" }],
   bunGlobalDir: ["--yes", { tools: ["node", "git", "bun"], env: { BUN_INSTALL_GLOBAL_DIR: "<home>/own" } }],
-  bunReadOnly: ["--yes", { tools: ["node", "git", "bun"], readOnly: true, env: { BUN_INSTALL_GLOBAL_DIR: "<home>/prefix" } }],
   already: ["--yes", { installed: "1.0.3" }],
   replacing: ["--yes", { installed: "1.0.2" }],
   pinned: ["--yes", { env: { OPUM_VERSION: "1.0.4" } }],
-  setupFails: ["--yes", { env: { STUB_SETUP_EXIT: "7" } }],
-  installFails: ["--yes", { env: { STUB_INSTALL_FAILS: "1" } }],
   dryNew: ["--dry-run", {}],
   dryThere: ["--dry-run", { installed: "1.0.3" }],
   bunOnly: ["--yes", { tools: ["node", "git", "bun"] }],
@@ -269,6 +282,27 @@ const cases: Record<string, [string, World]> = {
 };
 
 type Result = Awaited<ReturnType<typeof run>>;
+
+const COULD_NOT = "npm could not install Opum Core. The message above says why.";
+const BAD_ANSWER = (answer: string) => `npm gave an answer this script can't use: "${answer}". Nothing was changed. Check your npm settings, for example the file .npmrc in your home folder.`;
+const UNCHANGED = "To try again, run the same command.\n\nNothing was changed.";
+
+/** Every way npm, Bun or setup can fail: the world, the code, the end of what is said, the setups started. */
+const failures: [string, World, number, RegExp | string, number][] = [
+  ["the version lookup fails", { env: { STUB_VIEW_EXIT: "1" } }, 1, `${COULD_NOT}\n${UNCHANGED}`, 0],
+  ["the version lookup answers nothing", { env: { STUB_LATEST: " " } }, 1, BAD_ANSWER(""), 0],
+  ["the version lookup answers garbage", { env: { STUB_LATEST: "<html>\u0007 1.0.\uff13" } }, 1, BAD_ANSWER("<html>  1.0.\uff13"), 0],
+  ["the install exits non-zero", { env: { STUB_INSTALL_FAILS: "3" } }, 1, `${COULD_NOT}\nTo try again, run the same command.`, 0],
+  ["the install fails over an older Core", { installed: "1.0.2", env: { STUB_INSTALL_FAILS: "3" } }, 1, `${COULD_NOT}\nTo try again, run the same command.`, 0],
+  ["the install says 0 and the program is not there", { env: { STUB_NO_ENTRY: "1" } }, 1, /This file of Opum Core is missing:\n  .*opum\.cjs\nInstall Core again with:\n  npm\.cmd install -g --ignore-scripts @opum-ai\/core@1\.0\.3\nThen run the Opum command again\.$/, 0],
+  ["npm cannot say where its folder is", { env: { STUB_ROOT: "" } }, 1, "npm did not name its global folder.\nRun npm.cmd root -g to see why, then run the Opum command again.\n\nNothing was changed.", 0],
+  ["the installed program does not start", { env: { STUB_CRASH: "1" } }, 1, /Installing Opum Core 1\.0\.3 \.\.\.$/, 0],
+  ["setup exits with 6", { env: { STUB_SETUP_EXIT: "6" } }, 6, /Installing Opum Core 1\.0\.3 \.\.\.$/, 1],
+  ["setup exits with 7", { env: { STUB_SETUP_EXIT: "7" } }, 7, /Installing Opum Core 1\.0\.3 \.\.\.$/, 1],
+  ["setup ends on Ctrl-C", { env: { STUB_SETUP_EXIT: "130" } }, 130, /Installing Opum Core 1\.0\.3 \.\.\.$/, 1],
+  ["Bun's version lookup fails", { tools: ["node", "git", "bun"], env: { STUB_VIEW_EXIT: "1" } }, 1, `${COULD_NOT.replace("npm", "Bun")}\n${UNCHANGED}`, 0],
+  ["Bun's install exits non-zero", { tools: ["node", "git", "bun"], env: { STUB_INSTALL_FAILS: "3" } }, 1, `${COULD_NOT.replace("npm", "Bun")}\nTo try again, run the same command.`, 0],
+];
 
 /** In one process: run every prefix of the text that parses, and list the ones that reached a stand-in. */
 const CUTS = `
@@ -338,6 +372,33 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     }
   }, 60_000);
 
+  const real = (folder: string, extra: Record<string, string>): Record<string, string> => ({ ...(process.env as Record<string, string>), USERPROFILE: folder, SCRIPT: script, ...extra });
+
+  test.skipIf(!windows)("stops within its limit when npm's registry refuses", async () => {
+    for (const exe of shells) {
+      const started = Date.now();
+      const result = await shell(exe, `${RUN} --dry-run`, real(world({}).base, { npm_config_registry: "http://127.0.0.1:1/" }));
+      expect(result.out).toContain("To try again, run the same command.");
+      expect(result.code).toBe(1);
+      expect(Date.now() - started).toBeLessThan(30_000);
+    }
+  }, 90_000);
+
+  test.skipIf(!windows)("asks a real Bun that has installed nothing, on a machine without npm", async () => {
+    const base = world({}).base;
+    const tools = join(base, "real node");
+    mkdirSync(tools);
+    copyFileSync(Bun.which("node")!, join(tools, "node.exe"));
+    const env = real(base, { BUN_INSTALL: join(base, "bun home") });
+    for (const key of Object.keys(env)) if (/^path$/i.test(key)) delete env[key];
+    env.PATH = [tools, dirname(Bun.which("git")!), dirname(process.execPath)].join(";");
+    for (const exe of shells) {
+      const result = await shell(exe, `${RUN} --dry-run`, env);
+      expect(result.out).toMatch(/The script would run:\n  bun add -g --ignore-scripts @opum-ai\/core@\d+\.\d+\.\d+\n/);
+      expect(result.code).toBe(0);
+    }
+  }, 90_000);
+
   // The real node, Git and npm of a Windows machine; a dry run writes nothing.
   test.skipIf(!windows)("reads the real tools of a Windows machine in a dry run", async () => {
     for (const exe of shells) {
@@ -384,7 +445,9 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     let control: typeof whole;
     let failedCode: number | null = null;
     let fineCode: number | null = null;
-    const shadowed: Record<string, { code: number | null; out: string }> = {};
+    const failed: Result[] = [];
+    let hung: Result;
+    let emptyBun: Result;
     let windowStop: Result;
     let windowSetup: Result;
     const foreign: Result[] = [];
@@ -400,21 +463,20 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
         // The real exit code of powershell -Command, without the catching run() does.
         async () => void (failedCode = (await shell(exe, `${RUN} --yes`, world({ env: { STUB_SETUP_EXIT: "7" } }).env)).code),
         async () => void (fineCode = (await shell(exe, `${RUN} --yes`, world({}).env)).code),
-        // A caller's own $LASTEXITCODE must not hide a failure.
-        ...["STUB_INSTALL_FAILS", "STUB_SETUP_EXIT"].map((failure) => async () => {
-          const made = world({ env: { [failure]: "1" } });
-          shadowed[failure] = await shell(exe, `& { $LASTEXITCODE = 0; ${RUN} --yes }`, made.env);
-        }),
+        // Each failure twice: the second time the caller has a $LASTEXITCODE = 0 of its own.
+        ...failures.flatMap(([, setup], i) => [false, true].map((own) => async () => void (failed[i * 2 + Number(own)] = await run(exe, "--yes", setup, "", script, own)))),
+        async () => void (hung = await run(exe, "--yes", { env: { STUB_VIEW_HANGS: "1" } })),
+        async () => void (emptyBun = await run(exe, "--yes", { tools: ["node", "git", "bun"], at: ".bun", env: { STUB_BUN_EMPTY: "1" } })),
         // As in a person's window: the copy takes it that nothing is redirected.
         async () => void (windowStop = await run(exe, "", { env: { STUB_ARCH: "ia32" } }, "", windowCopy)),
         async () => void (windowSetup = await run(exe, "", { env: { STUB_SETUP_EXIT: "7" } }, "", windowCopy)),
         // A home with letters outside ASCII, on an old code page; once without a console.
         ...[437, 850].flatMap((page) =>
           ["npm", "bun"].map((tool) => async () =>
-            void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 \u00dc ", tools: ["node", "git", tool] }, `[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(${page});`)),
+            void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 \u0142 ", tools: ["node", "git", tool] }, `[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(${page});`)),
           ),
         ),
-        ...(consoleless ? [async () => void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 " }, windows ? NO_CONSOLE : ""))] : []),
+        ...(consoleless ? [async () => void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 \u0142 ", installed: "1.0.3" }, windows ? NO_CONSOLE : ""))] : []),
       ];
       await Promise.all(Array.from({ length: 6 }, async () => {
         for (let job = jobs.shift(); job; job = jobs.shift()) await job();
@@ -434,7 +496,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
 
     test.each(stops.map(([name], i) => [name, i] as const))("stops on %s and changes nothing", (_, i) => {
       const result = stopped[i]!;
-      const said = result.said.replace(/(Using npm \S+ at ).*npm\.cmd/, "$1@NPM@").replace(/(folder you are in:\n  ).*[\\/]bin\n/, "$1@FOLDER@\n");
+      const said = result.said.replace(/(Using npm \S+ at ).*npm\.cmd/, "$1@NPM@").replace(/^(.* is only found inside the folder you are in:\n  ).*\n/, "$1@FOLDER@\n");
       expect(said).toBe(`${stops[i]![3](result.prefix)}\n\nNothing was changed.`);
       expect([result.end, result.installs, result.setups, result.unchanged]).toEqual([STOPPED, [], [], true]);
     });
@@ -442,20 +504,26 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     test("installs the newest Core by its number and hands the options to setup", () => {
       const r = got.fresh!;
       expect(r.said).toMatch(/^Using npm 11\.0\.0 at .*npm\.cmd\nIts global folder is .*node_modules\nInstalling Opum Core 1\.0\.3 \.\.\.$/);
-      expect([r.end, r.installs, r.setups]).toEqual([OK, ["npm install -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes --products tasks,context"]]);
+      expect([r.end, r.installs, r.setups]).toEqual([OK, ["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3"], ["setup --yes --products tasks,context"]]);
       // npm starts at the root of the drive, where no project's settings lie.
       const npm = r.calls.filter((c) => c.tool === "npm").map((c) => c.cwd);
       expect(new Set(npm)).toEqual(new Set([parse(dirname(r.prefix)).root]));
+      // So does the node it asks for its version and processor.
+      expect(new Set(r.calls.filter((c) => c.tool === "node" && c.args[0]!.startsWith("-")).map((c) => c.cwd))).toEqual(new Set(npm));
     });
 
     test("installs from a start in home, with npm's folder in AppData/Roaming/npm below it", () => {
-      expect([got.fromHome!.end, got.fromHome!.installs, got.fromHome!.setups]).toEqual([OK, ["npm install -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
+      expect([got.fromHome!.end, got.fromHome!.installs, got.fromHome!.setups]).toEqual([OK, ["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3"], ["setup --yes"]]);
     });
 
-    test("says which file is missing after an install, and starts no other opum", () => {
-      const r = got.noEntry!;
-      expect(r.said).toEndWith(`This file of Opum Core is missing:\n  ${join(r.prefix, "node_modules", "@opum-ai", "core", "bin", "opum.cjs")}\nInstall Core again with:\n  npm.cmd install -g --ignore-scripts @opum-ai/core@1.0.3\nThen run the Opum command again.`);
-      expect([r.end, r.why, r.setups]).toEqual([STOPPED, "The Opum installer stopped with code 1.", []]);
+    test("prints help and refuses a wrong or an unfinished option before anything is installed", () => {
+      expect(got.help!.said).toStartWith("Usage: opum setup [options]\n");
+      expect([got.help!.end, got.help!.calls]).toEqual([OK, []]);
+      expect(got.unknown!.said).toBe("opum: unknown option --product. Run opum setup --help.");
+      expect(got.noValue!.said).toBe("opum: --products needs a value. Run opum setup --help.");
+      expect(got.noValueBeforeOption!.said).toBe("opum: --skills needs a value. Run opum setup --help.");
+      for (const r of [got.unknown!, got.noValue!, got.noValueBeforeOption!]) expect([r.end, r.calls]).toEqual(["code=2 threw=True moved=False", []]);
+      expect(got.values!.setups).toEqual(["setup --yes --products=tasks --skills all --agents claude --no-agents"]);
     });
 
     test("leaves relative and in-project PATH folders out, and tells cmd.exe not to look here", () => {
@@ -472,20 +540,33 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
         expect(got[name]!.said).toEndWith(`\n  ${tool} @opum-ai/core@1.0.3\nThen run:\n  opum setup\n\nNothing was changed.`);
         expect(got[name]!.installs).toEqual([]);
       }
-      expect(got.userNamedVolta!.installs).toEqual(["npm install -g --ignore-scripts @opum-ai/core@1.0.3"]);
+      expect(got.userNamedVolta!.installs).toEqual(["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3"]);
       expect(got.bunOwner!.installs).toEqual(["bun add -g --ignore-scripts @opum-ai/core@1.0.3"]);
     });
 
-    test("follows BUN_INSTALL_GLOBAL_DIR, and gives Bun's own remedy", () => {
+    test("follows BUN_INSTALL_GLOBAL_DIR", () => {
       expect(got.bunGlobalDir!.said).toContain(`Its global folder is ${join(got.bunGlobalDir!.prefix, "..", "own", "node_modules")}\n`);
-      expect(got.bunReadOnly!.said).toContain("Bun can't write to its global folder:\n");
-      expect(got.bunReadOnly!.said).toContain('\n  $env:BUN_INSTALL = "$HOME\\bun-global"\n');
-      expect(got.bunReadOnly!.said).not.toContain("npm");
     });
 
-    test("is not misled by a caller's own $LASTEXITCODE", () => {
-      expect(Object.values(shadowed).map((r) => r.code)).toEqual([1, 1]);
-      expect(shadowed.STUB_INSTALL_FAILS!.out).toContain("npm could not install Opum Core.");
+    test.each(failures.map(([name], i) => [name, i] as const))("when %s, reports the code and no success", (_, i) => {
+      const [, , code, said, setups] = failures[i]!;
+      for (const result of [failed[i * 2]!, failed[i * 2 + 1]!]) {
+        expect([result.end, result.setups.length]).toEqual([`code=${code} threw=True moved=False`, setups]);
+        if (typeof said === "string") expect(result.said).toEndWith(said);
+        else expect(result.said).toMatch(said);
+        expect(result.said).not.toContain("already installed");
+      }
+    });
+
+    test("ends a version lookup that never answers, after about 15 seconds", () => {
+      expect([hung.end, hung.installs]).toEqual([STOPPED, []]);
+      expect(hung.said).toEndWith("npm could not install Opum Core.\nTo try again, run the same command.\n\nNothing was changed.");
+    });
+
+    test("works with a Bun that has installed nothing yet, and leaves no temporary folder", () => {
+      expect([emptyBun.end, emptyBun.installs, emptyBun.setups]).toEqual([OK, ["bun add -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
+      expect(emptyBun.said).toContain(`Its global folder is ${join(emptyBun.prefix, "install", "global", "node_modules")}\n`);
+      expect(readdirSync(join(dirname(emptyBun.prefix), "tmp")).filter((name) => name.startsWith("opum-"))).toEqual([]);
     });
 
     test("in a person's window sets the code and does not throw", () => {
@@ -498,27 +579,16 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     }, 30_000);
 
     test("installs below a home with letters outside ASCII, on any code page and without a console", () => {
-      expect(foreign.map((r) => [r.end, r.installs.length, r.setups, r.end === OK ? "" : r.why])).toEqual(Array(consoleless ? 5 : 4).fill([OK, 1, ["setup --yes"], ""]));
+      expect(foreign.map((r) => [r.end, r.installs.length, r.setups, r.end === OK ? "" : r.why])).toEqual(Array(consoleless ? 5 : 4).fill([OK, expect.any(Number), ["setup --yes"], ""]));
+      expect(foreign.map((r) => r.installs.length).sort()).toEqual(consoleless ? [0, 1, 1, 1, 1] : [1, 1, 1, 1]);
     });
 
     test("leaves a current Core, replaces an older one and takes OPUM_VERSION", () => {
       expect(got.already!.said).toEndWith("\nOpum Core 1.0.3 is already installed.");
       expect([got.already!.end, got.already!.installs, got.already!.setups]).toEqual([OK, [], ["setup --yes"]]);
       expect(got.replacing!.said).toEndWith("\nReplacing Opum Core 1.0.2 with 1.0.3 ...");
-      expect(got.pinned!.installs).toEqual(["npm install -g --ignore-scripts @opum-ai/core@1.0.4"]);
+      expect(got.pinned!.installs).toEqual(["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.4"]);
       expect(got.pinned!.calls.filter((c) => c.args[0] === "view")).toEqual([]);
-    });
-
-    test("keeps the code of a failed setup, and throws without a person", () => {
-      expect([got.setupFails!.end, got.setupFails!.setups]).toEqual(["code=7 threw=True moved=False", ["setup --yes"]]);
-      expect([failedCode, fineCode]).toEqual([1, 0]);
-    });
-
-    test("says when npm could not install Core, and starts no setup", () => {
-      const r = got.installFails!;
-      expect(r.said).toEndWith("\nnpm could not install Opum Core. The message above says why.\nTo try again, run the same command.");
-      expect(r.said).not.toContain("Nothing was changed.");
-      expect([r.end, r.setups]).toEqual([STOPPED, []]);
     });
 
     test("--dry-run installs nothing", () => {
@@ -530,6 +600,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     test("uses Bun when there is no npm, and another tool's Core that has setup", () => {
       expect(got.bunOnly!.said).toStartWith("Using Bun 11.0.0 at ");
       expect([got.bunOnly!.end, got.bunOnly!.installs, got.bunOnly!.setups]).toEqual([OK, ["bun add -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
+      expect(got.pnpmWithSetup!.said).toBe("Opum Core 1.0.2 is already installed.");
       expect([got.pnpmWithSetup!.end, got.pnpmWithSetup!.installs, got.pnpmWithSetup!.setups]).toEqual([OK, [], ["setup --yes"]]);
     });
   });
