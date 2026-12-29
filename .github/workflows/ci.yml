@@ -153,6 +153,14 @@ jobs:
         shell: bash
         env:
           OPUM_LAUNCHER_INTEGRATION: "1"
+      # OCORE-84: whole, cut after every character, and each stop. PSScriptAnalyzer comes with
+      # the runner image; the test fails when it or either PowerShell is missing.
+      - name: install.ps1 in Windows PowerShell 5.1 and PowerShell 7
+        if: runner.os == 'Windows'
+        run: bun test ./test/install-ps1.test.ts
+        shell: bash
+        env:
+          OPUM_INSTALL_PS1: "1"
 
   package-content:
     name: package content
