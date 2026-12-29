@@ -602,6 +602,22 @@ const CORE_PACKAGE = "@opum-ai/core";
 const LOOKUPS_TIMEOUT_MS = 15_000;
 const LOOKUP_TIMEOUT_MS = 10_000;
 
+/** For this one command: npm gives up after 2 minutes of silence, with one retry. */
+const NPM_INSTALL_LIMITS = ["--fetch-timeout=120000", "--fetch-retries=1"];
+
+/** The products an install failed for, and how to try again (plan 2.5). */
+function updateFailed(
+  members: readonly KnownModule[],
+  manager: UsableManager,
+  said: boolean,
+): string {
+  const names = members.map(
+    (module) => pluginModuleName(module) ?? `Opum ${module.id.charAt(0).toUpperCase()}${module.id.slice(1)}`,
+  );
+  const above = said ? " (its message is above)" : "";
+  return `opum: ${names.join(" and ")}: ${manager} ended with an error${above}. To try again:\n    opum update\n`;
+}
+
 /** The text of plan 2.14. */
 function coreBehind(
   latest: string,
@@ -699,10 +715,17 @@ function updatePairs(
     plan.push({ members, target: resolved.target });
   }
 
+  // No limit of ours and no forced end: npm stopped in the middle leaves the
+  // products broken, and npm giving up by itself keeps the old version.
+  const limits = manager === "npm" ? NPM_INSTALL_LIMITS : [];
   for (const { members, target } of plan) {
     const specs = members.map((module) => `${module.packageName}@${target}`);
-    const code = report(deps.run(manager, installArgs(manager, specs)), io);
-    if (code !== 0) return code;
+    const result = deps.run(manager, [...installArgs(manager, specs), ...limits]);
+    const code = report(result, io);
+    if (code !== 0) {
+      io.stderr.write(updateFailed(members, manager, result.stderr !== ""));
+      return code;
+    }
   }
   return 0;
 }

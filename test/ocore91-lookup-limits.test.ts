@@ -88,3 +88,27 @@ test.skipIf(process.platform === "win32")("a timed npm lookup also gives npm its
     "",
   ]);
 });
+
+test("a failed install names the products and the command to try again", () => {
+  for (const [stderr, above] of [["npm ERR\n", " (its message is above)"], ["", ""]] as const) {
+    let err = "";
+    const code = updateAll(
+      { stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } },
+      {
+        detect: () => ({ ok: true, manager: "npm" }),
+        globalRoot: () => "/fake/global",
+        run: () => ({ status: 7, stdout: "", stderr }),
+        versionInfo: () => ({ version: "1.0.2", deprecated: false }),
+        installedVersion: (_manager, name) => (name === CORE ? null : "1.0.0"),
+        listOnPath: () => [],
+        detectPresence: () => null,
+        commandVersion: () => null,
+        executableOnPath: () => false,
+      },
+    );
+    expect(code).toBe(7);
+    expect(err).toBe(
+      `${stderr}opum: Opum Context and Opum Tasks: npm ended with an error${above}. To try again:\n    opum update\n`,
+    );
+  }
+});
