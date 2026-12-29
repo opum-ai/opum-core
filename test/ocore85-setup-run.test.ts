@@ -60,6 +60,12 @@ interface World {
   whole?: Record<string, string>;
   /** What the `opum` found first in PATH answers. */
   opum?: string | null;
+  /** What `probe.where("opum")` answers; absent means the usual stand-in. */
+  opumPath?: string | null;
+  /** Whether `opum` is on PATH; absent means yes. */
+  opumOnPath?: boolean;
+  /** The manager's global root the installer reports; absent means the usual stand-in. */
+  globalRoot?: string;
   wholeVersion?: Probe["wholeVersion"];
   linked?: boolean;
   /** Packages that npm reports installed and whose command then doesn't answer. */
@@ -85,7 +91,7 @@ async function setup(argv: string[], world: World = {}) {
   };
   const installer: InstallerDeps = {
     detect: () => world.manager ?? { ok: true, manager: "npm" },
-    globalRoot: () => "/g/lib/node_modules",
+    globalRoot: () => world.globalRoot ?? "/g/lib/node_modules",
     run: () => {
       throw new Error("setup starts its installs itself");
     },
@@ -109,14 +115,14 @@ async function setup(argv: string[], world: World = {}) {
         world.during?.(`version ${command}`);
         return command === "git" ? (world.git === undefined ? "2.51.0" : world.git) : command === "bun" ? (world.bun ?? null) : command === "opum" ? (world.opum === undefined ? "1.0.3" : world.opum) : "11.21.3";
       },
-      onPath: (command) => command === "opum" || (command === "npm" && !world.noNpm),
+      onPath: (command) => (command === "opum" ? (world.opumOnPath ?? true) : command === "npm" && !world.noNpm),
       linked: () => world.linked ?? false,
       wholeVersion: world.wholeVersion ?? ((_manager, _root, name) => world.whole?.[name] ??
         (!world.silent?.includes(name) && state.installs.some((spec) => spec.includes(`${name}@`) && (world.installs?.[name] ?? "done") === "done")
           ? "1.0.2"
           : world.halfway?.includes(name) ? null : (world.installed?.[name] ?? null))),
       present: (_root, name) => (world.halfway?.includes(name) ?? false) || world.installed?.[name] !== undefined,
-      where: () => "/old/bin/bun",
+      where: (command) => (command === "opum" ? (world.opumPath === undefined ? "/old/bin/bun" : world.opumPath) : "/old/bin/bun"),
       writable: () => !world.unwritable,
       inProject: () => world.inProject ?? false,
       coreVersion: () => "1.0.3",
@@ -1010,4 +1016,46 @@ test("a Bun-installed product that is not all there is put back with --force", a
   const halfway: string[] = [];
   const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
   expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
+});
+
+// OCORE-93: on Windows the run ends with the one PowerShell line, after a printed
+// `opum` command, when the installed opum is a .cmd file. Made-up lookups, not a
+// real Windows: `opumPath` is what probe.where("opum") answers.
+const win32 = { platform: "win32", os: "Windows" } as const;
+
+test("OCORE-93: win32 with opum.cmd, stopped with Ctrl-C at a question: the line is last, once", async () => {
+  const run = await setup([], { terminal: true, answers: [true, null], system: win32, opumPath: "C:\\npm\\opum.cmd" });
+  expect([run.code, run.installs]).toEqual([130, []]);
+  expect(run.out.split(t.POWERSHELL)).toHaveLength(2);
+  expect(run.out).toEndWith(`${t.stoppedAtQuestion("1.0.3")}\n${t.POWERSHELL}\n`);
+});
+
+test("OCORE-93: no line with opum.exe on win32, nor on darwin and linux", async () => {
+  const exe = await setup([], { terminal: true, answers: [true, null], system: win32, opumPath: "C:\\bun\\opum.exe" });
+  expect([exe.code, exe.out.includes(t.POWERSHELL)]).toEqual([130, false]);
+  for (const platform of ["darwin", "linux"] as const) {
+    const run = await setup([], { terminal: true, answers: [true, null], system: { platform }, opumPath: "C:\\npm\\opum.cmd" });
+    expect([platform, run.code, run.out.includes(t.POWERSHELL)]).toEqual([platform, 130, false]);
+  }
+});
+
+test("OCORE-93: win32 without a printed opum command: no line; --help: no line", async () => {
+  const installed = { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2", [PACKAGES.tracker]: "1.0.2" };
+  const states = { claude: { marketplace: "added" as const, plugins: ["opum-tasks", "opum-context"] } };
+  const right = await setup(["--yes"], { installed, states, agents: [CLAUDE], system: win32, opumPath: "C:\\npm\\opum.cmd" });
+  expect([right.code, right.out.includes(t.POWERSHELL)]).toEqual([0, false]);
+  const help = await setup(["--help"], { system: win32, opumPath: "C:\\npm\\opum.cmd" });
+  expect([help.code, help.out]).toEqual([0, t.HELP]);
+});
+
+test("OCORE-93: win32, opum not on PATH, opum.cmd in the manager's folder: the line", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "ocore93-"));
+  try {
+    writeFileSync(join(folder, "opum.cmd"), "");
+    const run = await setup([], { terminal: true, answers: [true, null], system: win32, opumPath: null, opumOnPath: false, globalRoot: join(folder, "npm") });
+    expect([run.code, run.out.split(t.POWERSHELL).length]).toEqual([130, 2]);
+    expect(run.out).toEndWith(`${t.stoppedAtQuestion("1.0.3")}\n${t.POWERSHELL}\n`);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
