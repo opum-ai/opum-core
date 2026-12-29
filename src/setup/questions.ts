@@ -52,6 +52,9 @@ export function parsePick(line: string, items: readonly PickItem[]): Picked {
   };
 }
 
+/** Newer Node ends a line at these two, older Node keeps them in it: neither was an Enter. */
+const SEPARATORS = /[\p{Zl}\p{Zp}]/u;
+
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Questions {
@@ -63,6 +66,11 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
   let begun = "";
   /** Something was typed that can't be passed on, so a bare Enter isn't a yes. */
   let doubt = false;
+  /** The line being typed holds a line or paragraph separator, so it answers nothing. */
+  let separated = false;
+  const watch = (key: string | undefined): void => {
+    if (SEPARATORS.test(key ?? "")) separated = true;
+  };
   const typedAhead: string[] = [];
   let waiting: ((line: string | null) => void) | null = null;
 
@@ -83,6 +91,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     reader = null;
     typedAhead.length = 0;
     listen(false);
+    input.off("keypress", watch);
+    separated = false;
     open?.close();
   };
 
@@ -129,7 +139,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     const text = Buffer.concat(waited).toString("utf8");
     const rest = text.slice(Math.max(text.lastIndexOf("\r"), text.lastIndexOf("\n")) + 1);
     // Control and escape characters, and half a character, are not passed on.
-    doubt = /[\p{Cc}\uFFFD]/u.test(rest);
+    doubt = /[\p{Cc}\uFFFD]/u.test(rest) || SEPARATORS.test(rest);
     begun = doubt ? "" : rest;
   };
 
@@ -143,8 +153,11 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     const made = createInterface({ input, output });
     made.on("line", (line) => {
       if (stopped) return;
-      if (waiting === null) typedAhead.push(line);
-      else answer(line);
+      // A character that is no answer, to either kind of question.
+      const typed = separated ? "\0" : line;
+      separated = false;
+      if (waiting === null) typedAhead.push(typed);
+      else answer(typed);
     });
     // Ctrl-Z does nothing at a question: it would end setup without a word, or hang `curl | sh`.
     made.on("SIGTSTP", () => {});
@@ -153,6 +166,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     made.on("close", () => {
       if (reader === made) stop();
     });
+    // Ahead of readline, which may end the line at this very key.
+    input.prependListener("keypress", watch);
     reader = made;
   };
 

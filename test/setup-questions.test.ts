@@ -444,6 +444,39 @@ describe.skipIf(!posix)("in a terminal", () => {
     });
   }
 
+  test("a line begun before the first question doesn't come back at the second", () => {
+    const seen = terminal(
+      [{ wait: 700 }, { ask: "One?" }, { ask: "Two?" }],
+      [{ expect: "WAITING" }, { send: "n" }, { expect: "One?" }, { sleep: 0.3 }, { send: "\r" }, { expect: "Two?" }, { send: "\r" }],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "true"]);
+  });
+
+  for (const [what, separator] of [["line", "\u2028"], ["paragraph", "\u2029"]] as const) {
+    test(`a pasted ${what} separator is no Enter: not on an open question`, () => {
+      for (const paste of [`y${separator}\r`, `${separator}\r`]) {
+        const seen = terminal(
+          [{ ask: TASKS }],
+          [{ expect: ASKS }, { send: paste }, { expect: "Please answer y or n." }, { expect: ASKS }, { send: "n\r" }],
+        );
+        ended(seen, 0);
+        expect(results(seen.text)).toEqual(["false"]);
+      }
+    });
+
+    test(`a pasted ${what} separator is no Enter: not before the question`, () => {
+      for (const paste of [`y${separator}`, separator]) {
+        const seen = terminal(
+          [{ wait: 700 }, { ask: TASKS }],
+          [{ expect: "WAITING" }, { send: paste }, { expect: ASKS }, { sleep: 0.3 }, { send: "n\r" }],
+        );
+        ended(seen, 0);
+        expect(results(seen.text)).toEqual(["false"]);
+      }
+    });
+  }
+
   test("Enter alone before the question answers nothing", () => {
     const seen = terminal(
       [{ wait: 700 }, { ask: TASKS }],
