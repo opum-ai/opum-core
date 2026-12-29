@@ -433,6 +433,10 @@ export async function startProgramAsync(
         cwd: options.cwd,
         env: childEnv,
         stdio: options.show ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
+        // Not detached on Windows: the program gets the console's first Ctrl-C
+        // itself. Measured in a pseudo console with npm 10.9.9 and 12.2.3, x64
+        // and arm64: after it npm rolls a stalled update back and the old
+        // version runs; `taskkill /T /F` leaves both commands broken.
         detached: !WINDOWS,
         windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
       });
