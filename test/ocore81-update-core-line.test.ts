@@ -29,11 +29,12 @@ function io() {
 function fake(
   installed: Record<string, string>,
   latest: Record<string, VersionInfo | null>,
-  options: { manager?: "npm" | "bun"; install?: number; refused?: boolean } = {},
+  options: { manager?: "npm" | "bun"; install?: number; refused?: boolean; platform?: NodeJS.Platform } = {},
 ) {
   const runs: (readonly string[])[] = [];
   const asked: string[] = [];
   const deps: InstallerDeps = {
+    platform: options.platform ?? "linux",
     detect: () =>
       options.refused
         ? { ok: false, kind: "pnpm", detail: "/fake" }
@@ -60,12 +61,17 @@ const at = (version: string, deprecated = false): VersionInfo => ({ version, dep
 
 const PAIR = { [CONTEXT]: at("1.0.2"), [TASKS]: at("1.0.2") };
 test("a newer Core is named after the normal output, with the manager's command, and is not installed", () => {
-  for (const [manager, command] of [["npm", "npm install -g"], ["bun", "bun add -g"]] as const) {
+  for (const [manager, platform, command] of [
+    ["npm", "linux", "npm install -g"],
+    ["npm", "win32", "npm.cmd install -g"],
+    ["bun", "linux", "bun add -g"],
+    ["bun", "win32", "bun add -g"],
+  ] as const) {
     const out = io();
     const d = fake(
       { [CORE]: "1.0.3", [CONTEXT]: "1.0.0", [TASKS]: "1.0.0" },
       { ...PAIR, [CORE]: at("1.0.4") },
-      { manager },
+      { manager, platform },
     );
     expect(updateAll(out, d.deps)).toBe(0);
     expect(out.state).toEqual({ out: `installed\n${lines("1.0.4", "1.0.3", command)}`, err: "" });
@@ -111,6 +117,24 @@ test("no line unless a readable, usable newer version is known", () => {
     expect(updateAll(out, fake(installed, { [CORE]: latest }).deps)).toBe(0);
     expect(out.state).toEqual({ out: "opum: no Core-known modules are installed\n", err: "" });
   }
+});
+
+test("a product version that could not be read leaves Core unasked and the result as it was", () => {
+  const out = io();
+  const d = fake({ [CORE]: "1.0.3", [CONTEXT]: "1.0.0", [TASKS]: "1.0.0" }, { [CORE]: at("1.0.4") });
+  expect(updateAll(out, d.deps)).toBe(1);
+  expect(d.asked).not.toContain(CORE);
+  expect(out.state.out).toBe("");
+  expect(out.state.err).toStartWith(`opum: could not read a registry version for ${CONTEXT}`);
+});
+
+test("opum list says nothing about a newer Core", () => {
+  const out = io();
+  const d = fake({ [CORE]: "1.0.3" }, { [CORE]: at("1.0.4") });
+  expect(main(["list"], out, launcher, d.deps)).toBe(0);
+  const modules = KNOWN_MODULES.map((module) => `  ${module.id} (${module.command})  not installed\n`);
+  expect(out.state).toEqual({ out: `Opum modules:\n${modules.join("")}`, err: "" });
+  expect(d.asked).toEqual([]);
 });
 
 test("isNewerVersion follows semver precedence", () => {
@@ -184,9 +208,11 @@ test.skipIf(process.platform === "win32")(
     const base = realpathSync(mkdtempSync(join(tmpdir(), "ocore81-")));
     const requests: string[] = [];
     let registryCore: string | null = null;
+    let silent = false;
     const server = createServer((request, response) => {
       const path = decodeURIComponent(request.url ?? "");
       requests.push(`${request.method} ${path}`);
+      if (silent) return;
       response.setHeader("Content-Type", "application/json");
       if (path !== `/${CORE}` || registryCore === null) {
         response.statusCode = 404;
@@ -244,10 +270,27 @@ test.skipIf(process.platform === "win32")(
       rmSync(join(base, "cache"), { recursive: true, force: true });
       expect(await update()).toEqual({ status: 0, stdout: none, stderr: "" });
       expect(requests).toEqual([`GET /${CORE}`]);
+
+      // A registry that never answers, then one that refuses (with npm's own
+      // retries): the lookup is given up, and update ends as it did.
+      const limited = async () => {
+        const from = Date.now();
+        expect(await update()).toEqual({ status: 0, stdout: none, stderr: "" });
+        return Date.now() - from;
+      };
+      silent = true;
+      const waited = await limited();
+      expect(waited).toBeGreaterThan(9_000);
+      expect(waited).toBeLessThan(30_000);
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      delete (env as Partial<typeof env>).npm_config_fetch_retries;
+      expect(await limited()).toBeLessThan(30_000);
     } finally {
+      server.closeAllConnections();
       server.close();
       rmSync(base, { recursive: true, force: true });
     }
   },
-  60_000,
+  120_000,
 );

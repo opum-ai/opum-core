@@ -28,6 +28,7 @@ import { KNOWN_MODULES, type KnownModule } from "../modules/known-modules.js";
 import {
   detectManager,
   globalRoot,
+  managerExecutable,
   PARTNER_VERSION_TIMEOUT_MS,
   runExecutable,
   runManager,
@@ -72,7 +73,14 @@ export interface InstallerDeps {
   detect(): ManagerDetection;
   globalRoot(manager: PackageManager): string | null;
   run(manager: PackageManager, args: readonly string[]): ManagerRunResult;
-  versionInfo(manager: PackageManager, packageName: string, version?: string): VersionInfo | null;
+  versionInfo(
+    manager: PackageManager,
+    packageName: string,
+    version?: string,
+    timeoutMs?: number,
+  ): VersionInfo | null;
+  /** Decides how a printed command is spelled; this machine's when left out. */
+  readonly platform?: NodeJS.Platform | undefined;
   installedVersion(manager: PackageManager, packageName: string): string | null;
   listOnPath(): readonly ResolvedCommand[];
   detectPresence(id: string): DetectedCommand | null;
@@ -562,16 +570,36 @@ export function updateAll(
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
-  const code = updatePairs(detection.manager, io, deps, modules);
-  noteNewerCore(detection.manager, io, deps);
+  let unread = false;
+  const watched: InstallerDeps = {
+    ...deps,
+    versionInfo: (...query) => {
+      const info = deps.versionInfo(...query);
+      if (info === null) unread = true;
+      return info;
+    },
+  };
+  const code = updatePairs(detection.manager, io, watched, modules);
+  // A registry that did not answer for a product is not asked about Core too.
+  if (!unread) noteNewerCore(detection.manager, io, deps);
   return code;
 }
 
 const CORE_PACKAGE = "@opum-ai/core";
 
+/** The line is an extra, so its lookup may not hold `opum update` up for longer. */
+const CORE_LOOKUP_TIMEOUT_MS = 10_000;
+
 /** The text of plan 2.14. */
-function coreBehind(latest: string, current: string, manager: UsableManager): string {
-  const command = manager === "bun" ? "bun add -g" : "npm install -g";
+function coreBehind(
+  latest: string,
+  current: string,
+  manager: UsableManager,
+  platform: NodeJS.Platform,
+): string {
+  // Windows: `npm.cmd`, which PowerShell starts where it refuses `npm.ps1`.
+  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  const command = manager === "bun" ? "bun add -g" : `${npm} install -g`;
   return (
     `Opum Core ${latest} is out, and you have ${current}. opum update doesn't update Core itself. Run:\n` +
     `  ${command} ${CORE_PACKAGE}@latest\n`
@@ -582,10 +610,11 @@ function coreBehind(latest: string, current: string, manager: UsableManager): st
 function noteNewerCore(manager: UsableManager, io: InstallerIo, deps: InstallerDeps): void {
   const current = deps.installedVersion(manager, CORE_PACKAGE);
   if (current === null || !isExactVersion(current)) return;
-  const latest = deps.versionInfo(manager, CORE_PACKAGE);
+  const latest = deps.versionInfo(manager, CORE_PACKAGE, undefined, CORE_LOOKUP_TIMEOUT_MS);
   if (latest === null || latest.deprecated || !isExactVersion(latest.version)) return;
   if (isNewerVersion(latest.version, current)) {
-    io.stdout.write(coreBehind(latest.version, current, manager));
+    const platform = deps.platform ?? process.platform;
+    io.stdout.write(coreBehind(latest.version, current, manager, platform));
   }
 }
 
@@ -859,7 +888,8 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     detect: () => detectManager(env),
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
-    versionInfo: (manager, packageName, version) => {
+    platform: env.platform,
+    versionInfo: (manager, packageName, version, timeoutMs) => {
       // The lookup must not read a registry from the cwd (opum-doc review of
       // #10): npm and bun take `-g`; pnpm rejects `-g`, so it gets an explicit
       // registry. runManager additionally pins the cwd to packageRoot.
@@ -876,7 +906,11 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
           : manager === "npm"
             ? ["view", "-g", spec, "version", "deprecated", "--json"]
             : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
-      const result = runManager(manager, args, env);
+      const executable = timeoutMs === undefined ? null : managerExecutable(manager, env);
+      const result =
+        executable === null
+          ? runManager(manager, args, env)
+          : runExecutable(executable, args, env, timeoutMs);
       if (result.status !== 0) return null;
       // Strip exactly one trailing newline (LF or CRLF). Any other whitespace
       // or text survives and makes parseVersionInfo refuse, never accept.
