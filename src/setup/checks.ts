@@ -80,7 +80,8 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     manager = { usable: true, name: detection.manager, version: probe.version(detection.manager) ?? "" };
     root = installer.globalRoot(detection.manager);
     if (root !== null && probe.inProject(root)) return refuse(texts.projectFolder(root));
-    if (root !== null && !probe.writable(root)) return refuse(texts.npmNotWritable(root, platform));
+    // Bun says itself what it can't write.
+    if (detection.manager === "npm" && root !== null && !probe.writable(root)) return refuse(texts.npmNotWritable(root, platform));
   } else if (detection.kind === "other" || detection.kind === "unreadable") {
     return refuse(managerRefusalText(detection, "add", undefined, installer));
   } else manager = { usable: false, name: detection.kind, version: probe.version(detection.kind) ?? "" };
@@ -90,12 +91,18 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
 
   const products = PRODUCT_ORDER.map((id): ProductState => {
     const version = usable === null ? null : installer.installedVersion(usable, packageName(id));
+    // Looking at files only: a manifest alone, as a stopped install can leave it, is not installed.
+    const name = packageName(id);
+    if (usable !== null && root !== null && (version !== null || probe.present(root, name)) && probe.wholeVersion(usable, root, name) === null)
+      return { id, kind: "broken" };
     if (usable !== null && version !== null) {
       const latest = lookup(packageName(id), version);
       return latest === null ? { id, kind: "installed", version } : { id, kind: "outdated", version, latest };
     }
     const there = installer.detectPresence(id);
-    return there !== null && !there.legacy ? { id, kind: "elsewhere", path: there.path } : { id, kind: "missing" };
+    // A command left in the manager's own folder without its package is no other installation.
+    const leftover = there !== null && usable !== null && root !== null && dirname(there.path) === commandFolder(usable, root, platform);
+    return there !== null && !there.legacy && !leftover ? { id, kind: "elsewhere", path: there.path } : { id, kind: "missing" };
   });
 
   const found = look.agents ? await deps.agents.find() : { kind: "found" as const, agents: [] };
@@ -193,13 +200,23 @@ export function realProbe(env: ManagerEnv): Probe {
         const manifest = JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as {
           version?: unknown;
           bin?: Record<string, string>;
+          optionalDependencies?: Record<string, string>;
         };
         const commands = Object.entries(manifest.bin ?? {});
         const bin = commandFolder(manager, root, process.platform);
         // Windows: npm writes `name.cmd` shims, Bun `name.exe`.
-        const linked = (command: string): boolean =>
+        // A bin folder moved by Bun's own settings can't be judged.
+        const linked = (command: string): boolean => (manager === "bun" && !existsSync(bin)) ||
           (process.platform === "win32" ? [".cmd", ".exe"] : [""]).some((ext) => existsSync(join(bin, command + ext)));
-        const whole = commands.length > 0 && commands.every(([command, entry]) => existsSync(join(folder, entry)) && linked(command));
+        // The program itself comes in a package of its own for each platform.
+        const platform = `${name}-${process.platform}-${process.arch}`;
+        const native = (): boolean => {
+          if (manifest.optionalDependencies?.[platform] === undefined) return true;
+          const at = [join(folder, "node_modules"), root].map((base) => join(base, ...platform.split("/"))).find((dir) => existsSync(join(dir, "package.json")));
+          const suffix = process.platform === "win32" ? ".exe" : "";
+          return at !== undefined && commands.every(([command]) => existsSync(join(at, "bin", command + suffix)));
+        };
+        const whole = commands.length > 0 && commands.every(([command, entry]) => existsSync(join(folder, entry)) && linked(command)) && native();
         return whole && typeof manifest.version === "string" ? manifest.version : null;
       } catch {
         return null;
@@ -215,5 +232,7 @@ export function realProbe(env: ManagerEnv): Probe {
       return allowedFolders({ ...env, path: folder }).length === 0;
     },
     coreVersion: () => packageVersion(),
+    where: (command) => findExecutable(command, env),
+    present: (root, name) => existsSync(join(root, ...name.split("/"))),
   };
 }

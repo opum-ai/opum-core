@@ -17,7 +17,7 @@ export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Pla
   for (const id of PRODUCT_ORDER) {
     if (!choices.products.includes(id)) continue;
     const state = facts.products.find((product) => product.id === id) as ProductState;
-    if (state.kind !== "missing") {
+    if (state.kind !== "missing" && state.kind !== "broken") {
       right.push(state);
       present.push(id);
       continue;

@@ -58,7 +58,9 @@ export type ProductState =
   | { readonly id: ProductId; readonly kind: "installed"; readonly version: string }
   | { readonly id: ProductId; readonly kind: "outdated"; readonly version: string; readonly latest: string }
   /** It came from another tool; setup leaves it. */
-  | { readonly id: ProductId; readonly kind: "elsewhere"; readonly path: string };
+  | { readonly id: ProductId; readonly kind: "elsewhere"; readonly path: string }
+  /** In the global folder, but not all there: setup installs it again without asking. */
+  | { readonly id: ProductId; readonly kind: "broken" };
 
 export interface AgentFound {
   readonly id: AgentId;
@@ -117,9 +119,13 @@ export interface Probe {
   /** True when the folder lies inside the project folder setup was started in. */
   inProject(folder: string): boolean;
   coreVersion(): string;
+  /** Where the command lies that PATH finds first, or null. */
+  where(command: "bun"): string | null;
+  /** The package's folder is there, whole or not. */
+  present(root: string, name: string): boolean;
   /**
    * The version of a global package that is all there: its manifest, its entry
-   * files and its commands. Null otherwise.
+   * files, its commands and its program for this platform. Null otherwise.
    */
   wholeVersion(manager: "npm" | "bun", root: string, name: string): string | null;
 }

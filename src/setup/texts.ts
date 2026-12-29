@@ -242,9 +242,17 @@ const bunCommands = (platform: NodeJS.Platform, add: string): readonly string[] 
 ];
 /** Bun is too old or missing, and there is no npm to install it with. */
 export const BUN_WITHOUT_NPM = lines(
-  `Tracker was left out, because it needs Bun ${BUN_MINIMUM} or newer. Update Bun, then run:`,
+  `Opum Tracker was left out, because it needs Bun ${BUN_MINIMUM} or newer. Update Bun, then run:`,
   "  opum add tracker",
 );
+export const marketplaceElsewhere = "a marketplace named opum that points somewhere else is there, and setup leaves it alone";
+/** The Bun just installed comes after an older one on PATH, which Tracker would get. */
+export const olderBunFirst = (installed: string, found: string, path: string): string =>
+  lines(
+    `Bun ${installed} was installed, but this computer still finds Bun ${found} first: ${path}`,
+    "Tracker needs the newer one. Remove the old one or move it behind the new one in PATH.",
+    "Then open a new terminal and run: opum tracker",
+  );
 /** A person said no to Bun. */
 export const bunRefused = (platform: NodeJS.Platform): string =>
   lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform, "opum add tracker"));
@@ -302,9 +310,9 @@ export const newerCore = (latest: string, current: string, manager: "npm" | "bun
 
 export const NOT_INSTALLED = "Not installed:\n";
 
-/** One thing that is missing, why, and the command that tries again. */
-export const notInstalled = (what: string, why: string, command: string): string =>
-  lines(`  ${what}: ${why}. To try again:`, `    ${command}`);
+/** One thing that is missing, why, and the command that tries again, where one helps. */
+export const notInstalled = (what: string, why: string, command?: string): string =>
+  command === undefined ? lines(`  ${what}: ${why}.`) : lines(`  ${what}: ${why}. To try again:`, `    ${command}`);
 
 export const pluginIn = (plugin: string, agent: AgentId): string => `${plugin} in ${AGENT_NAMES[agent]}`;
 
@@ -313,10 +321,9 @@ export const noAnswer = (minutes: number, tries: number): string => `no answer a
 export const agentFailed = (agent: AgentId, tries: number): string => `${AGENT_NAMES[agent]} ended with an error, ${times(tries)}`;
 export const managerFailed = (manager: "npm" | "bun"): string => `${manager} ended with an error (its message is above)`;
 export const versionRefused = "no version could be installed (the message is above)";
-export const marketplaceElsewhere = "a marketplace named opum that points somewhere else is there, and setup leaves it alone";
 export const skillsUnread = "setup couldn't read the list of skills";
 export const needsBun = "it needs Bun";
-export const worksOnlyIn = (agents: readonly AgentId[]): string => `it works only in ${series(agents.map((id) => AGENT_NAMES[id]))}`;
+export const noAgentForIt = "no coding agent was found or chosen for it";
 const TOOL_NAMES: Readonly<Record<OtherTool, string>> = { pnpm: "pnpm", yarn: "Yarn", volta: "Volta" };
 export const cantInstallWith = (tool: OtherTool): string => `setup can't install with ${TOOL_NAMES[tool]}`;
 
@@ -329,8 +336,11 @@ export const stoppedWhileInstalling = (done: readonly string[], underWay: string
   `Stopped.\n${installedSoFar(done)}${underWay === null ? "" : `Stopped in the middle of: ${underWay}.\n`}To go on, run: opum setup\n`;
 
 /** At the first Ctrl-C during an install, which is not ended by force. */
-export const waitingFor = (manager: "npm" | "bun"): string =>
-  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n`;
+export const waitingFor = (manager: "npm" | "bun", platform: NodeJS.Platform): string =>
+  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. ${
+    // Closing the window ends npm with it there, and can leave the product broken.
+    platform === "win32" ? "Keep this window open. " : ""
+  }Press Ctrl-C again to stop at once.\n`;
 
 /** After a stop that left an install incomplete. */
 export const stoppedBroken = (done: readonly string[], name: string, repair: string): string =>

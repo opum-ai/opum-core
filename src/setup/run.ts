@@ -60,6 +60,8 @@ interface Marketplaces {
   readonly elsewhere: Set<AgentId>;
   /** The list of marketplaces couldn't be read, and something was chosen for the agent. */
   readonly unread: Set<AgentId>;
+  /** Something chosen for the agent isn't there and has no line under `Not installed`. */
+  readonly unmet: Set<AgentId>;
 }
 
 const ignore = (): void => {};
@@ -100,11 +102,8 @@ interface Selection {
   readonly missing: string[];
 }
 
-export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: SetupDeps): Promise<number> {
+export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
   outlastTerminal();
-  // One limit for every version lookup of this run, the same as `opum update` has.
-  const lookups = limitedLookups(setupDeps.installer);
-  const deps: SetupDeps = { ...setupDeps, installer: lookups.deps };
   const say = (text: string): void => void io.stdout.write(text);
   const complain = (text: string, code: number): number => {
     io.stderr.write(text);
@@ -117,8 +116,35 @@ export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: 
     say(texts.HELP);
     return exitCodes.success;
   }
+  if (options.yes || io.terminal || options.dryRun) {
+    // From the first lookup on, a Ctrl-C ends setup with its own words.
+    const watch = stopWatch();
+    try {
+      return await checkAndInstall(options, io, deps, watch.stopped);
+    } finally {
+      watch.end();
+    }
+  }
+  return complain(texts.NO_TERMINAL, exitCodes.usage);
+}
+
+async function checkAndInstall(
+  options: SetupOptions,
+  io: SetupIo,
+  setupDeps: SetupDeps,
+  stopped: () => Promise<boolean>,
+): Promise<number> {
+  const say = (text: string): void => void io.stdout.write(text);
+  const complain = (text: string, code: number): number => {
+    io.stderr.write(text);
+    return code;
+  };
   const ask = !options.yes && io.terminal;
-  if (!ask && !options.yes && !options.dryRun) return complain(texts.NO_TERMINAL, exitCodes.usage);
+  // The same limit on version lookups as `opum update` has. The checks ask only for
+  // remarks, so what they can't read never stands in the way of an install.
+  const lookups = limitedLookups(setupDeps.installer);
+  const deps: SetupDeps = { ...setupDeps, installer: lookups.deps };
+  const remarks: SetupDeps = { ...setupDeps, installer: limitedLookups(setupDeps.installer).deps };
 
   /** A stop before anything was chosen or installed. */
   const stoppedEarly = (): number => {
@@ -127,61 +153,65 @@ export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: 
   };
   say(options.dryRun ? texts.DRY_RUN_TITLE : texts.TITLE);
   say(texts.CHECKING);
-  const checked = await runChecks(deps, { agents: options.agents?.length !== 0 });
+  const checked = await runChecks(remarks, { agents: options.agents?.length !== 0 });
+  if (await stopped()) return stoppedEarly();
   if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
   const absent = options.agents?.find((id) => !facts.agents.some((agent) => agent.id === id));
   if (absent !== undefined) return complain(texts.agentNotFound(absent), exitCodes.usage);
   const agents = facts.agents.map((agent) => agent.id).filter((id) => options.agents?.includes(id) ?? true);
 
-  // The list is read only when something may be chosen from it, or to say where a named skill works.
+  // The list is read only when something may be chosen from it, or to report a named skill.
   const wanted = Array.isArray(options.skills) ? options.skills.length > 0 : agents.length > 0 && (options.skills === "all" || ask);
   // Without the list the products still install.
   const list = wanted ? await (async () => deps.readSkills())().catch((): SkillList => ({ kind: "unreadable" })) : null;
-  if (list?.kind === "stopped") return stoppedEarly();
+  if (list?.kind === "stopped" || (await stopped())) return stoppedEarly();
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
 
-  if (!options.dryRun) say(header(facts));
+  if (!options.dryRun) say(header(facts, options.agents?.length !== 0));
   const chosen = await choose(options, ask, facts, agents, list, deps, say);
   if (chosen === null) return stoppedEarly();
-  // A dry run has nothing a stop could leave half done.
-  const watch = options.dryRun ? null : stopWatch();
-  try {
-    // After one unread answer no further product is planned, once its message has been said.
-    let told = false;
-    const find = (id: ProductId): ReturnType<typeof planAdd> => {
-      if (told) return { ok: false, exitCode: 1 };
-      const planned = planAdd(id, io, deps.installer);
-      told = !planned.ok && lookups.dead();
-      return planned;
-    };
-    const plan = makePlan(facts, { ...chosen, agents }, find);
-    if (plan.outOfStep.length > 0) {
-      const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
-      io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
-    }
-    for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
-    if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
-    if (watch === null) {
-      say(dryRun(facts, plan, deps));
-      for (const id of agents) if (facts.states[id]?.marketplace === "unreadable" && wantedPlugins(chosen, id).length > 0) say(texts.marketplacesUnread(id));
-      return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
-    }
 
-    const installed = await installProducts(facts, plan, chosen, deps, io, ask, watch.stopped);
-    if (installed === null) return STOPPED;
-    const { done, without } = installed;
-    const agentRun = await installPlugins(facts, plan, agents, without, chosen, deps, say, watch.stopped);
-    if (agentRun.stopped !== null) {
-      say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], agentRun.stopped.underWay));
-      return STOPPED;
-    }
-    say(lastScreen(options, facts, agents, chosen, done, agentRun.outcomes, agentRun.marketplaces, list));
-    return chosen.missing.length === 0 && agentRun.marketplaces.unread.size === 0 ? exitCodes.success : exitCodes.validationOrDrift;
-  } finally {
-    watch?.end();
+  // After one unread answer no further product is planned, once its message has been said.
+  let told = false;
+  const find = (id: ProductId): ReturnType<typeof planAdd> => {
+    if (told) return { ok: false, exitCode: 1 };
+    const planned = planAdd(id, io, deps.installer);
+    told = !planned.ok && lookups.dead();
+    return planned;
+  };
+  const plan = makePlan(facts, { ...chosen, agents }, find);
+  if (plan.outOfStep.length > 0) {
+    const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
+    io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
   }
+  for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
+  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
+  if (await stopped()) return stoppedEarly();
+  if (options.dryRun) {
+    say(dryRun(facts, plan, deps));
+    if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
+    for (const id of agents) {
+      const state = facts.states[id];
+      const unmet = wantedPlugins(chosen, id).some((name) => !state?.plugins.includes(name));
+      if (state?.marketplace === "unreadable" && unmet) say(texts.marketplacesUnread(id));
+      if (state?.marketplace === "elsewhere") say(texts.pointsElsewhere(id, unmet));
+    }
+    return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+  }
+
+  const installed = await installProducts(facts, plan, chosen, deps, io, ask, stopped);
+  if (installed === null) return STOPPED;
+  const { done, without, olderBun } = installed;
+  const agentRun = await installPlugins(facts, plan, agents, without, chosen, deps, say, stopped);
+  if (agentRun.stopped !== null) {
+    say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], agentRun.stopped.underWay));
+    return STOPPED;
+  }
+  say(lastScreen(options, facts, agents, chosen, done, olderBun, agentRun.outcomes, agentRun.marketplaces, list));
+  const all = chosen.missing.length === 0 && agentRun.marketplaces.unmet.size === 0 && olderBun === null;
+  return all ? exitCodes.success : exitCodes.validationOrDrift;
 }
 
 /**
@@ -197,7 +227,7 @@ async function installProducts(
   io: SetupIo,
   ask: boolean,
   stopped: () => Promise<boolean>,
-): Promise<{ readonly done: string[]; readonly without: ReadonlySet<string> } | null> {
+): Promise<{ readonly done: string[]; readonly without: ReadonlySet<string>; readonly olderBun: string | null } | null> {
   const say = (text: string): void => void io.stdout.write(text);
   const manager = facts.manager.usable ? facts.manager.name : null;
   const npm = texts.npmCommand(facts.system.platform);
@@ -206,7 +236,7 @@ async function installProducts(
     if (step.kind === "agent" || manager === null) return [];
     const tool = step.kind === "bun" ? "npm" : manager;
     const start = deps.prepareInstall(tool, step.args, {
-      onFirstPress: () => say(`\n${texts.waitingFor(tool)}`),
+      onFirstPress: () => say(`\n${texts.waitingFor(tool, facts.system.platform)}`),
       onStillWorking: () => say(texts.STILL_DOWNLOADING),
     });
     return [{ step, tool, start, repair: `${tool === "npm" ? npm : tool} ${step.args.join(" ")}` }];
@@ -217,6 +247,8 @@ async function installProducts(
   /** Plugins of products that did not install. */
   const without = new Set<string>();
   let bunMissing = false;
+  /** What to say where the Bun just installed is not the one PATH finds. */
+  let olderBun: string | null = null;
   const sofar = (): string[] => [`Opum Core ${facts.coreVersion}`, ...done];
   for (const { step, tool, start, repair } of installs) {
     const name = step.kind === "bun" ? "Bun" : `Opum ${texts.PRODUCT_NAMES[step.id]}`;
@@ -234,17 +266,18 @@ async function installProducts(
     const result = await start();
     if (result.outcome === "stopped") {
       // However it ended: a second Ctrl-C can reach npm itself, so look what is there.
-      const there = whatIsThere(deps, step, tool);
+      const there = whatIsThere(deps, facts, step, tool);
       if (there === "broken") say(`\n${texts.stoppedBroken(sofar(), name, repair)}`);
       else {
         if (there === "installed") done.push(short);
-        say(`\n${texts.stoppedWhileInstalling(sofar(), there === "installed" ? null : name)}`);
+        say(`\n${texts.stoppedWhileInstalling(sofar(), there === "not-installed" ? name : null)}`);
       }
       return null;
     }
     if (result.outcome === "done") {
       say(step.kind === "product" ? `${step.version}\n` : texts.DONE_STEP);
       done.push(short);
+      if (step.kind === "bun") olderBun = olderBunThan(deps);
     } else {
       say("\n");
       io.stderr.write(`${result.stdout}${result.stderr}${result.error === undefined ? "" : `${result.error}\n`}`);
@@ -258,17 +291,39 @@ async function installProducts(
     say(texts.stoppedWhileInstalling(sofar(), null));
     return null;
   }
-  return { done, without };
+  // Said only where Tracker did get installed.
+  return { done, without, olderBun: done.includes(texts.PRODUCT_NAMES.tracker) ? olderBun : null };
 }
 
-/** After a stop: is the product in, still usable without it, or left incomplete? */
-function whatIsThere(deps: SetupDeps, step: Exclude<Step, AgentStep>, tool: "npm" | "bun"): "installed" | "not-installed" | "broken" {
-  // A Bun that starts is not broken, wherever it came from.
-  if (step.kind === "bun") return deps.probe.version("bun") === null ? "broken" : "not-installed";
+/** After Bun was installed: the remark for an older Bun that PATH still finds first, or null. */
+function olderBunThan(deps: SetupDeps): string | null {
+  const found = deps.probe.version("bun");
+  if (found === null || bunSuffices(found)) return null;
+  return texts.olderBunFirst(deps.installer.installedVersion("npm", "bun") ?? "", found, deps.probe.where("bun") ?? "");
+}
+
+/**
+ * After a stop: is the product in, still usable without it, left incomplete, or,
+ * as after a first install that was rolled back, not there at all?
+ */
+function whatIsThere(
+  deps: SetupDeps,
+  facts: Facts,
+  step: Exclude<Step, AgentStep>,
+  tool: "npm" | "bun",
+): "installed" | "not-installed" | "broken" | "nothing" {
   const root = deps.installer.globalRoot(tool);
-  const version = root === null ? null : deps.probe.wholeVersion(tool, root, packageName(step.id));
-  if (version === null) return "broken";
-  return version === step.version ? "installed" : "not-installed";
+  const name = step.kind === "bun" ? "bun" : packageName(step.id);
+  const absent = root !== null && !deps.probe.present(root, name);
+  // A Bun that starts is not broken, wherever it came from.
+  if (step.kind === "bun") {
+    if (deps.probe.version("bun") !== null) return "not-installed";
+    return facts.bunVersion === null && absent ? "nothing" : "broken";
+  }
+  const version = root === null ? null : deps.probe.wholeVersion(tool, root, name);
+  if (version !== null) return version === step.version ? "installed" : "not-installed";
+  const before = facts.products.find((product) => product.id === step.id)?.kind;
+  return before === "missing" && absent ? "nothing" : "broken";
 }
 
 /** The plugins the choices call for in one agent. */
@@ -291,7 +346,7 @@ async function installPlugins(
   signalled: () => Promise<boolean>,
 ): Promise<{ readonly stopped: Halt | null; readonly outcomes: ReadonlyMap<AgentId, readonly string[]>; readonly marketplaces: Marketplaces }> {
   const outcomes = new Map<AgentId, string[]>();
-  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set() };
+  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), unmet: new Set() };
   let stopped: Halt | null = null;
   await Promise.all(
     agents.map(async (id) => {
@@ -304,7 +359,16 @@ async function installPlugins(
       if (!steps.some((step) => step.action.kind === "plugin")) return;
       /** The refresh or the add didn't work; a plugin may still install from an old copy. */
       let unrefreshed = false;
-      for (const { action } of steps) {
+      /** The command that adds the marketplace, where that failed: it comes before the others. */
+      let addFirst = "";
+      /** Without a command: it would install from the other source. */
+      const pointsAway = (plugins: readonly AgentStep[]): void => {
+        marketplaces.elsewhere.add(id);
+        marketplaces.unmet.add(id);
+        for (const { action } of plugins)
+          if (action.kind === "plugin") chosen.missing.push(texts.notInstalled(texts.pluginIn(action.name, id), texts.marketplaceElsewhere));
+      };
+      for (const [at, { action }] of steps.entries()) {
         const label = action.kind === "plugin" ? action.name : "marketplace";
         if (await signalled()) stopped ??= { underWay: null };
         if (stopped !== null) return;
@@ -319,12 +383,14 @@ async function installPlugins(
         // Said once for the agent, and nothing more is tried in it.
         if (result.kind === "unreadable") {
           marketplaces.unread.add(id);
+          marketplaces.unmet.add(id);
           return;
         }
-        if (result.kind === "elsewhere") marketplaces.elsewhere.add(id);
+        if (result.kind === "elsewhere") return pointsAway(steps.slice(at));
         if (action.kind === "marketplace") {
           if (result.kind === "done" && result.alsoUpdated) marketplaces.updated.add(id);
           unrefreshed = result.kind === "failed" || result.kind === "timed-out";
+          if (unrefreshed && !refresh) addFirst = `${again}\n    `;
           continue;
         }
         if (result.kind === "done") {
@@ -333,24 +399,21 @@ async function installPlugins(
           if (unrefreshed) marketplaces.stale.add(id);
           continue;
         }
-        const why =
-          result.kind === "timed-out"
-            ? texts.noAnswer(PLUGIN_MINUTES, result.tries)
-            : result.kind === "failed"
-              ? texts.agentFailed(id, result.tries)
-              : texts.marketplaceElsewhere;
-        chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, again));
+        const why = result.kind === "timed-out" ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries);
+        chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, `${addFirst}${again}`));
       }
     }),
   );
-  // The plan has no steps for these: what was chosen for them is named here.
+  // The plan has no steps for these agents.
   for (const id of stopped === null ? agents : []) {
     const state = facts.states[id] ?? null;
-    if (state?.marketplace === "unreadable" && wantedPlugins(chosen, id, without).length > 0) marketplaces.unread.add(id);
-    if (state?.marketplace !== "elsewhere") continue;
-    marketplaces.elsewhere.add(id);
-    for (const name of wantedPlugins(chosen, id, without).filter((plugin) => !state.plugins.includes(plugin)))
-      chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere, deps.agents.command(id, { kind: "plugin", name })));
+    if (state?.marketplace !== "elsewhere" && state?.marketplace !== "unreadable") continue;
+    const absent = wantedPlugins(chosen, id, without).filter((name) => !state.plugins.includes(name));
+    if (state.marketplace === "elsewhere") {
+      marketplaces.elsewhere.add(id);
+      for (const name of absent) chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere));
+    } else if (absent.length > 0) marketplaces.unread.add(id);
+    if (absent.length > 0) marketplaces.unmet.add(id);
   }
   return { stopped, outcomes, marketplaces };
 }
@@ -369,11 +432,12 @@ function wrongSkill(options: SetupOptions, list: List | null, agents: readonly A
   return null;
 }
 
-function header(facts: Facts): string {
+function header(facts: Facts, looked: boolean): string {
   const { system, manager } = facts;
   return (
     texts.checked(system.os, system.arch, system.nodeVersion, manager.name, manager.version, facts.gitVersion) +
-    texts.found(facts.agents) +
+    // With --no-agents nothing was looked for.
+    (looked ? texts.found(facts.agents) : "") +
     texts.core(facts.coreVersion)
   );
 }
@@ -408,7 +472,8 @@ async function choose(
     }
 
     const tracker = facts.products.find((product) => product.id === "tracker");
-    if (chosen.products.includes("tracker") && tracker?.kind === "missing" && !bunSuffices(facts.bunVersion)) {
+    const wantsTracker = tracker?.kind === "missing" || tracker?.kind === "broken";
+    if (chosen.products.includes("tracker") && wantsTracker && !bunSuffices(facts.bunVersion)) {
       // Setup installs Bun only with a manager it can use.
       const noNpm = facts.manager.usable && facts.manager.name === "bun" && !deps.probe.onPath("npm");
       const asked = facts.manager.usable && !noNpm ? questions : null;
@@ -436,7 +501,7 @@ async function choose(
         chosen.skills.push(...(named === "all" ? usable : usable.filter((skill) => named.includes(skill.name))));
         // With no coding agent a skill that was named has nowhere to go.
         for (const skill of agents.length === 0 && named !== "all" ? list.skills.filter((one) => named.includes(one.name)) : [])
-          chosen.missing.push(texts.notInstalled(skill.name, texts.worksOnlyIn(skill.agents), `opum setup --skills ${skill.name}`));
+          chosen.missing.push(texts.notInstalled(skill.name, texts.noAgentForIt, `opum setup --skills ${skill.name}`));
       } else {
         // Without the list only the names given can be reported; without an agent, `all` is nothing.
         const names = Array.isArray(options.skills) ? options.skills.map(texts.cleaned) : list === null ? [] : ["all"];
@@ -561,11 +626,16 @@ function lastScreen(
   agents: readonly AgentId[],
   chosen: Selection,
   done: readonly string[],
+  olderBun: string | null,
   outcomes: ReadonlyMap<AgentId, readonly string[]>,
   marketplaces: Marketplaces,
   list: List | null,
 ): string {
-  const failed = chosen.missing.length > 0 || marketplaces.unread.size > 0;
+  const failed = chosen.missing.length > 0 || marketplaces.unmet.size > 0;
+  /** Chosen and there now: only these have panes and a next step. */
+  const present = chosen.products.filter(
+    (id) => done.includes(texts.PRODUCT_NAMES[id]) || facts.products.some((state) => state.id === id && state.kind !== "missing" && state.kind !== "broken"),
+  );
   const skillNames = chosen.skills.map((skill) => skill.name);
   const skills = agents.flatMap((id) => {
     const got = (outcomes.get(id) ?? []).filter((name) => skillNames.includes(name));
@@ -577,17 +647,18 @@ function lastScreen(
   const restarted = agents.filter((id) => outcomes.has(id) || marketplaces.updated.has(id));
   const changed = items.length > 0 || restarted.length > 0;
   let text = "";
-  if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + (chosen.missing.length > 0 ? texts.NOT_INSTALLED + chosen.missing.join("") : "");
+  // The remark about Bun stands right below the line that says Tracker is installed.
+  const bun = olderBun ?? "";
+  if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + bun + (chosen.missing.length > 0 ? texts.NOT_INSTALLED + chosen.missing.join("") : "");
   else if (!changed) text += texts.NOTHING_TO_CHANGE;
   else {
-    text += texts.DONE + (items.length > 0 ? texts.installed(items) : "");
-    const paned = chosen.products.filter((id) => PRODUCT_PLUGINS[id] !== undefined);
+    text += texts.DONE + (items.length > 0 ? texts.installed(items) : "") + bun;
+    const paned = present.filter((id) => PRODUCT_PLUGINS[id] !== undefined);
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
   for (const id of agents) {
     if (marketplaces.unread.has(id)) text += texts.marketplacesUnread(id);
-    const wanted = wantedPlugins(chosen, id).some((name) => !facts.states[id]?.plugins.includes(name));
-    if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id, wanted);
+    if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id, marketplaces.unmet.has(id));
     if (marketplaces.stale.has(id)) text += texts.refreshFailed(id, outcomes.get(id) ?? []);
     if (marketplaces.updated.has(id)) text += texts.alsoUpdated(id);
   }
@@ -599,7 +670,7 @@ function lastScreen(
   if (facts.earlier.length > 0) text += texts.earlierCommands(facts.earlier, facts.system.platform);
   if (facts.pathFolder !== null) text += texts.notOnPath(facts.pathFolder, facts.system.platform);
   text += texts.OTHER_AGENTS;
-  if (changed) text += texts.next(chosen.products);
+  if (changed) text += texts.next(present);
   return text;
 }
 

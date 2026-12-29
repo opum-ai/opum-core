@@ -32,6 +32,8 @@ const deps = {
     inProject: () => false,
     coreVersion: () => "1.0.2",
     wholeVersion: () => null,
+    present: () => false,
+    where: () => null,
   },
   agents: {},
   prepareInstall: (manager, args, watch) => () => {
