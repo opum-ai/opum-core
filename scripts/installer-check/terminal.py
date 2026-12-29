@@ -45,6 +45,17 @@ def give_up(why):
     sys.exit(99)
 
 
+# Ended from outside (the check's own handlers for INT, TERM and HUP): end the
+# child too, as a whole, so nothing of the run stays behind.
+def end_all(signum, _frame):
+    os.killpg(pid, signal.SIGKILL)
+    sys.exit(128 + signum)
+
+
+for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(name, end_all)
+
+
 for text, typed, pause in steps:
     last = time.time() + 600
     while text.encode() not in shown[seen:]:

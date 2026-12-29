@@ -1,0 +1,84 @@
+// The pure rules of the installer check, kept here so they can be tested with
+// made-up outputs of Claude Code and Codex. Nothing here reads or starts
+// anything; run.mjs reports with them.
+//
+// `plugin list --json` answers an object whose `installed` array holds one
+// entry per installed plugin. Claude Code names the plugin in `id`, Codex in
+// `pluginId`; src/setup/agents.ts (function `installed`) shows both shapes.
+
+/**
+ * The state of one plugin in a `plugin list --json` answer: "installed" only
+ * for an entry with the right id, not in a project's or local scope, and not
+ * disabled. An answer that can't be read (empty, or not JSON, or no `installed`
+ * array) never answers "installed".
+ */
+export function pluginState(agent, output, plugin) {
+  if (typeof output !== "string" || output.trim() === "") return "unreadable";
+  let answer;
+  try {
+    answer = JSON.parse(output);
+  } catch {
+    return "unreadable";
+  }
+  const list =
+    Array.isArray(answer) ? answer : answer !== null && typeof answer === "object" ? answer["installed"] : null;
+  if (!Array.isArray(list)) return "unreadable";
+  const entry = list.find((one) => {
+    if (one === null || typeof one !== "object") return false;
+    const id = agent === "claude" ? one["id"] : one["pluginId"];
+    return id === `${plugin}@opum`;
+  });
+  if (entry === undefined) return "not installed";
+  // A plugin of one project is not installed for the user.
+  if (entry["scope"] === "project" || entry["scope"] === "local") return "not installed";
+  return entry["enabled"] === false ? "disabled" : "installed";
+}
+
+/** The version `opum --version` must print: the expected one as its first line. */
+export function coreVersionAgrees(expected, printed) {
+  if (typeof printed !== "string") return false;
+  const first = printed.trim().split(/\r?\n/)[0] ?? "";
+  return first.trim() === expected;
+}
+
+/** The version `opum <id> --version` must print: the published one, never an empty answer. */
+export function productVersionAgrees(expected, printed) {
+  return typeof printed === "string" && printed.trim() !== "" && printed.includes(expected);
+}
+
+/**
+ * The checks one scenario must run, counted from its shape: how many times
+ * `same`, `holds` and `report` are called when every step runs to its end. It
+ * depends on the number of shells, products and agents, so a scenario that
+ * silently skips checks fails the comparison at its end.
+ */
+export function expectedChecks(name, { shells, products }) {
+  const listedPerAgent = 1 + 2 * products; // exit code, and per product: its state and its files
+  const works = 2 + 2 * products; // per command: exit code and the printed version
+  const doneWords = 3 + products; // "Done.", each product named, and no failure words
+  switch (name) {
+    case "yes": // every shell, and the second run
+      return shells * (1 + doneWords + works + 2 * listedPerAgent) + (1 + doneWords + 2 + 1 + 1);
+    case "agents": // three worlds: claude, codex, none
+      return 3 * (1 + doneWords + works) + 2 * listedPerAgent;
+    case "stalled":
+      return 4;
+    case "update": // old products (13), and Core replaced / products kept (17)
+      return 13 + 17;
+    case "typed": // the fixed questions and answers, and both stops
+      return 15 + products;
+    case "tracker":
+      return 9;
+    case "broken":
+      return 12;
+    case "site":
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+/** Whether a scenario ran exactly its expected number of checks. */
+export function ranAsExpected(ran, expected) {
+  return ran === expected;
+}

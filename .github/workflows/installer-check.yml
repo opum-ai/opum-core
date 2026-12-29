@@ -39,7 +39,12 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      # The oldest Node.js we promise, on every system.
+        with:
+          # Nothing here needs the token; the newest packages of other vendors
+          # run on the machine after this step.
+          persist-credentials: false
+      # Node 22, the oldest major version we promise: its newest 22.x, on every
+      # system. Node 24 is not covered by this workflow.
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
@@ -50,7 +55,7 @@ jobs:
       - name: pack this commit
         if: env.SOURCE == 'pack'
         run: |
-          bun install --frozen-lockfile
+          bun install --frozen-lockfile --ignore-scripts
           bun run build
           # The scripts take 1.0.3 and later only.
           node -e 'const v=require("./package.json").version.split(".").map(Number); process.exit(v[0]>1||v[1]>0||v[2]>=3?0:1)' ||
@@ -132,6 +137,10 @@ jobs:
           echo "minVersions.claude: ${found:-not there}"
           if [ -z "$found" ]; then
             echo "::warning::installer.json names no oldest Claude Code; that install is skipped"
+            if [ "$SOURCE" = npm ]; then
+              echo "::error::installer.json names no oldest Claude Code; after publishing it must, so source npm is red"
+              exit 1
+            fi
           fi
           echo "version=$found" >> "$GITHUB_OUTPUT"
 

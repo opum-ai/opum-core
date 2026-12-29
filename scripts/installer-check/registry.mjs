@@ -7,7 +7,7 @@
 // Prints its address. GET /__stall?<part> then holds every request whose path
 // contains <part>, without an answer, until GET /__stall.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,8 +27,15 @@ export function serve({ repo, core, manifest }) {
     }
     if (stalled && path.includes(stalled)) return; // never answered
     if (path === "/install.sh" || path === "/install.ps1") {
+      const file = join(repo, "install", path.slice(1));
+      // A script that isn't there yet (install.ps1 before it lands) is a 404,
+      // not an unhandled error.
+      if (!existsSync(file)) {
+        response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        return void response.end(`not here: ${path}`);
+      }
       response.setHeader("Content-Type", "text/plain; charset=utf-8");
-      return void response.end(readFileSync(join(repo, "install", path.slice(1))));
+      return void response.end(readFileSync(file));
     }
     if (tarball && path === "/__core.tgz") return void response.end(tarball);
     if (tarball && path.startsWith(`/${NAME}`) && !path.includes("/-/")) {
