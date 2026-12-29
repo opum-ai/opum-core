@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
 import { main } from "../src/cli.js";
+import { addModule, listInstalled, realInstallerDeps } from "../src/installer/install.js";
+import { detectManager } from "../src/installer/package-manager.js";
 import {
   findExecutable,
   LaunchRefusedError,
@@ -646,6 +648,39 @@ test("npm from the global folder is refused when that folder is in the project",
   const { shim } = npmInstallation(join(project, "prefix"), "prefix script");
   const env = { ...WIN, startFolder: project, home: fixtureDir() };
   expect(() => planLaunch(shim, SAFE, env)).toThrow("doesn't start programs from there");
+
+  // `opum add`, `update` and `list` say the same, with what to do next.
+  const found = detectManager({
+    ...env,
+    packageRoot: fixtureDir(),
+    path: dirname(shim),
+    pathExt: ".cmd",
+  });
+  const advice = "doesn't start programs from there; run the command from another folder, for example your home folder";
+  expect(found).toMatchObject({ ok: false, kind: "unreadable" });
+  let said = "";
+  const io = { stdout: { write: () => {} }, stderr: { write: (chunk: string) => void (said += chunk) } };
+  const deps = { ...realInstallerDeps({ packageRoot: project }), detect: () => found };
+  expect(addModule("context", io, deps)).toBe(6);
+  expect(said).toStartWith("opum: cannot start ");
+  expect(said).toEndWith(`${advice}. Nothing was changed.\n`);
+  said = "";
+  listInstalled(io, deps);
+  expect(said).toContain(advice);
+});
+
+test("started in the home folder, the npm of AppData\\Roaming\\npm below it runs", () => {
+  const home = fixtureDir();
+  const prefix = join(home, "AppData", "Roaming", "npm");
+  writeFileSync(
+    writeEntry(prefix, "node_modules/npm/bin/npm-cli.js"),
+    'process.stdout.write("global npm " + process.argv.slice(2).join(" "));\n',
+  );
+  const { shim } = npmInstallation(prefix, "prefix script");
+  const env = { ...WIN, startFolder: home, home };
+  const plan = planLaunch(shim, ["root", "-g"], env);
+  const result = startProgram(plan.file, plan.argv, { cwd: home }, env);
+  expect(result.stdout).toBe("global npm root -g");
 });
 
 /** The file cmd-shim writes for a program it starts itself. */

@@ -271,6 +271,10 @@ const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
 /** The only arguments that may reach cmd.exe: none of them means anything to it. */
 const CMD_SAFE_ARGUMENT = /^[A-Za-z0-9@._\/:=+-]+$/;
 
+/** What to do when the folder Core was started in is what stops a start. */
+export const RUN_ELSEWHERE =
+  "run the command from another folder, for example your home folder";
+
 /** Thrown by {@link planLaunch} when it starts nothing. */
 export class LaunchRefusedError extends Error {
   constructor(commandPath: string, reason?: string) {
@@ -394,7 +398,7 @@ function globalNpmEntry(shimPath: string, bundled: string, env: LaunchEnv): stri
   if (!mayStartFile(entry, namedFiles, env))
     throw new LaunchRefusedError(
       shimPath,
-      `it would run ${entry}, and Opum doesn't start programs from there`,
+      `it would run ${entry}, and Opum doesn't start programs from there; ${RUN_ELSEWHERE}`,
     );
   return entry;
 }

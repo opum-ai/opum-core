@@ -17,6 +17,7 @@ import {
   LaunchRefusedError,
   planLaunch,
   refusedCommand,
+  RUN_ELSEWHERE,
   type LaunchEnv,
   type LaunchPlan,
 } from "../launcher/presence.js";
@@ -394,6 +395,12 @@ export function detectManager(env: ManagerEnv): ManagerDetection {
     return { ok: false, kind: "unreadable", detail };
   }
   const npmResult = npmQuery.result;
+  // A refusal that says what to do is passed on as it is.
+  const refusal = firstNonEmptyLine(npmResult?.stderr ?? "");
+  if (refusal.includes(RUN_ELSEWHERE)) {
+    const detail = refusal.slice("opum: ".length, refusal.indexOf(RUN_ELSEWHERE));
+    return { ok: false, kind: "unreadable", detail: detail + RUN_ELSEWHERE };
+  }
   if (npmResult === null || npmResult.status !== 0) {
     const exit =
       npmResult === null || npmResult.status === null

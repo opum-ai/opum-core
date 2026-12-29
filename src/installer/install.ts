@@ -21,6 +21,7 @@ import {
   findExecutable,
   findModuleCommand,
   listOpumCommandsOnPath,
+  RUN_ELSEWHERE,
   type DetectedCommand,
   type ResolvedCommand,
 } from "../launcher/presence.js";
@@ -380,6 +381,9 @@ function managerRefusalText(
 ): string {
   if (refusal.kind === "other") {
     return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g @opum-ai/core\n`;
+  }
+  if (refusal.kind === "unreadable" && refusal.detail.endsWith(RUN_ELSEWHERE)) {
+    return `opum: ${refusal.detail}. Nothing was changed.\n`;
   }
   if (refusal.kind === "unreadable") {
     return `opum: this opum could not tell which package manager installed it: ${refusal.detail}. Nothing was changed. Repair npm or PATH and try again.\n`;
