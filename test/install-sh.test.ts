@@ -1082,7 +1082,7 @@ esac`,
     const m = machine({ stubs: (fx) => ({ npm: `[ "$1" != view ] || /bin/rm -rf "${fx}"/opum.*\n${npmStub(fx, join(fx, "npm-global"))}` }) });
     const run = await install(m, ["--yes"], shell);
     expect(run.code).toBe(1);
-    expect(run.err).toContain("npm could not install Opum Core.");
+    expect(run.err).toBe("npm could not install Opum Core.\nTo try again, run the same command.\n\nNothing was changed.\n");
     expect(installs(m)).toEqual([]);
   });
 
@@ -1197,7 +1197,7 @@ esac`;
     const closed = async (options: Machine, expected: string) => {
       const m = machine(options);
       const run = await onTerminal(m, shell, [`${expected}=@close`]);
-      expect(run.out).toContain("left: [] after");
+      expect(run.out).toMatch(/left: \[\] after [0-4]\./);
     };
     test.each(["view", "install"])("while npm does %s", async (at) => {
       await closed({ stubs: (fx) => ({ npm: npm(fx, at) }) }, "waiting");
@@ -1210,7 +1210,7 @@ esac`;
       core(m, "1.0.3");
       program(join(m.fx, "npm-global/bin/opum"), 'echo "waiting=" >/dev/tty; exec /bin/sleep 30');
       const run = await onTerminal(m, shell, ["waiting=@close"]);
-      expect(run.out).toContain("left: [] after");
+      expect(run.out).toMatch(/left: \[\] after [0-4]\./);
     });
     test("at a question of setup", async () => {
       await closed({ env: () => ({ STUB_ASK: "1" }) }, "first? ");
@@ -1253,7 +1253,7 @@ describe("the text of install.sh", () => {
     const forbidden = /(^|[\s;&|("'])(sudo|su|doas|rm|rmdir|unlink|curl|wget)([\s;&|)"']|$)|\.(bashrc|zshrc|zshenv|profile|bash_profile)\b|>>/;
     // The system's own package command for Git and Node.js is a string for a text, not a command.
     // The only removals: the script's own temporary folders, file by file.
-    const own = ['rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"', 'rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"'];
+    const own = ['rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null', 'rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null'];
     expect(code.map((line) => line.trim()).filter((line) => own.includes(line))).toHaveLength(3);
     const commands = code.filter((line) => !own.includes(line.trim())).map((line) => line.replace(/opum_command='sudo (apt|dnf|pacman|zypper) [A-Za-z -]+'/, ""));
     expect(commands.filter((line) => forbidden.test(line))).toEqual([]);

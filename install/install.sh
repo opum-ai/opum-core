@@ -247,6 +247,7 @@ opum_install() {
   }
   # The lines of a file, by the shell alone.
   opum_read() {
+    if [ ! -f "$1" ]; then return; fi
     opum_lines=0
     while [ "$opum_lines" -lt 200 ] && { IFS= read -r opum_line || [ -n "$opum_line" ]; }; do
       printf '%s\n' "$opum_line"
@@ -260,7 +261,7 @@ opum_install() {
     if [ ! -x "$1" ]; then return; fi
     opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || return
     if opum_within 15 / "$1" --version; then opum_answer=$(opum_read "$opum_dir/answer"); fi
-    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"
+    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null
     opum_full_version "$opum_answer" || opum_answer=''
   }
   # Sets opum_help to what `setup --help` of the command $1 says. False when it gave no
@@ -271,7 +272,7 @@ opum_install() {
     opum_within 15 / "$1" setup --help
     opum_code=$?
     opum_help=$(opum_read "$opum_dir/answer")
-    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"
+    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null
     [ "$opum_code" -le 128 ]
   }
   # The command that installs Core again with the tool that owns it.
@@ -314,9 +315,11 @@ opum_install() {
       opum_view
       opum_code=$?
     fi
+    # The folder can be cleared away while the question runs.
+    [ -f "$opum_dir/answer" ] || opum_stop text_failed_silently "$opum_name"
     opum_want=$(opum_read "$opum_dir/answer")
     opum_errors=$(opum_read "$opum_dir/errors")
-    rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"
+    rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null
     if [ -n "$opum_errors" ]; then opum_say "$opum_errors" >&2; fi
     if [ "$opum_code" -ne 0 ]; then
       if [ -n "$opum_errors" ]; then opum_stop text_failed "$opum_name"; fi
