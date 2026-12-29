@@ -206,7 +206,34 @@ opum_install() {
     text_unusable "$opum_name" "$(cd / && opum_answer=$1 "$opum_node" -e 'process.stdout.write(process.env.opum_answer.replace(/[\u0000-\u001f\u007f-\u009f]/g,"").slice(0,80))')" >&2
     exit 1
   }
-  # One question for the newest version; what it answers and says goes to files.
+  # Runs a command in the folder $2 with no input, so that it can't read the rest of a piped
+  # script; what it says goes to the files answer and errors in $opum_dir. A second process
+  # ends it after $1 seconds, since not every system has `timeout`. That process looks once
+  # a second and leaves as soon as the command is gone, so no long sleep stays behind.
+  opum_within() {
+    opum_seconds=$1
+    opum_folder=$2
+    shift 2
+    (cd "$opum_folder" && exec "$@" </dev/null >"$opum_dir/answer" 2>"$opum_dir/errors") &
+    opum_pid=$!
+    (
+      opum_waited=0
+      while [ "$opum_waited" -lt "$opum_seconds" ] && kill -0 "$opum_pid"; do
+        sleep 1
+        opum_waited=$((opum_waited + 1))
+      done
+      if [ "$opum_waited" -ge "$opum_seconds" ]; then
+        # Held still first, so that what it started, such as Node.js behind a launcher,
+        # can still be found and ended with it.
+        kill -STOP "$opum_pid"
+        if command -v pkill; then pkill -9 -P "$opum_pid"; fi
+        kill -9 "$opum_pid"
+      fi
+    ) </dev/null >/dev/null 2>&1 &
+    # (Without the redirection, bash says on the screen that the ended process was ended.)
+    wait "$opum_pid" 2>/dev/null
+  }
+  # One question for the newest version.
   opum_view() {
     if [ "$opum_tool" = npm ]; then
       # One quick retry, about 15 seconds in all.
@@ -215,39 +242,52 @@ opum_install() {
       return
     fi
     # Bun asks a registry only from a folder with a package.json, and has no option for a
-    # time limit, so a second process ends it.
-    (cd "$opum_dir" && exec "$opum_bin" pm view @opum-ai/core version </dev/null >answer 2>errors) &
-    opum_pid=$!
-    (sleep 14 && kill "$opum_pid") </dev/null >/dev/null 2>&1 &
-    opum_timer=$!
-    # (Without the redirection, bash says on the screen that the ended process was ended.)
-    wait "$opum_pid" 2>/dev/null
-    opum_code=$?
-    kill "$opum_timer" 2>/dev/null
-    wait "$opum_timer" 2>/dev/null
-    return "$opum_code"
+    # time limit.
+    opum_within 14 "$opum_dir" "$opum_bin" pm view @opum-ai/core version
   }
   # The lines of a file, by the shell alone.
   opum_read() {
-    while IFS= read -r opum_line || [ -n "$opum_line" ]; do printf '%s\n' "$opum_line"; done <"$1"
+    opum_lines=0
+    while [ "$opum_lines" -lt 200 ] && { IFS= read -r opum_line || [ -n "$opum_line" ]; }; do
+      printf '%s\n' "$opum_line"
+      opum_lines=$((opum_lines + 1))
+    done <"$1"
   }
   # Sets opum_answer to the version the command $1 answers, or to nothing: no such command,
-  # a failure, no answer within 15 seconds or no version. The command gets no input, so
-  # that it can't read the rest of a piped script. A second process is the time limit,
-  # since not every system has `timeout`.
+  # a failure, no answer within 15 seconds or no version.
   opum_ask_version() {
     opum_answer=''
     if [ ! -x "$1" ]; then return; fi
     opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || return
-    (cd / && exec "$1" --version </dev/null >"$opum_dir/answer" 2>/dev/null) &
-    opum_pid=$!
-    (sleep 15 && kill -9 "$opum_pid") </dev/null >/dev/null 2>&1 &
-    opum_timer=$!
-    if wait "$opum_pid" 2>/dev/null; then opum_answer=$(opum_read "$opum_dir/answer"); fi
-    kill "$opum_timer" 2>/dev/null
-    wait "$opum_timer" 2>/dev/null
-    rm -f "$opum_dir/answer" && rmdir "$opum_dir"
+    if opum_within 15 / "$1" --version; then opum_answer=$(opum_read "$opum_dir/answer"); fi
+    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"
     opum_full_version "$opum_answer" || opum_answer=''
+  }
+  # Sets opum_help to what `setup --help` of the command $1 says. False when it gave no
+  # answer within 15 seconds; a command without setup answers, with an error.
+  opum_ask_help() {
+    opum_help=''
+    opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || return 1
+    opum_within 15 / "$1" setup --help
+    opum_code=$?
+    opum_help=$(opum_read "$opum_dir/answer")
+    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir"
+    [ "$opum_code" -le 128 ]
+  }
+  # The command that installs Core again with the tool that owns it.
+  opum_owner_command() {
+    case $opum_owner in
+      pnpm) opum_command="pnpm add -g @opum-ai/core@$opum_want" ;;
+      yarn) opum_command="yarn global add @opum-ai/core@$opum_want" ;;
+      volta) opum_command="volta install @opum-ai/core@$opum_want" ;;
+      bun) opum_command="bun add -g --force @opum-ai/core@$opum_want" ;;
+    esac
+  }
+  # Ends the run for another tool's opum that doesn't answer.
+  opum_silent_owner() {
+    opum_lookup
+    opum_owner_command
+    opum_stop text_no_answer "$opum_other" "$opum_command"
   }
   # Sets opum_command_file to the opum of npm's or Bun's global folder.
   opum_find_command() {
@@ -368,7 +408,10 @@ opum_install() {
     opum_shown=''
     while [ -n "$opum_rest" ] && [ "${#opum_shown}" -lt 40 ]; do
       opum_char=${opum_rest%"${opum_rest#?}"}
-      opum_rest=${opum_rest#?}
+      opum_next=${opum_rest#?}
+      # Every round has to take something away.
+      [ "$opum_next" != "$opum_rest" ] || break
+      opum_rest=$opum_next
       case $opum_char in
         [[:cntrl:]]) ;;
         *) opum_shown=$opum_shown$opum_char ;;
@@ -428,7 +471,9 @@ opum_install() {
 
   # The project folder, by the rule of Core's src/launcher/start-program.ts: none in home,
   # above it or in /; else the nearest folder with .git below home, else this folder.
-  opum_start=$(pwd -P)
+  # A folder that has been deleted can give an empty, an old or a relative name.
+  opum_start=$(pwd -P 2>/dev/null)
+  { opum_absolute "$opum_start" && [ -d "$opum_start" ]; } || opum_stop text_other_folder
   opum_home=$(opum_real "${HOME:-/}")
   opum_absolute "$opum_home" || opum_stop text_bad_home "$HOME"
   opum_project=''
@@ -440,7 +485,10 @@ opum_install() {
         opum_inside "$opum_home" "$opum_up" || opum_project=$opum_up
         break
       fi
-      opum_up=${opum_up%/*}
+      case $opum_up in
+        */*) opum_up=${opum_up%/*} ;;
+        *) break ;;
+      esac
     done
   fi
 
@@ -651,8 +699,10 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
 
   if [ -n "$opum_owner" ]; then
     # Another tool's Core runs setup itself, if it has the command.
-    opum_have=$(cd / && "$opum_other" --version </dev/null)
-    opum_help=$(cd / && "$opum_other" setup --help 2>/dev/null </dev/null)
+    opum_ask_version "$opum_other"
+    opum_have=$opum_answer
+    if [ -z "$opum_have" ]; then opum_silent_owner; fi
+    opum_ask_help "$opum_other" || opum_silent_owner
     case $opum_help in
       'Usage: opum setup'*)
         opum_need_terminal
@@ -660,12 +710,8 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
         ;;
       *)
         opum_lookup
-        case $opum_owner in
-          pnpm) opum_command="pnpm add -g @opum-ai/core@$opum_want" ;;
-          yarn) opum_command="yarn global add @opum-ai/core@$opum_want" ;;
-          volta) opum_command="volta install @opum-ai/core@$opum_want" ;;
-          bun) opum_command="bun add -g @opum-ai/core@$opum_want" ;;
-        esac
+        opum_owner_command
+        if [ "$opum_owner" = bun ]; then opum_command="bun add -g @opum-ai/core@$opum_want"; fi
         opum_stop text_other_tool "$opum_owner" "$opum_have" "$opum_command"
         ;;
     esac
