@@ -40,7 +40,7 @@ function Install-Opum {
     $unattended = $redirected -or $options -contains '--yes'
 
     # Ends with a code. Never exit, which would close the window; without a
-    # person, throw, so that powershell -Command does not report success.
+    # person, throw, so that the caller sees the failure.
     function Complete-Install([int]$code) {
         $global:LASTEXITCODE = $code
         if ($code -ne 0 -and $unattended) { throw $text.NotInstalled }

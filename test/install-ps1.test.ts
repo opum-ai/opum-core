@@ -19,15 +19,16 @@ const shells = windows
   : [Bun.which("pwsh") ?? "pwsh-is-missing"];
 
 test("install.ps1 is ASCII, has no byte-order mark and no carriage return", () => {
-  const bytes = readFileSync(script);
-  expect(bytes.length).toBeGreaterThan(1000);
-  expect([...bytes].filter((b) => b > 126 || (b < 32 && b !== 10))).toEqual([]);
+  const odd = (bytes: Buffer) => [...bytes].filter((b) => b > 126 || (b < 32 && b !== 10));
+  expect(source.length).toBeGreaterThan(1000);
+  expect(odd(readFileSync(script))).toEqual([]);
+  expect(odd(Buffer.from("\ufeffa\r\n"))).toEqual([0xef, 0xbb, 0xbf, 13]);
 });
 
 test("install.ps1 asks for no elevation, changes no profile or setting, removes only its probe and calls no web address", () => {
-  expect(source).not.toMatch(/\bsudo\b|RunAs|Start-Process|\$PROFILE|SetEnvironmentVariable|\bsetx\b|Set-ExecutionPolicy|Set-ItemProperty|HKCU:|HKLM:/i);
-  expect(source).not.toMatch(/Remove-Item|\bdel\b|\brm\b|Set-Content|Add-Content|Out-File/i);
-  expect(source).not.toMatch(/Invoke-WebRequest|Invoke-RestMethod|WebClient|HttpClient/i);
+  const refused = [/\bsudo\b|RunAs|Start-Process|\$PROFILE|SetEnvironmentVariable|\bsetx\b|Set-ExecutionPolicy|Set-ItemProperty|HKCU:|HKLM:/i, /Remove-Item|\bdel\b|\brm\b|Set-Content|Add-Content|Out-File/i, /Invoke-WebRequest|Invoke-RestMethod|WebClient|HttpClient/i];
+  expect(refused.filter((rule) => rule.test(source))).toEqual([]);
+  expect(["Start-Process x -Verb RunAs", "Remove-Item x", "Invoke-WebRequest x"].map((bad, i) => refused[i]!.test(bad))).toEqual([true, true, true]);
   expect(source.match(/::Delete\([^)]*\)/g)).toEqual(["::Delete($probe)"]);
 });
 
@@ -47,7 +48,7 @@ if (tool === "node") {
   if (args[0] === "--version") out("11.0.0");
   else if (args[0] === "root") out(root);
   else if (args[0] === "pm") out(path.join(env.STUB_PREFIX, "bin"));
-  else if (args[0] === "view" || args[0] === "info") out("1.0.3");
+  else if (args[0] === "view" || args[0] === "info") out(env.STUB_LATEST || "1.0.3");
   else if (env.STUB_INSTALL_FAILS) process.exit(1);
   else {
     const core = path.join(root, "@opum-ai", "core");
@@ -114,8 +115,8 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
     writeFileSync(join(core, "package.json"), JSON.stringify({ version: installed }));
     writeFileSync(join(core, "bin", "opum.cjs"), 'require("node:fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ tool: "setup", args: process.argv.slice(2) }) + "\\n");');
   }
-  // The machine's own variables stay: with an empty LOCALAPPDATA each PowerShell process
-  // builds its module cache again. PATH and the home folder are replaced.
+  // The machine's own variables stay, as PowerShell keeps its module cache in one of
+  // their folders. PATH and the home folder are replaced.
   const system = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|opum_version|npm_config_.*|bun_install.*|stub_.*)$/i.test(key)));
   return {
     base,
@@ -179,6 +180,7 @@ const BAD_VERSION = (v: string) => `OPUM_VERSION must be a full version from 1.0
 const stops: [string, string, World, (prefix: string) => string][] = [
   ["a version that is a word", "--yes", { env: { OPUM_VERSION: "latest" } }, () => BAD_VERSION("latest")],
   ["a version below 1.0.3", "--yes", { env: { OPUM_VERSION: "1.0.2" } }, () => BAD_VERSION("1.0.2")],
+  ["a looked-up version that is no number", "--yes", { env: { STUB_LATEST: "1.0.3 other" } }, () => "npm could not install Opum Core. The message above says why.\nTo try again, run the same command."],
   ["no Node.js, with winget", "--yes", { tools: ["git", "npm", "winget"] }, () => `${NO_NODE}\nInstall it with:\n  winget install OpenJS.NodeJS.LTS\n${REOPEN}`],
   ["no Node.js, without winget", "--yes", { tools: ["git", "npm"] }, () => `${NO_NODE}\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
   ["an old Node.js", "--yes", { env: { STUB_NODE_VERSION: "20.20.2" } }, () => `Opum needs Node.js 22 or newer. This computer has 20.20.2.\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
@@ -249,11 +251,13 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:SCRIPT, [r
 $exits = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ExitStatementAst] }, $true)
 $codes = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -match 'LASTEXITCODE' }, $true)
 $local = @($codes | Where-Object { $_.Left.Extent.Text -ne '$global:LASTEXITCODE' })
-$npm = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'npm' }, $true)
+$looked = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Find-Program' }, $true) | ForEach-Object { $_.CommandElements[1].Value } | Sort-Object -Unique
 Import-Module PSScriptAnalyzer -ErrorAction Stop
-$found = @(Invoke-ScriptAnalyzer -Path $env:SCRIPT -Settings @{ IncludeDefaultRules = $true; Rules = @{ PSUseCompatibleSyntax = @{ Enable = $true; TargetVersions = @('5.1', '7.0') } } })
+$rules = @{ IncludeDefaultRules = $true; Rules = @{ PSUseCompatibleSyntax = @{ Enable = $true; TargetVersions = @('5.1', '7.0') } } }
+$found = @(Invoke-ScriptAnalyzer -Path $env:SCRIPT -Settings $rules)
+$control = @(Invoke-ScriptAnalyzer -ScriptDefinition 'Write-Host x' -Settings $rules).RuleName
 $found | ForEach-Object { Write-Output "$($_.RuleName) line $($_.Line)" }
-Write-Output "@@ exit=$(@($exits).Count) codes=$(@($codes).Count) local=$($local.Count) npm=$(@($npm).Count) analyzer=$($found.Count)"
+Write-Output "@@ exit=$(@($exits).Count) codes=$(@($codes).Count) local=$($local.Count) analyzer=$($found.Count) control=$control looked=$($looked -join ',')"
 `;
 
 describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
@@ -262,7 +266,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     writeFileSync(join(file, "static.ps1"), STATIC);
     for (const exe of shells) {
       const result = await shell(exe, `& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '${join(file, "static.ps1")}')))`, { ...(process.env as Record<string, string>), SCRIPT: script });
-      expect(result.out).toMatch(/@@ exit=0 codes=[1-9]\d* local=0 npm=0 analyzer=0/);
+      expect(result.out).toMatch(/@@ exit=0 codes=[1-9]\d* local=0 analyzer=0 control=PSAvoidUsingWriteHost looked=bun,git,node,npm\.cmd,opum,winget\n/);
     }
   }, 60_000);
 
