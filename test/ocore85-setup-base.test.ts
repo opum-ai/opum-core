@@ -2,12 +2,10 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { createAgents } from "../src/setup/agents.js";
 import { runChecks } from "../src/setup/checks.js";
 import { parseOptions } from "../src/setup/options.js";
 import { makePlan } from "../src/setup/plan.js";
 import { runSetup } from "../src/setup/run.js";
-import { createSkillReader } from "../src/setup/skills.js";
 import * as t from "../src/setup/texts.js";
 
 // OCORE-85: the screens of plan section 2, copied here as they stand there, built from texts.ts.
@@ -181,7 +179,6 @@ test("the parts not built yet throw, and the opum command reaches none of src/se
   const nothing = undefined as never;
   const now = [
     () => parseOptions([]), () => makePlan(nothing, nothing, nothing),
-    () => createAgents(nothing), () => createSkillReader(nothing),
   ];
   for (const call of now) expect(call).toThrow("is not built yet");
   await expect(runChecks(nothing)).rejects.toThrow("is not built yet");
