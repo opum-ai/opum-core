@@ -107,10 +107,30 @@ opum_install() {
     opum_say 'Nothing is changed. The script would run:' "  $1" '  opum setup' \
       'After Core is installed, opum setup --dry-run shows the rest.'
   }
-  # $1 "npm's" or "Bun's", $2 the project folder.
+  # $1 "npm's" or "Bun's", $2 the global folder.
   text_inside_project() {
     opum_say "$1 global folder lies inside the project folder you are in:" "  $2" \
       'Run the command again from another folder, for example your home folder.'
+  }
+  text_hidden() {
+    opum_say "$1 is only found inside the folder you are in:" "  $2" \
+      'Run the command again from another folder, for example your home folder.'
+  }
+  # $1 npm or Bun, $2 the command that shows why.
+  text_no_folder() {
+    opum_say "$1 did not name its global folder." "Run $2 to see why, then run the Opum command again."
+  }
+  # $1 the file, $2 the command that installs Core again.
+  text_missing() {
+    opum_say 'This file of Opum Core is missing:' "  $1" 'Install Core again with:' "  $2" \
+      'Then run the Opum command again.'
+  }
+  text_bun_not_writable() {
+    opum_say "Bun can't write to its global folder:" "  $1" 'Give Bun a folder of your own:' \
+      "  export BUN_INSTALL=\"\$HOME/.bun-global\"" \
+      "  export PATH=\"\$HOME/.bun-global/bin:\$PATH\"" \
+      "Add both lines to your shell's profile too, so that they stay." \
+      'Then run the Opum command again.'
   }
   text_unknown_option() {
     opum_say "opum: unknown option $1. Run opum setup --help."
@@ -194,6 +214,18 @@ opum_install() {
   }
   opum_newline='
 '
+  # The folder left out of PATH that holds the program $1, if any.
+  opum_left_out() {
+    opum_left=$opum_skipped:
+    while [ -n "$opum_left" ]; do
+      opum_one=${opum_left%%:*}
+      opum_left=${opum_left#*:}
+      if [ -n "$opum_one" ] && [ -f "$opum_one/$1" ] && [ -x "$opum_one/$1" ]; then
+        printf '%s' "$opum_one"
+        return
+      fi
+    done
+  }
 
   opum_yes=''
   opum_dry=''
@@ -240,21 +272,28 @@ opum_install() {
   # the node_modules/.bin of this folder and of those above it are not used.
   opum_left=$PATH:
   opum_keep=''
+  opum_skipped=''
   while [ -n "$opum_left" ]; do
     opum_one=${opum_left%%:*}
     opum_left=${opum_left#*:}
+    opum_out=''
     case $opum_one in
-      /*) ;;
-      *) continue ;;
-    esac
-    opum_at=$(opum_real "$opum_one")
-    if [ -n "$opum_project" ] && opum_inside "$opum_at" "$opum_project"; then continue; fi
-    case $opum_at in
-      */node_modules/.bin)
-        if opum_inside "$opum_start" "${opum_at%/node_modules/.bin}"; then continue; fi
+      /*)
+        opum_at=$(opum_real "$opum_one")
+        if [ -n "$opum_project" ] && opum_inside "$opum_at" "$opum_project"; then opum_out=1; fi
+        case $opum_at in
+          */node_modules/.bin)
+            if opum_inside "$opum_start" "${opum_at%/node_modules/.bin}"; then opum_out=1; fi
+            ;;
+        esac
         ;;
+      *) opum_out=1 ;;
     esac
-    opum_keep=${opum_keep:+$opum_keep:}$opum_one
+    if [ -n "$opum_out" ]; then
+      opum_skipped=${opum_skipped:+$opum_skipped:}${opum_one:-.}
+    else
+      opum_keep=${opum_keep:+$opum_keep:}$opum_one
+    fi
   done
   PATH=$opum_keep
 
@@ -294,6 +333,10 @@ opum_install() {
       *) opum_stop text_processor "$opum_arch" ;;
     esac
     if [ "$opum_os" = Linux ] && [ "${opum_facts##* }" != glibc ]; then opum_stop text_alpine; fi
+  fi
+  if [ -z "$opum_node" ]; then
+    opum_where=$(opum_left_out node)
+    if [ -n "$opum_where" ]; then opum_stop text_hidden 'Node.js' "$opum_where"; fi
   fi
   if [ -z "$opum_has" ] || [ "${opum_has%%.*}" -lt 22 ]; then
     opum_command=''
@@ -336,6 +379,8 @@ opum_install() {
     opum_git=''
   fi
   if [ -z "$opum_git" ]; then
+    opum_where=$(opum_left_out git)
+    if [ -n "$opum_where" ]; then opum_stop text_hidden 'Git' "$opum_where"; fi
     opum_command=''
     if [ "$opum_os" = Darwin ]; then
       opum_command='xcode-select --install'
@@ -359,7 +404,11 @@ opum_install() {
     opum_name=Bun
     opum_bin=$(command -v bun)
   fi
-  if [ -z "$opum_bin" ]; then opum_stop text_no_npm; fi
+  if [ -z "$opum_bin" ]; then
+    opum_where=$(opum_left_out npm)
+    if [ -n "$opum_where" ]; then opum_stop text_hidden 'npm' "$opum_where"; fi
+    opum_stop text_no_npm
+  fi
 
   opum_tty=''
   if [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then opum_tty=1; fi
@@ -379,15 +428,19 @@ opum_install() {
 
   # From here on, npm and Bun run in the root folder, so that no project's settings are read.
   if [ "$opum_tool" = npm ]; then
-    opum_root=$(cd / && "$opum_bin" root -g </dev/null) || opum_stop text_failed "$opum_name"
+    opum_asked='npm root -g'
+    opum_root=$(cd / && "$opum_bin" root -g </dev/null) || opum_stop text_no_folder npm "$opum_asked"
   elif [ -n "${BUN_INSTALL_GLOBAL_DIR-}" ]; then
+    opum_asked='bun pm bin -g'
+
     opum_root=$BUN_INSTALL_GLOBAL_DIR/node_modules
   else
+    opum_asked='bun pm bin -g'
     opum_root=${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules
   fi
-  opum_absolute "$opum_root" || opum_stop text_failed "$opum_name"
+  opum_absolute "$opum_root" || opum_stop text_no_folder "$opum_name" "$opum_asked"
   if [ -n "$opum_project" ] && opum_inside "$(opum_real "$opum_root")" "$opum_project"; then
-    opum_stop text_inside_project "$opum_name's" "$opum_project"
+    opum_stop text_inside_project "$opum_name's" "$opum_root"
   fi
   if [ -z "$opum_want" ]; then
     if [ "$opum_tool" = npm ]; then
@@ -436,11 +489,13 @@ process.stdout.write(under(e.VOLTA_HOME||e.HOME+"/.volta")||/\/volta-shim$/.test
     set -- "$opum_other" setup "$@"
   else
     if [ "$opum_have" != "$opum_want" ] && [ "$opum_tool" = npm ]; then
-      opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || opum_stop text_failed "$opum_name"
-      opum_absolute "$opum_prefix" || opum_stop text_failed "$opum_name"
+      opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || opum_stop text_no_folder npm 'npm prefix -g'
+      opum_absolute "$opum_prefix" || opum_stop text_no_folder npm 'npm prefix -g'
       if ! opum_writable "$opum_root" || ! opum_writable "$opum_prefix/bin"; then
         opum_stop text_not_writable "$opum_root"
       fi
+    elif [ "$opum_have" != "$opum_want" ] && ! opum_writable "$opum_root"; then
+      opum_stop text_bun_not_writable "$opum_root"
     fi
     opum_add=install
     if [ "$opum_tool" = bun ]; then opum_add=add; fi
@@ -466,7 +521,8 @@ process.stdout.write(under(e.VOLTA_HOME||e.HOME+"/.volta")||/\/volta-shim$/.test
     elif [ "$(cd / && opum --version 2>/dev/null </dev/null)" = "$opum_want" ]; then
       set -- opum setup "$@"
     else
-      opum_fail
+      text_missing "$opum_entry" "$opum_tool $opum_add -g --ignore-scripts @opum-ai/core@$opum_want" >&2
+      exit 1
     fi
   fi
 

@@ -439,6 +439,12 @@ esac`,
 
 const FAILED = (name: string) => `${name} could not install Opum Core. The message above says why.\nTo try again, run the same command.\n`;
 const UNCHANGED = `${FAILED("npm")}\nNothing was changed.\n`;
+const NO_FOLDER = (command: string, name = "npm") => `${name} did not name its global folder.\nRun ${command} to see why, then run the Opum command again.${NOTHING}`;
+/** $FX stands for the machine's temporary folder. */
+const MISSING = (tool: string, folder: string) =>
+  `This file of Opum Core is missing:\n  $FX/${folder}/@opum-ai/core/bin/opum.cjs\nInstall Core again with:\n  ${tool} -g --ignore-scripts @opum-ai/core@1.0.3\nThen run the Opum command again.\n`;
+const NPM_MISSING = MISSING("npm install", "npm-global/lib/node_modules");
+const BUN_MISSING = MISSING("bun add", "home/.bun/install/global/node_modules");
 const bunStub = (fail: string) => ({
   without: ["npm"],
   stubs: () => ({ bun: `case "$1" in --version) echo 1.3.14 ;; pm) ${fail === "pm" ? "exit 1" : "echo 1.0.3"} ;; add) exit ${fail === "add" ? 1 : 0} ;; esac` }),
@@ -452,22 +458,22 @@ const FAILURES: [string, Machine, number, string | RegExp][] = [
   ["the version lookup answers nothing", env({ STUB_LATEST: "" }), 1, UNCHANGED],
   ["the version lookup answers a page", env({ STUB_LATEST: "<html>" }), 1, UNCHANGED],
   ["the version lookup answers two lines", env({ STUB_LATEST: "1.0.3\\n1.0.4" }), 1, UNCHANGED],
-  ["the global folder can't be asked", env({ STUB_ROOT_FAIL: "1" }), 1, UNCHANGED],
-  ["the global folder is empty", env({ STUB_ROOT: "" }), 1, UNCHANGED],
-  ["the global folder is not a full path", env({ STUB_ROOT: "lib/node_modules" }), 1, UNCHANGED],
-  ["the global folder is two lines", env({ STUB_ROOT: "/a\\n/b" }), 1, UNCHANGED],
-  ["the prefix can't be asked", env({ STUB_PREFIX_FAIL: "1" }), 1, UNCHANGED],
-  ["the prefix is empty", env({ STUB_PREFIX: "" }), 1, UNCHANGED],
+  ["the global folder can't be asked", env({ STUB_ROOT_FAIL: "1" }), 1, NO_FOLDER("npm root -g")],
+  ["the global folder is empty", env({ STUB_ROOT: "" }), 1, NO_FOLDER("npm root -g")],
+  ["the global folder is not a full path", env({ STUB_ROOT: "lib/node_modules" }), 1, NO_FOLDER("npm root -g")],
+  ["the global folder is two lines", env({ STUB_ROOT: "/a\\n/b" }), 1, NO_FOLDER("npm root -g")],
+  ["the prefix can't be asked", env({ STUB_PREFIX_FAIL: "1" }), 1, NO_FOLDER("npm prefix -g")],
+  ["the prefix is empty", env({ STUB_PREFIX: "" }), 1, NO_FOLDER("npm prefix -g")],
   ["the install fails", env({ STUB_FAIL: "1" }), 1, `npm error boom\n${FAILED("npm")}`],
-  ["the install ends with 0 and there is no program", env({ STUB_NO_ENTRY: "1" }), 1, FAILED("npm")],
-  ["the same, with an older opum on PATH", { ...staleOpum, ...env({ STUB_NO_ENTRY: "1" }) }, 1, FAILED("npm")],
+  ["the install ends with 0 and there is no program", env({ STUB_NO_ENTRY: "1" }), 1, NPM_MISSING],
+  ["the same, with an older opum on PATH", { ...staleOpum, ...env({ STUB_NO_ENTRY: "1" }) }, 1, NPM_MISSING],
   ["the installed program doesn't start", env({ STUB_BROKEN: "1" }), 1, /SyntaxError/],
   ["setup ends with 6", env({ STUB_EXIT: "6" }), 6, ""],
   ["setup ends with 7", env({ STUB_EXIT: "7" }), 7, ""],
   ["setup ends with 130", env({ STUB_EXIT: "130" }), 130, ""],
   ["Bun's version lookup fails", bunStub("pm"), 1, `${FAILED("Bun")}\nNothing was changed.\n`],
   ["Bun's install fails", bunStub("add"), 1, FAILED("Bun")],
-  ["Bun's install ends with 0 and there is no program", bunStub("none"), 1, FAILED("Bun")],
+  ["Bun's install ends with 0 and there is no program", bunStub("none"), 1, BUN_MISSING],
 ];
 
 describe.skipIf(!posixHost)("install.sh when npm, Bun or setup fails", () => {
@@ -475,7 +481,7 @@ describe.skipIf(!posixHost)("install.sh when npm, Bun or setup fails", () => {
     const m = machine(options);
     const run = install(m);
     expect(run.code, run.err).toBe(code);
-    if (typeof error === "string") expect(run.err).toBe(error);
+    if (typeof error === "string") expect(run.err).toBe(error.replaceAll("$FX", m.fx));
     else expect(run.err).toMatch(error);
     // Setup is started only where the program is there.
     if (error !== "") expect(calls(m).filter((line) => /^(core|other) /.test(line))).toEqual([]);
@@ -511,21 +517,45 @@ const at = (global: string, cwd: string, git = ""): Machine => ({
 
 describe.skipIf(!posixHost)("install.sh and the folder it is started in", () => {
   test.each([
-    ["in a repository", at("project/npm-in", "project/sub", "project"), "npm's", "project"],
-    ["in a folder without .git", at("plain/npm-in", "plain"), "npm's", "plain"],
+    ["in a repository", at("project/npm-in", "project/sub", "project"), "npm's", "project/npm-in/lib/node_modules"],
+    ["in a folder without .git", at("plain/npm-in", "plain"), "npm's", "plain/npm-in/lib/node_modules"],
     [
       "with Bun",
       { ...bunStub("none"), cwd: "plain", env: (fx: string) => ({ BUN_INSTALL: `${fx}/plain/bun` }), setup: (fx: string) => mkdirSync(join(fx, "plain")) },
       "Bun's",
-      "plain",
+      "plain/bun/install/global/node_modules",
     ],
-  ] as [string, Machine, string, string][])("refuses a global folder inside the project: %s", (_name, options, whose, project) => {
+  ] as [string, Machine, string, string][])("refuses a global folder inside the project: %s", (_name, options, whose, folder) => {
     const m = machine(options);
     const run = install(m);
     expect(run.err).toBe(
-      `${whose} global folder lies inside the project folder you are in:\n  ${m.fx}/${project}\nRun the command again from another folder, for example your home folder.${NOTHING}`,
+      `${whose} global folder lies inside the project folder you are in:\n  ${m.fx}/${folder}\nRun the command again from another folder, for example your home folder.${NOTHING}`,
     );
     expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+  });
+
+  test.each([["node", "Node.js"], ["git", "Git"], ["npm", "npm"]])("%s only in a skipped PATH entry is named as such", (file, name) => {
+    const m = machine({
+      without: [file],
+      cwd: "plain",
+      setup: (fx) => {
+        mkdirSync(join(fx, "plain/tools"), { recursive: true });
+        program(join(fx, "plain/tools", file), "exit 9");
+      },
+      env: (fx) => ({ PATH: `${fx}/bin:${fx}/plain/tools` }),
+    });
+    const run = install(m);
+    expect(run.err).toBe(`${name} is only found inside the folder you are in:\n  ${m.fx}/plain/tools\nRun the command again from another folder, for example your home folder.${NOTHING}`);
+    expect(run.code).toBe(1);
+  });
+
+  test("a folder Bun can't write to stops before the install", () => {
+    const m = machine({ ...bunStub("none"), setup: (fx) => mkdirSync(join(fx, "home/.bun"), { mode: 0o555 }) });
+    const run = install(m);
+    expect(run.err).toBe(
+      `Bun can't write to its global folder:\n  ${m.fx}/home/.bun/install/global/node_modules\nGive Bun a folder of your own:\n  export BUN_INSTALL="$HOME/.bun-global"\n  export PATH="$HOME/.bun-global/bin:$PATH"\nAdd both lines to your shell's profile too, so that they stay.\nThen run the Opum command again.${NOTHING}`,
+    );
     expect(installs(m)).toEqual([]);
   });
 
