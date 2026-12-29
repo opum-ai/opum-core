@@ -2,11 +2,12 @@
  * What setup looks at before it changes anything (plan 2.2 and 2.4): the checks
  * that stop it, and the facts the rest works from. Nothing here writes.
  */
-import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { packageVersion } from "../cli.js";
-import { answeringVersion, commandFolder } from "../installer/commands-answer.js";
+import { answeringVersion, bunSuffices, commandFolder } from "../installer/commands-answer.js";
+export { bunSuffices };
 import { isBelowInstallFloor, isExactVersion, isNewerVersion, managerRefusalText, type InstallerDeps } from "../installer/install.js";
 import { runExecutable, type ManagerEnv, type UsableManager } from "../installer/package-manager.js";
 import { findExecutable } from "../launcher/presence.js";
@@ -53,6 +54,16 @@ function nodeHelp(probe: Probe, platform: NodeJS.Platform): texts.Help {
   return { page: texts.DOWNLOAD_NODE };
 }
 
+/**
+ * An `opum` that PATH finds first and that isn't this Core. Judged by the version
+ * it answers, so no link, shim or second copy of this version raises it.
+ */
+export function otherOpum(probe: Probe, folder: string): { readonly path: string; readonly folder: string } | null {
+  if (!probe.onPath("opum")) return null;
+  const path = probe.where("opum");
+  return path === null || probe.version("opum") === /\d+\.\d+\.\d+/.exec(probe.coreVersion())?.[0] ? null : { path, folder };
+}
+
 export async function runChecks(deps: CheckDeps, look: { readonly agents: boolean } = { agents: true }): Promise<CheckResult> {
   const { probe, installer } = deps;
   const refuse = (message: string): CheckResult => ({ ok: false, message });
@@ -88,8 +99,11 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     const version = usable === null ? null : installer.installedVersion(usable, packageName(id));
     // Looking at files only: a manifest alone, as a stopped install can leave it, is not installed.
     const name = packageName(id);
-    if (usable !== null && root !== null && (version !== null || probe.present(root, name)) && probe.wholeVersion(usable, root, name) === null)
-      return { id, kind: "broken" };
+    if (usable !== null && root !== null && (version !== null || probe.present(root, name)) && probe.wholeVersion(usable, root, name) === null) {
+      // A developer's `npm link` is left alone, never replaced.
+      const folder = join(root, ...name.split("/"));
+      return probe.linked?.(folder) ? { id, kind: "elsewhere", path: folder } : { id, kind: "broken" };
+    }
     if (usable !== null && version !== null) {
       const latest = lookup(packageName(id), version);
       return latest === null ? { id, kind: "installed", version } : { id, kind: "outdated", version, latest };
@@ -131,13 +145,9 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
       states,
       earlier,
       pathFolder: usable === null || root === null || probe.onPath("opum") ? null : commandFolder(usable, root, platform),
+      otherOpum: usable === null || root === null ? null : otherOpum(probe, commandFolder(usable, root, platform)),
     },
   };
-}
-
-/** Is this Bun new enough for Tracker? */
-export function bunSuffices(version: string | null): boolean {
-  return version !== null && !isNewerVersion(texts.BUN_MINIMUM, version);
 }
 
 function osRelease(): readonly string[] {
@@ -217,6 +227,13 @@ export function realProbe(env: ManagerEnv): Probe {
         return false;
       }
       return allowedFolders({ ...env, path: folder }).length === 0;
+    },
+    linked: (folder) => {
+      try {
+        return lstatSync(folder).isSymbolicLink();
+      } catch {
+        return false;
+      }
     },
     coreVersion: () => packageVersion(),
     where: (command) => findExecutable(command, env),

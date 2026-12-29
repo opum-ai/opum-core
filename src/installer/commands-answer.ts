@@ -7,9 +7,26 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { findExecutable } from "../launcher/presence.js";
+import { BUN_MINIMUM } from "../setup/texts.js";
+import { isNewerVersion } from "./install.js";
 import { runExecutable, runManager, type ManagerEnv, type UsableManager } from "./package-manager.js";
 
 const COMMAND_TIMEOUT_MS = 15_000;
+
+/** Is this Bun new enough for Tracker? */
+export function bunSuffices(version: string | null): boolean {
+  return version !== null && !isNewerVersion(BUN_MINIMUM, version);
+}
+
+/** Opum Tracker starts with Bun, so without one it can't answer and installing it again wouldn't help. */
+function trackerCannotStart(name: string, env: ManagerEnv): boolean {
+  if (name !== "@opum-ai/tracker") return false;
+  const bun = findExecutable("bun", env);
+  if (bun === null) return true;
+  const said = runExecutable(bun, ["--version"], env, COMMAND_TIMEOUT_MS);
+  return !bunSuffices(said.status === 0 ? (/\d+\.\d+\.\d+/.exec(said.stdout)?.[0] ?? null) : null);
+}
 
 /** Where the manager's global commands lie, from its global package folder. */
 export function commandFolder(manager: UsableManager, root: string, platform: NodeJS.Platform): string {
@@ -25,7 +42,11 @@ function movedBunFolder(env: ManagerEnv): string | null {
 
 /**
  * The installed version of a package whose every command answers it, each run by
- * its full path from the manager's own folder and never looked up on PATH; else null.
+ * its full path from the manager's own folder and never looked up on PATH; else
+ * null. Tracker without a Bun that can start it is judged by its files.
+ *
+ * Not to be called while npm or Bun is installing: `bun add -g --force` writes
+ * every global package anew.
  */
 export function answeringVersion(
   manager: UsableManager,
@@ -49,6 +70,10 @@ export function answeringVersion(
   const file = (command: string): string | undefined =>
     (platform === "win32" ? [".cmd", ".exe"] : [""]).map((ext) => join(folder, command + ext)).find((path) => existsSync(path));
   if (manager === "bun" && file(commands[0]!) === undefined) folder = movedBunFolder(env) ?? folder;
+  if (trackerCannotStart(name, env)) {
+    const entries = Object.values(manifest.bin!).every((entry) => existsSync(join(root, ...name.split("/"), entry)));
+    return entries && commands.every((command) => file(command) !== undefined) ? version : null;
+  }
   const answers = commands.every((command) => {
     const path = file(command);
     if (path === undefined) return false;

@@ -674,6 +674,7 @@ function lastScreen(
     text += texts.newerCore(facts.newerCore, facts.coreVersion, facts.manager.name, facts.system.platform);
   if (facts.earlier.length > 0) text += texts.earlierCommands(facts.earlier, facts.system.platform);
   if (facts.pathFolder !== null) text += texts.notOnPath(facts.pathFolder, facts.system.platform);
+  if (facts.otherOpum) text += texts.otherOpumFirst(facts.coreVersion, facts.otherOpum.path, facts.otherOpum.folder);
   text += texts.OTHER_AGENTS;
   if (changed) text += texts.next(present);
   return text;

@@ -93,6 +93,8 @@ export interface Facts {
   readonly earlier: readonly EarlierCommand[];
   /** The folder to add to PATH; null when `opum` is on PATH. */
   readonly pathFolder: string | null;
+  /** Another Core's `opum` comes before this one in PATH. */
+  readonly otherOpum?: { readonly path: string; readonly folder: string } | null;
 }
 
 /** A check that stops setup ends with exit 6 and its text. */
@@ -113,16 +115,18 @@ export interface Probe {
     readonly linuxIds: readonly string[];
   };
   /** The version a program on PATH names, or null when it isn't there. */
-  version(command: "git" | "npm" | "bun" | OtherTool): string | null;
+  version(command: "git" | "npm" | "bun" | "opum" | OtherTool): string | null;
   onPath(command: string): boolean;
   writable(folder: string): boolean;
   /** True when the folder lies inside the project folder setup was started in. */
   inProject(folder: string): boolean;
   coreVersion(): string;
   /** Where the command lies that PATH finds first, or null. */
-  where(command: "bun"): string | null;
+  where(command: "bun" | "opum"): string | null;
   /** The package's folder is there, whole or not. */
   present(root: string, name: string): boolean;
+  /** The folder is a link, as `npm link` makes it. */
+  linked?(folder: string): boolean;
   /**
    * The version of a global package that is all there: its manifest, its entry
    * files, its commands and its program for this platform. Null otherwise.

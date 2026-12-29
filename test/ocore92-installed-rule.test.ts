@@ -1,13 +1,13 @@
 /** "Installed" means each command is there and answers `--version` with the installed version. */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
 import { answeringVersion } from "../src/installer/commands-answer.js";
 import { realInstallerDeps } from "../src/installer/install.js";
-import { realProbe } from "../src/setup/checks.js";
+import { otherOpum, realProbe } from "../src/setup/checks.js";
 
 const windows = process.platform === "win32";
 const NAME = "@opum-ai/tasks";
@@ -86,4 +86,45 @@ test.skipIf(windows)("Bun's moved bin folder is asked of Bun", () => {
   program(moved, "opum-tasks", "echo 1.0.2", "");
   program(tools, "bun", `echo "${moved}"`, "");
   expect(answeringVersion("bun", modules, NAME, { packageRoot: base, path: tools })).toBe("1.0.2");
+});
+
+test.skipIf(windows)("Tracker is judged by its files where no Bun can start it, and by its answer where one can", () => {
+  const folder = join(root, "@opum-ai", "tracker");
+  const tools = join(base, "tracker-tools");
+  mkdirSync(folder, { recursive: true });
+  mkdirSync(tools, { recursive: true });
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ version: "1.0.0", bin: { "opum-tracker": "cli.js" } }));
+  program(bin, "opum-tracker", "exit 6", "");
+  const tracker = () => answeringVersion("npm", root, "@opum-ai/tracker", { packageRoot: base, path: tools });
+  expect(tracker()).toBeNull(); // the entry file is missing
+  writeFileSync(join(folder, "cli.js"), "");
+  expect(tracker()).toBe("1.0.0"); // no Bun
+  program(tools, "bun", "echo 1.2.0", "");
+  expect(tracker()).toBe("1.0.0"); // too old a Bun
+  program(tools, "bun", "echo 1.3.14", "");
+  expect(tracker()).toBeNull();
+  program(bin, "opum-tracker", "echo 1.0.0", "");
+  expect(tracker()).toBe("1.0.0");
+});
+
+test.skipIf(windows)("only an opum of another version ahead in PATH is named, however this Core is reached", () => {
+  const dir = (name: string): string => {
+    mkdirSync(join(base, "path", name), { recursive: true });
+    return join(base, "path", name);
+  };
+  const own = dir("own");
+  program(own, "opum", "echo 1.0.3", "");
+  const linked = dir("linked"); // npm's link, a linked npm folder, npx's .bin, Bun
+  symlinkSync(join(own, "opum"), join(linked, "opum"));
+  const shim = dir("shim"); // pnpm, Volta, asdf: a program of its own that starts ours
+  program(shim, "opum", `exec "${join(own, "opum")}" "$@"`, "");
+  const old = dir("old");
+  program(old, "opum", "echo 0.9.0", "");
+  const mute = dir("mute");
+  program(mute, "opum", "exit 1", "");
+  const found = (...path: string[]) =>
+    otherOpum({ ...realProbe({ packageRoot: base, path: path.join(delimiter) }), coreVersion: () => "1.0.3" }, own);
+  for (const path of [[own], [own, own], [linked, own], [shim, own], [own, old]]) expect(found(...path)).toBeNull();
+  expect(found(old, own)).toEqual({ path: join(old, "opum"), folder: own });
+  expect(found(mute, own)).toEqual({ path: join(mute, "opum"), folder: own });
 });

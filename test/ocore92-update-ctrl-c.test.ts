@@ -157,7 +157,8 @@ test.each([
       ...inherited,
       HOME: home,
       USERPROFILE: home,
-      PATH: [dirname(node), dirname(npm[0]!), ...system].join(delimiter),
+      // A stand-in Bun comes first: without one Tracker is judged by its files alone.
+      PATH: [join(home, "tools"), dirname(node), dirname(npm[0]!), ...system].join(delimiter),
       npm_config_prefix: prefix,
       npm_config_cache: join(home, "cache"),
       npm_config_userconfig: join(home, "npmrc"),
@@ -165,6 +166,9 @@ test.each([
       npm_config_update_notifier: "false",
     };
     writeFileSync(join(home, "npmrc"), "");
+    mkdirSync(join(home, "tools"));
+    const bun = join(home, "tools", windows ? "bun.cmd" : "bun");
+    writeFileSync(bun, windows ? "@echo 1.3.14\r\n" : "#!/bin/sh\necho 1.3.14\n", { mode: 0o755 });
     const run = (file: string, args: string[], cwd = home) =>
       new Promise<{ status: number | null; out: string }>((resolve) => {
         const child = spawn(file, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });

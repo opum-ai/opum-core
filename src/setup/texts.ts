@@ -162,7 +162,7 @@ export function skillList(skills: readonly SkillLine[]): string {
 
 export const noSuchNumber = (entry: string): string => `There is no number ${entry}. Please try again.\n`;
 /** What was typed, fit to be printed back: without control characters, and not long. */
-export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("");
+export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "")].slice(0, 40).join("");
 const typed = (entry: string): string => `"${cleaned(entry)}"`;
 export const noSuchName = (entry: string): string => `There is no skill ${typed(entry)}. Please try again.\n`;
 export const NO_SKILLS_YET = "There are no extra skills to choose from yet.\n";
@@ -278,6 +278,15 @@ export function earlierCommands(found: readonly EarlierCommand[], platform: Node
     "Then commit the result.",
   );
 }
+
+/** After the approved text for an older Bun (39); opum-doc is asked for these words. */
+export const otherOpumFirst = (core: string, path: string, folder: string): string =>
+  lines(
+    `Opum Core ${core} is installed, but this computer still finds another opum first:`,
+    `  ${path}`,
+    "Remove the old one or move its folder behind this one in PATH:",
+    `  ${folder}`,
+  );
 
 export const notOnPath = (folder: string, platform: NodeJS.Platform): string =>
   platform === "win32"

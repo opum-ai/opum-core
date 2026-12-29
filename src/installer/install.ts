@@ -44,6 +44,7 @@ import {
 } from "./package-manager.js";
 import { startProgramAsync, type AsyncStartResult, type NeverForce } from "../launcher/start-program.js";
 import { printable } from "../setup/questions.js";
+import { waitingFor } from "../setup/texts.js";
 
 /**
  * The ruled defaults (DEC-330 (a2), opum-ai/opum-doc#2272): Q3 pair-locked add,
@@ -647,7 +648,7 @@ export async function updateAllWaiting(
   // Planned before anything runs: asking npm where it is blocks.
   const starts = plan.map((pair) =>
     deps.prepare(manager, pairArgs(manager, pair), {
-      onFirstPress: () => io.stdout.write(`\n${waitingText(manager, platform)}`),
+      onFirstPress: () => io.stdout.write(`\n${waitingFor(manager, platform)}`),
     }),
   );
   for (const [index, start] of starts.entries()) {
@@ -672,11 +673,6 @@ export async function updateAllWaiting(
 const GO_ON = "To go on, run: opum update\n";
 
 const INTERRUPTED = 130;
-
-// OCORE-92, local until OCORE-85 lands: then `waitingFor` of src/setup/texts.ts, with the Windows sentence.
-const waitingText = (manager: UsableManager, platform: NodeJS.Platform): string =>
-  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. ` +
-  `${platform === "win32" ? "Keep this window open. " : ""}Press Ctrl-C again to stop at once.\n`;
 
 /** Each product of the pair that doesn't answer, with the command that repairs it (after setup's `stoppedBroken`). */
 function repairs(manager: UsableManager, platform: NodeJS.Platform, pair: PlannedPair, deps: WaitingDeps): string {
