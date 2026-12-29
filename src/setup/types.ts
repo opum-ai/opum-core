@@ -256,6 +256,8 @@ export type SkillList =
       readonly skills: readonly Skill[];
       /** In the marketplace, with no entry or a wrong one. */
       readonly withoutDetails: readonly string[];
+      /** The oldest version of each agent the plugins work in, when the marketplace says. */
+      readonly oldest?: Partial<Readonly<Record<AgentId, string>>>;
       readonly productNotes: Partial<Readonly<Record<ProductId, Partial<Readonly<Record<AgentId, string>>>>>>;
     }
   | { readonly kind: "unreadable" }

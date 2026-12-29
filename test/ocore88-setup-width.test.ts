@@ -12,6 +12,7 @@ const MADE: Record<string, readonly string[]> = {
   agentFailed: [t.agentFailed("claude", 2)],
   agentNotFound: [t.agentNotFound("claude")],
   agentStep: [t.agentStep("claude", "x")],
+  agentTooOld: [t.agentTooOld("claude", "2.1.400", "2.1.358"), t.agentTooOld("codex", "999.0.0", "0.180.0")],
   alreadyInstalled: [t.alreadyInstalled("tracker", "1.0.0")],
   alsoUpdated: [t.alsoUpdated("claude")],
   bunLeftOut: [t.bunLeftOut("linux")],

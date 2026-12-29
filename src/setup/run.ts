@@ -13,6 +13,7 @@ import {
   realInstallerDeps,
   type InstallerDeps,
 } from "../installer/install.js";
+import { isNewerVersion } from "../installer/install.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
@@ -205,7 +206,7 @@ async function checkAndInstall(
   const installed = await installProducts(facts, plan, chosen, deps, io, ask, stopped);
   if (installed === null) return STOPPED;
   const { done, without, olderBun } = installed;
-  const agentRun = await installPlugins(facts, plan, agents, without, chosen, deps, say, stopped);
+  const agentRun = await installPlugins(facts, plan, agents, without, chosen, list, deps, say, stopped);
   if (agentRun.stopped !== null) {
     say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], agentRun.stopped.underWay));
     return STOPPED;
@@ -342,6 +343,7 @@ async function installPlugins(
   agents: readonly AgentId[],
   without: ReadonlySet<string>,
   chosen: Selection,
+  list: List | null,
   deps: SetupDeps,
   say: (text: string) => void,
   signalled: () => Promise<boolean>,
@@ -349,6 +351,13 @@ async function installPlugins(
   const outcomes = new Map<AgentId, string[]>();
   const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), unmet: new Set() };
   let stopped: Halt | null = null;
+  let asked = list === null ? undefined : Promise.resolve<SkillList>(list);
+  /** Why an agent failed, when it is older than the marketplace asks for. The list is read now if it wasn't. */
+  const tooOld = async (id: AgentId, have: string | null): Promise<string | null> => {
+    const read = await (asked ??= (async () => deps.readSkills())().catch((): SkillList => ({ kind: "unreadable" })));
+    const needs = read.kind === "read" ? read.oldest?.[id] : undefined;
+    return needs !== undefined && have !== null && isNewerVersion(needs, have) ? texts.agentTooOld(id, needs, have) : null;
+  };
   await Promise.all(
     agents.map(async (id) => {
       const agent = facts.agents.find((found) => found.id === id) as Facts["agents"][number];
@@ -400,7 +409,14 @@ async function installPlugins(
           if (unrefreshed) marketplaces.stale.add(id);
           continue;
         }
-        const why = result.kind === "timed-out" ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries);
+        const old = result.kind === "failed" ? await tooOld(id, agent.version) : null;
+        // `tooOld` can read the list of skills, which takes seconds: a stop in
+        // that time is not lost, even when this was the last step.
+        if (result.kind === "failed" && (await signalled())) {
+          stopped ??= { underWay: null };
+          return;
+        }
+        const why = old ?? (result.kind === "timed-out" ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries));
         chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, `${addFirst}${again}`));
       }
     }),
