@@ -68,10 +68,10 @@ export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Pla
  */
 function agentSteps(facts: Facts, agent: AgentId, names: readonly string[]): Step[] {
   const state = facts.states[agent] ?? null;
-  // With the list of marketplaces unread, the one named `opum` may be somebody else's.
-  if (state === null || state.marketplace === "elsewhere") return [];
+  // Elsewhere, or a list of marketplaces that can't be read: nothing is touched in that agent.
+  if (state?.marketplace === "elsewhere" || state?.marketplace === "unreadable") return [];
   const step = (action: AgentAction): Step => ({ kind: "agent", agent, action });
-  const missing = names.filter((name) => !state.plugins.includes(name));
+  const missing = names.filter((name) => !state?.plugins.includes(name));
   if (missing.length === 0) return [];
   return [step({ kind: "marketplace" }), ...missing.map((name) => step({ kind: "plugin", name }))];
 }

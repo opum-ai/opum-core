@@ -161,8 +161,9 @@ export function skillList(skills: readonly SkillLine[]): string {
 }
 
 export const noSuchNumber = (entry: string): string => `There is no number ${entry}. Please try again.\n`;
-/** What was typed, fit to be printed back: quoted, without control characters, and not long. */
-const typed = (entry: string): string => `"${[...entry.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("")}"`;
+/** What was typed, fit to be printed back: without control characters, and not long. */
+export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("");
+const typed = (entry: string): string => `"${cleaned(entry)}"`;
 export const noSuchName = (entry: string): string => `There is no skill ${typed(entry)}. Please try again.\n`;
 export const NO_SKILLS_YET = "There are no extra skills to choose from yet.\n";
 export const NO_SKILLS_FOR_CODEX = "There are no extra skills for Codex yet.\n";
@@ -315,7 +316,7 @@ export const versionRefused = "no version could be installed (the message is abo
 export const marketplaceElsewhere = "a marketplace named opum that points somewhere else is there, and setup leaves it alone";
 export const skillsUnread = "setup couldn't read the list of skills";
 export const needsBun = "it needs Bun";
-export const noAgentForIt = "setup uses no coding agent that it works in";
+export const worksOnlyIn = (agents: readonly AgentId[]): string => `it works only in ${series(agents.map((id) => AGENT_NAMES[id]))}`;
 const TOOL_NAMES: Readonly<Record<OtherTool, string>> = { pnpm: "pnpm", yarn: "Yarn", volta: "Volta" };
 export const cantInstallWith = (tool: OtherTool): string => `setup can't install with ${TOOL_NAMES[tool]}`;
 
@@ -369,10 +370,10 @@ const wrong = (text: string): string => `opum: ${text}\n`;
 export const unknownOption = (option: string): string => wrong(`unknown option ${typed(option)}. Run opum setup --help.`);
 export const missingList = (option: string): string => wrong(`${option} needs a list. Run opum setup --help.`);
 export const unknownProduct = (name: string): string =>
-  wrong(`--products knows tasks, context, tracker and none, not ${JSON.stringify(name)}.`);
-export const unknownAgent = (name: string): string => wrong(`--agents knows claude and codex, not ${JSON.stringify(name)}.`);
+  wrong(`--products knows tasks, context, tracker and none, not ${typed(name)}.`);
+export const unknownAgent = (name: string): string => wrong(`--agents knows claude and codex, not ${typed(name)}.`);
 export const unknownSkill = (name: string, known: readonly string[]): string =>
-  wrong(`--skills doesn't know ${JSON.stringify(name)}. Known: ${known.join(", ")}.`);
+  wrong(`--skills doesn't know ${typed(name)}. Known: ${known.join(", ")}.`);
 export const skillHeld = (name: string): string =>
   wrong(`${name} isn't offered yet. It is waiting for a version with the new command names.`);
 export const skillForOneAgent = (name: string, only: AgentId, used: AgentId): string =>

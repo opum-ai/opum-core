@@ -138,9 +138,10 @@ export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: 
   if (absent !== undefined) return complain(texts.agentNotFound(absent), exitCodes.usage);
   const agents = facts.agents.map((agent) => agent.id).filter((id) => options.agents?.includes(id) ?? true);
 
-  // The list is read only when something may be chosen from it.
-  const wanted = agents.length > 0 && (options.skills === null ? ask : options.skills.length > 0);
-  const list = wanted ? await deps.readSkills() : null;
+  // The list is read only when something may be chosen from it, or to say where a named skill works.
+  const wanted = Array.isArray(options.skills) ? options.skills.length > 0 : agents.length > 0 && (options.skills === "all" || ask);
+  // Without the list the products still install.
+  const list = wanted ? await (async () => deps.readSkills())().catch((): SkillList => ({ kind: "unreadable" })) : null;
   if (list?.kind === "stopped") return stoppedEarly();
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
@@ -168,7 +169,7 @@ export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: 
     if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
     if (watch === null) {
       say(dryRun(facts, plan, deps));
-      for (const id of agents) if (facts.states[id] === null && wantedPlugins(chosen, id).length > 0) say(texts.marketplacesUnread(id));
+      for (const id of agents) if (facts.states[id]?.marketplace === "unreadable" && wantedPlugins(chosen, id).length > 0) say(texts.marketplacesUnread(id));
       return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
     }
 
@@ -319,6 +320,11 @@ async function installPlugins(
           stopped = { underWay: texts.pluginIn(label, id) };
           return;
         }
+        // Said once for the agent, and nothing more is tried in it.
+        if (result.kind === "unreadable") {
+          marketplaces.unread.add(id);
+          return;
+        }
         if (result.kind === "elsewhere") marketplaces.elsewhere.add(id);
         if (action.kind === "marketplace") {
           if (result.kind === "done" && result.alsoUpdated) marketplaces.updated.add(id);
@@ -344,11 +350,8 @@ async function installPlugins(
   // The plan has no steps for these: what was chosen for them is named here.
   for (const id of stopped === null ? agents : []) {
     const state = facts.states[id] ?? null;
-    if (state === null) {
-      if (wantedPlugins(chosen, id, without).length > 0) marketplaces.unread.add(id);
-      continue;
-    }
-    if (state.marketplace !== "elsewhere") continue;
+    if (state?.marketplace === "unreadable" && wantedPlugins(chosen, id, without).length > 0) marketplaces.unread.add(id);
+    if (state?.marketplace !== "elsewhere") continue;
     marketplaces.elsewhere.add(id);
     for (const name of wantedPlugins(chosen, id, without).filter((plugin) => !state.plugins.includes(plugin)))
       chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere, deps.agents.command(id, { kind: "plugin", name })));
@@ -364,7 +367,7 @@ function wrongSkill(options: SetupOptions, list: List | null, agents: readonly A
     const skill = list.skills.find((candidate) => candidate.name === name);
     if (skill === undefined) return texts.unknownSkill(name, offered);
     if (skill.held) return texts.skillHeld(name);
-    if (!skill.agents.some((id) => agents.includes(id)))
+    if (agents.length > 0 && !skill.agents.some((id) => agents.includes(id)))
       return texts.skillForOneAgent(name, skill.agents[0] as AgentId, agents[0] as AgentId);
   }
   return null;
@@ -435,11 +438,13 @@ async function choose(
         const usable = list.skills.filter((skill) => !skill.held && skill.agents.some((id) => agents.includes(id)));
         const named = options.skills;
         chosen.skills.push(...(named === "all" ? usable : usable.filter((skill) => named.includes(skill.name))));
+        // With no coding agent a skill that was named has nowhere to go.
+        for (const skill of agents.length === 0 && named !== "all" ? list.skills.filter((one) => named.includes(one.name)) : [])
+          chosen.missing.push(texts.notInstalled(skill.name, texts.worksOnlyIn(skill.agents), `opum setup --skills ${skill.name}`));
       } else {
         // Without the list only the names given can be reported; without an agent, `all` is nothing.
-        const why = list === null ? texts.noAgentForIt : texts.skillsUnread;
-        const names = Array.isArray(options.skills) ? options.skills : list === null ? [] : ["all"];
-        for (const name of names) chosen.missing.push(texts.notInstalled(name, why, `opum setup --skills ${name}`));
+        const names = Array.isArray(options.skills) ? options.skills.map(texts.cleaned) : list === null ? [] : ["all"];
+        for (const name of names) chosen.missing.push(texts.notInstalled(name, texts.skillsUnread, `opum setup --skills ${name}`));
       }
       if (list !== null && list.kind !== "read") say(unreadable(list, facts));
     } else if (questions !== null && list !== null) {

@@ -43,6 +43,7 @@ interface World {
   elsewhere?: string[];
   agents?: AgentFound[];
   states?: Partial<Record<string, AgentState | null>>;
+  skillsThrow?: boolean;
   terminal?: boolean;
   answers?: (boolean | null)[];
   picked?: readonly string[] | null;
@@ -107,7 +108,7 @@ async function setup(argv: string[], world: World = {}) {
       state: async (agent) => {
         closed("state");
         if (world.stop === "state") return { kind: "stopped" };
-        // Absent: nothing there yet. Null: the list can't be read.
+        // Absent: nothing there yet. Null: the list of plugins can't be read.
         const known = world.states?.[agent.id];
         return known === undefined ? { marketplace: "missing", plugins: [] } : known;
       },
@@ -123,6 +124,7 @@ async function setup(argv: string[], world: World = {}) {
     },
     readSkills: async () => {
       closed("skills");
+      if (world.skillsThrow) throw new Error("unexpected");
       return world.stop === "skills" ? { kind: "stopped" } : (world.skills ?? SKILLS);
     },
     openQuestions: () => {
@@ -681,7 +683,7 @@ test.skipIf(process.platform === "win32")("a package is all there only with its 
 });
 
 test("with the list of marketplaces unread, nothing in that agent is touched, and the exit code says so", async () => {
-  const states = { claude: null };
+  const states = { claude: { marketplace: "unreadable" as const, plugins: [] } };
   const run = await setup(["--yes"], { states, agents: [CLAUDE, CODEX] });
   expect([run.code, run.installs, run.actions.filter((action) => action.startsWith("claude"))]).toEqual([6, BOTH, []]);
   expect(run.out).toContain("Done, but not everything was installed.\nInstalled: Tasks, Context.\n");
@@ -693,4 +695,30 @@ test("with the list of marketplaces unread, nothing in that agent is touched, an
   expect([dry.code, dry.out.includes("claude add"), dry.out.includes("list of marketplaces")]).toEqual([0, false, true]);
   const nothing = await setup(["--yes", "--products", "none"], { states, agents: [CLAUDE] });
   expect([nothing.code, nothing.out.includes("list of marketplaces")]).toEqual([0, false]);
+});
+
+test("a list of plugins that can't be read installs; a list of marketplaces found unreadable later touches nothing more", async () => {
+  const blind = await setup(["--yes"], { states: { claude: null }, agents: [CLAUDE] });
+  expect([blind.code, blind.actions]).toEqual([0, ["claude marketplace", "claude opum-tasks", "claude opum-context"]]);
+  const late = await setup(["--yes"], { states: { claude: null }, agents: [CLAUDE], actions: { marketplace: { kind: "unreadable" } } });
+  expect([late.code, late.actions]).toEqual([6, ["claude marketplace"]]);
+  expect(late.out.split(t.marketplacesUnread("claude"))).toHaveLength(2);
+});
+
+test("a named skill with no agent for it says where it works; typed names are cleaned and cut", async () => {
+  const none = await setup(["--yes", "--skills", "one-agent,both"]);
+  expect(none.code).toBe(6);
+  expect(none.out).toContain("  one-agent: it works only in Claude Code. To try again:\n    opum setup --skills one-agent\n");
+  expect(none.out).toContain("  both: it works only in Claude Code and Codex. To try again:\n");
+  const all = await setup(["--yes", "--skills", "all"]);
+  expect(all.code).toBe(0);
+  const long = `x\u001b${"y".repeat(60)}`;
+  const shown = `"x${"y".repeat(39)}"`;
+  for (const text of [t.unknownProduct(long), t.unknownAgent(long), t.unknownSkill(long, ["a"])]) expect(text).toContain(shown);
+});
+
+test("a skill reader that throws still lets the products install", async () => {
+  const run = await setup(["--yes", "--skills", "both"], { skillsThrow: true, agents: [CLAUDE] });
+  expect([run.code, run.installs]).toEqual([6, BOTH]);
+  expect(run.out).toContain("  both: setup couldn't read the list of skills. To try again:\n");
 });
