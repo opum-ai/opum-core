@@ -57,18 +57,17 @@ for (const [sh, exe] of shells) {
     await sleep(3000);
     t.send("\x03");
     const pressed = Date.now();
-    await sleep(15000);
-    say("ctrlc", `${name} 15s after one press: line=${clean(t.out).includes("The install was stopped")} batch=${/Terminate batch job/i.test(clean(t.out))} exited=${t.code ?? "no"}`, tail(t.out, 500));
-    if (/Terminate batch job/i.test(clean(t.out))) {
-      t.send("y\r");
-      await sleep(5000);
-      say("ctrlc", `${name} after answering y: line=${clean(t.out).includes("The install was stopped")} exited=${t.code ?? "no"}`, tail(t.out, 500));
-    }
-    if (form === "command") say("ctrlc", `${name} exit=${await t.exit(150000)} after ${Math.round((Date.now() - pressed) / 1000)}s line=${clean(t.out).includes("The install was stopped")}`, tail(t.out, 600));
+    // Wait for npm to end by itself; nothing is typed or closed before that.
+    const ended = await t.wait(/Terminate batch job \(Y\/N\)\?|could not install Opum Core|The install was stopped/i, 360000);
+    say("ctrlc", `${name} npm ended=${ended} after ${Math.round((Date.now() - pressed) / 1000)}s`, tail(t.out, 500));
+    const answer = { "ps51-command": "y", "ps51-window": "n", "ps7-command": "n", "ps7-window": "y" }[name];
+    if (/Terminate batch job/i.test(clean(t.out))) { t.send(answer + "\r"); say("ctrlc", `${name} answered ${answer}`, ""); }
+    await sleep(8000);
+    if (form === "command") say("ctrlc", `${name} exit=${await t.exit(30000)} line=${clean(t.out).includes("The install was stopped")}`, tail(t.out, 700));
     else {
       t.send('Write-Host "ALIVE rc=$LASTEXITCODE."\r');
       const alive = await t.wait(/ALIVE rc=-?\d*\./, 20000);
-      say("ctrlc", `${name} window alive=${alive} line=${clean(t.out).includes("The install was stopped")}`, tail(t.out, 600));
+      say("ctrlc", `${name} window alive=${alive} line=${clean(t.out).includes("The install was stopped")}`, tail(t.out, 700));
     }
     t.kill();
     await sleep(3000);
