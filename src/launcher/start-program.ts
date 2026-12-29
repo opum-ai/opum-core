@@ -324,6 +324,10 @@ export interface LimitedStartOptions extends CommonStartOptions {
  * once and waits as long as it takes; only a second one, a second or more
  * later, forces. A closed terminal asks nothing and forces nothing, and neither
  * does Core's own exit.
+ *
+ * The caller waits until the program has ended, and keeps no readline open
+ * meanwhile: on Windows the program then gets no Ctrl-C, and it is ended when
+ * Core exits.
  */
 export interface UnforcedStartOptions extends CommonStartOptions {
   readonly neverForce: NeverForce;
