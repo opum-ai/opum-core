@@ -21,7 +21,7 @@ import { startProgramAsync, type AsyncStartResult } from "../launcher/start-prog
 import { createAgents } from "./agents.js";
 import { bunSuffices, packageName, PRODUCT_ORDER, realProbe, runChecks } from "./checks.js";
 import { parseOptions } from "./options.js";
-import { makePlan, PRODUCT_PLUGINS } from "./plan.js";
+import { forced, makePlan, PRODUCT_PLUGINS } from "./plan.js";
 import { openQuestions } from "./questions.js";
 import { createSkillReader } from "./skills.js";
 import * as texts from "./texts.js";
@@ -239,7 +239,7 @@ async function installProducts(
       onFirstPress: () => say(`\n${texts.waitingFor(tool, facts.system.platform)}`),
       onStillWorking: () => say(texts.STILL_DOWNLOADING),
     });
-    return [{ step, tool, start, repair: `${tool === "npm" ? npm : tool} ${step.args.join(" ")}` }];
+    return [{ step, tool, start, repair: `${tool === "npm" ? npm : tool} ${(tool === "bun" && !step.args.includes("--force") ? forced(step.args) : step.args).join(" ")}` }];
   });
   if (ask && plan.steps.length > 0) say("\n");
 
