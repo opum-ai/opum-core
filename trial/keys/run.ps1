@@ -33,6 +33,14 @@ function Note-Alive([string]$when) {
   $grand = & $count '*child.cjs*grand*'
   $other = [bool](Get-Process -Id $script:Bystander.Id -ErrorAction SilentlyContinue)
   Write-Result "ALIVE $($script:W.Name) $when driver=$PID ctrl-c-seen-by-driver=$([Win]::Received) shell=$shell core=$core npm=$npm grandchild=$grand bystander=$other"
+  foreach ($n in $nodes) {
+    $role = if ($n.ProcessId -eq $script:Bystander.Id) { 'bystander' }
+      elseif ($n.CommandLine -like '*keys.cjs*') { 'core' }
+      elseif ($n.CommandLine -like '*child.cjs*grand*') { 'npm-grandchild' }
+      elseif ($n.CommandLine -like '*child.cjs*') { 'npm-stand-in' } else { 'other' }
+    Write-Result "  PROC pid=$($n.ProcessId) parent=$($n.ParentProcessId) $($n.Name) role=$role"
+  }
+  if ($shell) { $sh = Get-Process -Id $script:W.Id; Write-Result "  PROC pid=$($script:W.Id) $($sh.ProcessName) role=window-shell" }
   if (-not $other) { $script:Fails++; Write-Result "FAIL $($script:W.Name) the bystander is gone" }
 }
 [void][Win]::SetConsoleCtrlHandler([IntPtr]::Zero, $false)
