@@ -8,15 +8,14 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    name: ${{ matrix.probe }} (${{ matrix.os }})
+  window:
+    name: window keys (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, windows-11-arm]
-        probe: [third]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -24,19 +23,6 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
-      - name: node-pty at an exact version, outside the repository
-        if: matrix.probe == 'third'
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/pty" && cd "$RUNNER_TEMP/pty"
-          npm install --no-audit --no-fund node-pty@1.1.0
-      - name: probe
-        shell: bash
-        run: node trial/win/${{ matrix.probe }}.mjs
-
-  mac-x64-name:
-    runs-on: macos-15-intel
-    timeout-minutes: 5
-    steps:
-      - name: machine
-        run: echo "R|M|macos-15-intel|$(uname -m) $(sw_vers -productVersion)"
+      - name: drive a real console window
+        shell: pwsh
+        run: ./trial/win/winvm-selftest.ps1
