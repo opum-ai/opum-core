@@ -33,7 +33,7 @@ jobs:
         working-directory: core
         shell: bash
         run: |
-          git -c user.name=trial -c user.email=trial@invalid merge --no-edit DEV_WITH_113
+          git -c user.name=trial -c user.email=trial@invalid merge --no-edit aab6a1d88415bb1bb5ce68e2a14529acdc776ac1
           git log --oneline -4
           bun install --frozen-lockfile --ignore-scripts
           bun run build
