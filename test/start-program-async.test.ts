@@ -198,10 +198,11 @@ posixTest("a program or a child that ignores the first signal is forced", async 
   }
 }, 30_000);
 
-posixTest("a child left behind by an ended program ends too, long before the limit", async () => {
+test("a child left holding the output doesn't hold up the result, and ends where it can", async () => {
   const left = run("leave");
   expect((await left.done).results[0]).toMatchObject({ outcome: "done", status: 0 });
-  await allGone(left.folder, 2);
+  // Windows: taskkill can't find the children of a program that has ended.
+  if (process.platform !== "win32") await allGone(left.folder, 2);
 });
 
 posixTest("Ctrl-C, SIGTERM and a closed terminal end every program, without a retry", async () => {
