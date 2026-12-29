@@ -439,6 +439,13 @@ export function verifyPackedBin(packageDir, version) {
     );
 }
 
+/** `opum setup --help` from the packed files must print the usage and exit 0. */
+export function verifyPackedSetupHelp(packageDir) {
+  const result = runPackedBin(packageDir, ["setup", "--help"]);
+  if (result.status !== 0 || !result.stdout.startsWith("Usage: opum setup [options]\n"))
+    throw new Error(`the packed bin's setup --help exited ${result.status}: ${result.stderr || result.stdout || result.error}`);
+}
+
 /**
  * OCORE-56 AC1: the strict candidate-tarball reader must accept the tarball
  * `npm pack` produced from the REAL built tree, and see exactly the files `tar`
@@ -500,6 +507,7 @@ async function main() {
       readFileSync(join(packageDir, "package.json"), "utf8"),
     );
     verifyPackedBin(packageDir, version);
+    verifyPackedSetupHelp(packageDir);
     process.stdout.write(
       `packed smoke OK: ${entry.filename}, ${jsFiles} JS files, ${readerEntries} reader entries, node ${process.version}, npm ${npmVersion}, bin printed ${version}\n`,
     );
