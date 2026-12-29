@@ -64,7 +64,7 @@ if (tool === "node") {
   process.stderr.write("warning from the stand-in\\n");
   const root = tool === "npm" ? path.join(env.STUB_PREFIX, "node_modules") : path.join(env.STUB_PREFIX, "install", "global", "node_modules");
   if (args[0] === "--version") out("11.0.0");
-  else if (args[0] === "root") out(env.STUB_ROOT ?? root);
+  else if (args[0] === "root") { if (env.STUB_ROOT_FAIL) process.exit(1); out(env.STUB_ROOT ?? root); }
   else if (args[0] === "config") out(env.STUB_LOGLEVEL || "notice");
   else if (args[0] === "pm" && args[1] === "bin") {
     if (env.STUB_BUN_EMPTY) { process.stderr.write("error: No package.json was found\\n"); process.exit(1); }
@@ -332,7 +332,6 @@ const stops: [string, string, World, (prefix: string) => string][] = [
   ["Node.js 12", "--yes", { env: { STUB_NODE_VERSION: "12.22.12" } }, () => `Opum needs Node.js 22 or newer. This computer has 12.22.12.\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
   ["no Git and no Node.js, of which Git comes first", "--yes", { tools: ["npm"] }, () => `Opum needs Git, and this computer has no Git.\nGet it from https://git-scm.com/downloads\n${REOPEN}`],
   ["a start in the folder that holds the programs", "--yes", { start: "stand ins" }, () => HIDDEN("Git")],
-  ["an npm that names no full path", "--yes", { env: { STUB_ROOT: "global" } }, () => NO_FOLDER],
   ["a Node.js that lies in the project", "--yes", { tools: ["git", "npm"], path: ["project/bin"], start: "project" }, () => HIDDEN("Node.js")],
   ["no Node.js, with winget", "--yes", { tools: ["git", "npm", "winget"] }, () => `${NO_NODE}\nInstall it with:\n  winget install OpenJS.NodeJS.LTS\n${REOPEN}`],
   ["no Node.js, without winget", "--yes", { tools: ["git", "npm"] }, () => `${NO_NODE}\nGet it from https://nodejs.org/en/download\n${REOPEN}`],
@@ -406,7 +405,9 @@ const failures: [string, World, number, RegExp | string, number][] = [
   ["the install exits non-zero", { env: { STUB_INSTALL_FAILS: "3" } }, 1, `${COULD_NOT}\nTo try again, run the same command.`, 0],
   ["the install fails over an older Core", { installed: "1.0.2", env: { STUB_INSTALL_FAILS: "3" } }, 1, `${COULD_NOT}\nTo try again, run the same command.`, 0],
   ["the install says 0 and the program is not there", { env: { STUB_NO_ENTRY: "1" } }, 1, /This file of Opum Core is missing:\n  .*opum\.cjs\nInstall Core again with:\n  npm\.cmd install -g --ignore-scripts @opum-ai\/core@1\.0\.3\nThen run the Opum command again\.$/, 0],
-  ["npm cannot say where its folder is", { env: { STUB_ROOT: "" } }, 1, "npm did not name its global folder.\nRun npm.cmd root -g to see why, then run the Opum command again.\n\nNothing was changed.", 0],
+  ["npm cannot say where its folder is", { env: { STUB_ROOT_FAIL: "1" } }, 1, "npm did not name its global folder.\nRun npm.cmd root -g to see why, then run the Opum command again.\n\nNothing was changed.", 0],
+  ["npm names no folder", { env: { STUB_ROOT: "" } }, 1, BAD_ANSWER(""), 0],
+  ["npm names no full path", { env: { STUB_ROOT: "global" } }, 1, BAD_ANSWER("global"), 0],
   ["the installed program does not start", { env: { STUB_CRASH: "1" } }, 1, /Installing Opum Core 1\.0\.3 \.\.\.$/, 0],
   ["setup exits with 6", { env: { STUB_SETUP_EXIT: "6" } }, 6, /Installing Opum Core 1\.0\.3 \.\.\.$/, 1],
   ["setup exits with 7", { env: { STUB_SETUP_EXIT: "7" } }, 7, /Installing Opum Core 1\.0\.3 \.\.\.$/, 1],

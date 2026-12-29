@@ -80,6 +80,13 @@ Lists are separated by commas: --products tasks,context
         Write-Host $text.Unchanged
         Complete-Install 1 $said
     }
+    # An answer that can't be used, shown cut and without control characters.
+    function Show-Unusable([string]$tool, [string]$answer) {
+        $shortened = $answer -replace '\p{C}', ' '
+        if ($shortened.Length -gt 80) { $shortened = $shortened.Substring(0, 80) }
+        Write-Host ($text.BadAnswer -f $tool, $shortened)
+        Complete-Install 1
+    }
     function Find-Program([string]$name) {
         Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
     }
@@ -338,6 +345,8 @@ Lists are separated by commas: --products tasks,context
             $shown = 'npm.cmd install -g --ignore-scripts '
         }
         if (-not $other -and -not (Test-Folder $root)) {
+            # npm answered, but with no full path.
+            if ($name -eq 'npm' -and $npmRoot.Code -eq 0) { return Show-Unusable $name $root }
             return Show-Stop ($text.NoFolder -f $name, $asked)
         }
 
@@ -411,10 +420,7 @@ Lists are separated by commas: --products tasks,context
             $wanted = $answer.Text
             # The number goes on a command line, so nothing but a number passes.
             if ($wanted -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') {
-                $shortened = $wanted -replace '\p{C}', ' '
-                if ($shortened.Length -gt 80) { $shortened = $shortened.Substring(0, 80) }
-                Write-Host ($text.BadAnswer -f $name, $shortened)
-                return Complete-Install 1
+                return Show-Unusable $name $wanted
             }
         }
 
