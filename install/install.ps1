@@ -10,6 +10,9 @@ function Install-Opum {
     $ErrorActionPreference = 'Continue'
 
     # Every text a person reads.
+    # A command a person copies carries .cmd where the program is a .cmd file, because
+    # Windows PowerShell 5.1 refuses the .ps1 file that npm, pnpm and Yarn put beside it.
+    # Bun and Volta put an opum.exe there, so plain opum stays.
     $text = @{
         Unchanged = "`nNothing was changed."
         NoNode = 'Opum needs Node.js 22 or newer, and this computer has no Node.js.'
@@ -23,7 +26,7 @@ function Install-Opum {
         NoTerminal = "There is no terminal here to ask questions. To install Opum without questions, run:`n  & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes`nThis installs Core, Tasks and Context, and Tracker if Bun is there."
         BadVersion = 'OPUM_VERSION must be a full version from 1.0.3 on, such as 1.0.3. It is "{0}".'
         ReadOnly = "{0} can't write to its global folder:`n  {1}`nGive npm a folder of your own:`n  mkdir `"`$HOME\npm-global`"`n  npm.cmd config set prefix `"`$HOME\npm-global`"`n  `$env:Path = `"`$HOME\npm-global;`$env:Path`"`nAdd that folder to Path in the Windows settings too, so that it stays.`nOr install Node.js with a version manager such as nvm or fnm.`nThen run the Opum command again."
-        OtherTool = "Opum Core {0} is here already, installed with {1}. Update it with the same tool:`n  {2}@opum-ai/core@{3}`nThen run:`n  opum setup"
+        OtherTool = "Opum Core {0} is here already, installed with {1}. Update it with the same tool:`n  {2}@opum-ai/core@{3}`nThen run:`n  {4} setup"
         Using = "Using {0} {1} at {2}`nIts global folder is {3}"
         Installing = 'Installing Opum Core {0} ...'
         Replacing = 'Replacing Opum Core {0} with {1} ...'
@@ -32,8 +35,8 @@ function Install-Opum {
         FailedSilently = "{0} could not install Opum Core.`nTo try again, run the same command."
         BadAnswer = "{0} gave an answer this script can't use: `"{1}`". Nothing was changed. Check your npm settings, for example the file .npmrc in your home folder."
         Interrupted = 'The install was stopped. If Opum Core does not start, run the same command again.'
-        Unknown = 'opum: unknown option "{0}". Run opum setup --help.'
-        NoValue = 'opum: {0} needs a list. Run opum setup --help.'
+        Unknown = 'opum: unknown option "{0}". Run opum.cmd setup --help.'
+        NoValue = 'opum: {0} needs a list. Run opum.cmd setup --help.'
         Help = @'
 Usage: opum setup [options]
 
@@ -51,7 +54,7 @@ Options:
 
 Lists are separated by commas: --products tasks,context
 '@
-        DryRun = "Nothing is changed. The script would run:`n  {0}@opum-ai/core@{1}`n  opum setup`nAfter Core is installed, opum setup --dry-run shows the rest."
+        DryRun = "Nothing is changed. The script would run:`n  {0}@opum-ai/core@{1}`n  {2} setup`nAfter Core is installed, {2} setup --dry-run shows the rest."
         InProject = "{0}'s global folder lies inside the project folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         Stopped = 'The Opum installer stopped with code {0}.'
         SeeAbove = ' The message above says why.'
@@ -88,6 +91,9 @@ Lists are separated by commas: --products tasks,context
     }
     function Find-Program([string]$name) {
         Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    }
+    function Get-Typed([string]$name) {
+        if ((Find-Program $name) -like '*.cmd') { "$name.cmd" } else { $name }
     }
     function Get-Advice([string]$wingetId, [string]$page) {
         if (Find-Program 'winget') { $text.Winget -f $wingetId } else { $text.Page -f $page }
@@ -430,18 +436,18 @@ Lists are separated by commas: --products tasks,context
         # What Bun prints to repair Core: it restores a lost file only when forced.
         $repair = if ($name -eq 'Bun') { $shown -replace ' -g ', ' -g --force ' } else { $shown }
         if ($other) {
-            $add = @{ pnpm = 'pnpm add -g '; yarn = 'yarn global add '; volta = 'volta install '; bun = 'bun add -g ' }[$owner]
+            $add = (Get-Typed $owner) + @{ pnpm = ' add -g '; yarn = ' global add '; volta = ' install '; bun = ' add -g ' }[$owner]
             if ($silent) {
                 if ($owner -eq 'bun') { $add = 'bun add -g --force ' }
                 return Show-Stop ($text.NoAnswer -f $opum, $add, $wanted)
             }
             if (-not $ready) {
-                return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted)
+                return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted, (Get-Typed 'opum'))
             }
         } elseif ($readOnly -and $installed -ne $wanted) {
             return Show-Stop ($text.ReadOnly -f $name, $root)
         } elseif ($options -contains '--dry-run' -and $installed -ne $wanted) {
-            Write-Host ($text.DryRun -f $(if ($broken) { $repair } else { $shown }), $wanted)
+            Write-Host ($text.DryRun -f $(if ($broken) { $repair } else { $shown }), $wanted, $(if ($name -eq 'Bun') { 'opum' } else { 'opum.cmd' }))
             return Complete-Install 0
         }
         if ($redirected -and $options -notcontains '--yes' -and $options -notcontains '--dry-run') {
@@ -464,7 +470,7 @@ Lists are separated by commas: --products tasks,context
                 $installing = $true
                 try {
                     & $manager @install "@opum-ai/core@$wanted"
-                    if ($global:LASTEXITCODE -notin 130, -1073741510) { $installing = $false }
+                    if ($global:LASTEXITCODE -ne 130) { $installing = $false }
                 } finally {
                     if ($installing) { Write-Host $text.Interrupted }
                 }

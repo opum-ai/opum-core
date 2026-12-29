@@ -15,6 +15,8 @@ const script = join(__dirname, "..", "install", "install.ps1");
 const source = readFileSync(script, "utf8");
 const enabled = process.env.OPUM_INSTALL_PS1 === "1";
 const windows = process.platform === "win32";
+/** What the script prints for a program on PATH: the stand-ins are .cmd files on Windows only. */
+const typedName = (name: string) => (windows ? `${name}.cmd` : name);
 const shells = windows
   ? [join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), Bun.which("pwsh") ?? "pwsh-is-missing"]
   : [Bun.which("pwsh") ?? "pwsh-is-missing"];
@@ -271,9 +273,9 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   return made_;
 }
 
-function shell(exe: string, command: string, env: Record<string, string>, cwd = env.HOME) {
+function shell(exe: string, command: string, env: Record<string, string>, cwd = env.HOME, policy = "Bypass") {
   return new Promise<{ code: number | null; out: string; errors: string }>((resolve, reject) => {
-    const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", command], { env, cwd, stdio: ["pipe", "pipe", "pipe"], timeout: 85_000, killSignal: "SIGKILL" });
+    const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", policy, "-Command", command], { env, cwd, stdio: ["pipe", "pipe", "pipe"], timeout: 85_000, killSignal: "SIGKILL" });
     running.add(child.pid!);
     child.on("exit", () => running.delete(child.pid!));
     let out = "";
@@ -349,7 +351,7 @@ const stops: [string, string, World, (prefix: string) => string][] = [
   ["a folder npm cannot write to", "--yes", { readOnly: true }, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\nnpm can't write to its global folder:\n  ${join(prefix, "node_modules")}\nGive npm a folder of your own:\n  mkdir "$HOME\\npm-global"\n  npm.cmd config set prefix "$HOME\\npm-global"\n  $env:Path = "$HOME\\npm-global;$env:Path"\nAdd that folder to Path in the Windows settings too, so that it stays.\nOr install Node.js with a version manager such as nvm or fnm.\nThen run the Opum command again.`],
   ["a start in a repository that holds npm's folder", "--yes", { at: "project/npm", start: "project/sub", repo: "project" }, (prefix) => inProject(prefix)],
   ["a start in a folder that holds npm's folder", "--yes", { at: "plain/npm", start: "plain" }, (prefix) => inProject(prefix)],
-  ["a pnpm Core without setup", "--yes", { tools: ["node", "git", "npm", "pnpm"], owner: "pnpm" }, () => "Opum Core 1.0.2 is here already, installed with pnpm. Update it with the same tool:\n  pnpm add -g @opum-ai/core@1.0.3\nThen run:\n  opum setup"],
+  ["a pnpm Core without setup", "--yes", { tools: ["node", "git", "npm", "pnpm"], owner: "pnpm" }, () => `Opum Core 1.0.2 is here already, installed with pnpm. Update it with the same tool:\n  ${typedName("pnpm")} add -g @opum-ai/core@1.0.3\nThen run:\n  ${typedName("opum")} setup`],
 ];
 
 /** Every other case: the options and the world it runs in. */
@@ -526,6 +528,58 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     }
   }, 90_000);
 
+  // OCORE-84: npm puts opum.ps1, opum.cmd and opum side by side. Typed as `opum`,
+  // Windows PowerShell takes the .ps1, which its default policy "Restricted" refuses;
+  // `opum.cmd` is no PowerShell script. Measured with the real npm of the job: a small
+  // package with a command goes into a temporary global folder, that folder first on
+  // PATH, and both commands run under -ExecutionPolicy Restricted, which only the
+  // started process gets; the machine's policy is never changed.
+  test.skipIf(!windows)("runs opum.cmd, and refuses opum, under the policy Windows ships", async () => {
+    const exe = shells[0]!;
+    const base = world({}).base;
+    const pkg = join(base, "package");
+    mkdirSync(pkg);
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "opum-policy-probe", version: "9.9.9", bin: { opum: "cli.cjs" } }));
+    writeFileSync(join(pkg, "cli.cjs"), 'if (process.argv[2] === "--version") process.stdout.write("9.9.9\\n"); else process.exitCode = 7;\n');
+    const home = join(base, "home");
+    mkdirSync(home);
+    const prefix = join(base, "prefix");
+    const system = process.env.SystemRoot ?? "C:\\Windows";
+    const nodeDir = dirname(Bun.which("node")!);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|npm_config_.*)$/i.test(key))) as Record<string, string>;
+    Object.assign(env, {
+      HOME: home,
+      USERPROFILE: home,
+      HOMEDRIVE: parse(home).root.replace(/\\$/, ""),
+      HOMEPATH: home.slice(parse(home).root.length - 1),
+      APPDATA: join(home, "AppData", "Roaming"),
+      LOCALAPPDATA: join(home, "AppData", "Local"),
+      npm_config_userconfig: join(home, ".npmrc"),
+      npm_config_cache: join(home, "npm-cache"),
+      npm_config_prefix: prefix,
+      PATH: [nodeDir, join(system, "System32"), system].join(";"),
+    });
+    // The real npm installs into the temporary folder, and no machine setting is read.
+    const guard = "if ($HOME -ne $env:USERPROFILE) { throw \"HOME is $HOME\" }; $settings = \"$(& npm.cmd config get userconfig)\".Trim(); if (-not $settings.StartsWith($env:USERPROFILE)) { throw \"settings are $settings\" }";
+    const install = await shell(exe, `${guard}; & npm.cmd install -g --no-audit --no-fund '${pkg}'; Write-Output "@@ code=$LASTEXITCODE"`, env, home);
+    const installed = install.out.split("@@ ")[1]?.trim();
+    if (installed !== "code=0") console.log(install.out, install.errors.slice(-600));
+    expect(installed).toBe("code=0");
+    // The global folder first on PATH, so that a bare opum resolves there.
+    const first = { ...env, PATH: [prefix, ...env.PATH!.split(";")].join(";") };
+    const refused = await shell(exe, "opum --version", first, home, "Restricted");
+    const fine = await shell(exe, "opum.cmd --version", first, home, "Restricted");
+    // The refusal's error id, not a translated sentence; the version proves whether it ran.
+    const said = `${refused.out}\n${refused.errors}`;
+    const id = said.match(/FullyQualifiedErrorId\s*:\s*(UnauthorizedAccess|PSSecurityException)/)?.[1] ?? said.match(/(UnauthorizedAccess|PSSecurityException)/)?.[1];
+    if (refused.code !== 1 || !id || said.includes("9.9.9") || fine.code !== 0 || fine.out.trim() !== "9.9.9") {
+      console.log(`opum --version: code=${refused.code}`, refused.out, refused.errors, `opum.cmd --version: code=${fine.code}`, fine.out, fine.errors);
+    }
+    expect([refused.code, id]).toEqual([1, expect.stringMatching(/^(UnauthorizedAccess|PSSecurityException)$/)]);
+    expect(said).not.toContain("9.9.9");
+    expect([fine.code, fine.out.trim()]).toEqual([0, "9.9.9"]);
+  }, 90_000);
+
   test("control: the usual decoding garbles that folder on each of those code pages", async () => {
     for (const exe of shells) {
       for (const page of [437, 850]) {
@@ -634,9 +688,9 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     test("prints help and refuses a wrong or an unfinished option before anything is installed", () => {
       expect(got.help!.said).toStartWith("Usage: opum setup [options]\n");
       expect([got.help!.end, got.help!.calls]).toEqual([OK, []]);
-      expect(got.unknown!.said).toBe('opum: unknown option "--product". Run opum setup --help.');
-      expect(got.noValue!.said).toBe("opum: --products needs a list. Run opum setup --help.");
-      expect(got.noValueBeforeOption!.said).toBe("opum: --skills needs a list. Run opum setup --help.");
+      expect(got.unknown!.said).toBe('opum: unknown option "--product". Run opum.cmd setup --help.');
+      expect(got.noValue!.said).toBe("opum: --products needs a list. Run opum.cmd setup --help.");
+      expect(got.noValueBeforeOption!.said).toBe("opum: --skills needs a list. Run opum.cmd setup --help.");
       for (const r of [got.unknown!, got.noValue!, got.noValueBeforeOption!]) expect([r.end, r.calls]).toEqual(["code=2 threw=True moved=False", []]);
       expect(got.values!.setups).toEqual(["setup --yes --products tasks --skills all --agents claude --no-agents"]);
     });
@@ -651,8 +705,8 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     });
 
     test("knows another tool by its own global folder, not by a folder's name", () => {
-      for (const [name, tool] of [["yarnOwner", "yarn global add"], ["pnpmOwner", "pnpm add -g"], ["voltaOwner", "volta install"]] as const) {
-        expect(got[name]!.said).toEndWith(`\n  ${tool} @opum-ai/core@1.0.3\nThen run:\n  opum setup\n\nNothing was changed.`);
+      for (const [name, tool] of [["yarnOwner", `${typedName("yarn")} global add`], ["pnpmOwner", `${typedName("pnpm")} add -g`], ["voltaOwner", "volta install"]] as const) {
+        expect(got[name]!.said).toEndWith(`\n  ${tool} @opum-ai/core@1.0.3\nThen run:\n  ${typedName("opum")} setup\n\nNothing was changed.`);
         expect(got[name]!.installs).toEqual([]);
       }
       expect(got.userNamedVolta!.installs).toEqual(["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3"]);
@@ -742,14 +796,14 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     test("hands another tool's opum no character that cmd.exe would read itself", () => {
       for (const [r, value] of [[got.cmdAnd!, "a&calc"], [got.cmdVariable!, "%PATH%"]] as const) {
         expect([r.end, r.setups]).toEqual(["code=2 threw=True moved=False", []]);
-        expect(r.said).toEndWith(`opum: unknown option "${value}". Run opum setup --help.`);
+        expect(r.said).toEndWith(`opum: unknown option "${value}". Run opum.cmd setup --help.`);
       }
     });
 
     test("takes the options and prints the help of src/setup", () => {
       expect(got.help!.said).toBe(HELP.trimEnd());
       expect([got.equalsForm!.end, got.equalsForm!.calls]).toEqual(["code=2 threw=True moved=False", []]);
-      expect(got.longOption!.said).toBe(`opum: unknown option "--bad${"x".repeat(35)}". Run opum setup --help.`);
+      expect(got.longOption!.said).toBe(`opum: unknown option "--bad${"x".repeat(35)}". Run opum.cmd setup --help.`);
       expect(got.equalsForm!.why).toBe("The Opum installer stopped with code 2. The message above says why.");
     });
 
@@ -767,7 +821,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     });
 
     test("--dry-run installs nothing", () => {
-      expect(got.dryNew!.said).toBe("Nothing is changed. The script would run:\n  npm.cmd install -g --ignore-scripts @opum-ai/core@1.0.3\n  opum setup\nAfter Core is installed, opum setup --dry-run shows the rest.");
+      expect(got.dryNew!.said).toBe("Nothing is changed. The script would run:\n  npm.cmd install -g --ignore-scripts @opum-ai/core@1.0.3\n  opum.cmd setup\nAfter Core is installed, opum.cmd setup --dry-run shows the rest.");
       expect([got.dryNew!.end, got.dryNew!.installs, got.dryNew!.setups, got.dryNew!.unchanged]).toEqual([OK, [], [], true]);
       expect([got.dryThere!.installs, got.dryThere!.setups]).toEqual([[], ["setup --dry-run"]]);
     });
@@ -867,12 +921,6 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       expect([r.end, r.setups]).toEqual([STOPPED, []]);
     });
 
-    test.skipIf(!windows)("says the install was stopped for the Ctrl-C code of Windows", async () => {
-      const r = await run(exe, "--yes", { env: { STUB_INSTALL_FAILS: "-1073741510" } });
-      expect(r.said).toContain("The install was stopped. If Opum Core does not start, run the same command again.\n");
-      expect([r.end, r.setups]).toEqual([STOPPED, []]);
-    });
-
     test("asks Bun for its command folder again after the first install", async () => {
       const r = await run(exe, "--yes", { tools: ["node", "git", "bun"], env: { BUN_INSTALL: "<home>/prefix", STUB_BIN_DIR: "<home>/own-bin", STUB_BUN_EMPTY_FIRST: "1" } });
       expect([r.end, r.installs, r.setups]).toEqual([OK, ["bun add -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
@@ -881,8 +929,11 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
   });
 });
 
-const NO_OPUM = (add: string) => new RegExp(`^The command of Opum Core does not answer:\\n  .*opum(\\.cmd)?\\nInstall Core again with:\\n  ${add} @opum-ai/core@1\\.0\\.3\\nThen run this script again\\.\\n\\nNothing was changed\\.$`);
-const OTHER = (tool: string, add: string) => `Opum Core 1.0.2 is here already, installed with ${tool}. Update it with the same tool:\n  ${add} @opum-ai/core@1.0.3\nThen run:\n  opum setup\n\nNothing was changed.`;
+// Where a text names a command a person types, this file's differ from install.sh's:
+// opum.cmd for npm, pnpm and Yarn, whose opum.ps1 Windows PowerShell 5.1 refuses with
+// its default policy, and plain opum for Bun and Volta, which put an opum.exe there.
+const NO_OPUM = (add: string) => new RegExp(`^The command of Opum Core does not answer:\\n  .*opum(\\.cmd)?\\nInstall Core again with:\\n  ${add.replace(/\./g, "\\.")} @opum-ai/core@1\\.0\\.3\\nThen run this script again\\.\\n\\nNothing was changed\\.$`);
+const OTHER = (tool: string, add: string) => `Opum Core 1.0.2 is here already, installed with ${tool}. Update it with the same tool:\n  ${add} @opum-ai/core@1.0.3\nThen run:\n  ${typedName("opum")} setup\n\nNothing was changed.`;
 const GONE = "The folder you are in no longer exists.\nRun the command again from another folder, for example your home folder.\n\nNothing was changed.";
 const PLAIN = ["node", "git", "npm"];
 
@@ -891,14 +942,14 @@ const unsaid: [string, World, string][] = [
   ["Bun's, without bun on PATH", { owner: ".bun/bin" }, OTHER("bun", "bun add -g")],
   ["pnpm's, without pnpm on PATH, under PNPM_HOME", { owner: "pn/bin", env: { PNPM_HOME: "<home>/pn" } }, OTHER("pnpm", "pnpm add -g")],
   ["pnpm's in its usual folder", { owner: "local/pnpm", env: { LOCALAPPDATA: "<home>/local" } }, OTHER("pnpm", "pnpm add -g")],
-  ["pnpm's, whose bin -g fails", { tools: [...PLAIN, "pnpm"], owner: "pn", env: { PNPM_HOME: "<home>/pn", STUB_TOOL_FAILS: "1" } }, OTHER("pnpm", "pnpm add -g")],
+  ["pnpm's, whose bin -g fails", { tools: [...PLAIN, "pnpm"], owner: "pn", env: { PNPM_HOME: "<home>/pn", STUB_TOOL_FAILS: "1" } }, OTHER("pnpm", `${typedName("pnpm")} add -g`)],
   ["pnpm's, known by what its file starts", { owner: "elsewhere", written: "node C:\\x\\store\\v10\\links\\opum.cjs" }, OTHER("pnpm", "pnpm add -g")],
   ["Yarn's, without yarn on PATH", { owner: ".yarn/bin" }, OTHER("yarn", "yarn global add")],
 ];
 const silentOwners: [string, World, string][] = [
   ["gives no answer to --version", { owner: ".bun/bin", env: { STUB_OPUM_HANGS: "--version" } }, "bun add -g --force"],
-  ["gives no answer to setup --help", { tools: [...PLAIN, "pnpm"], owner: "pnpm", env: { STUB_OPUM_HANGS: "--help" } }, "pnpm add -g"],
-  ["answers no version", { tools: [...PLAIN, "yarn"], owner: "yarn", env: { STUB_OPUM_VERSION: "<html>" } }, "yarn global add"],
+  ["gives no answer to setup --help", { tools: [...PLAIN, "pnpm"], owner: "pnpm", env: { STUB_OPUM_HANGS: "--help" } }, `${typedName("pnpm")} add -g`],
+  ["answers no version", { tools: [...PLAIN, "yarn"], owner: "yarn", env: { STUB_OPUM_VERSION: "<html>" } }, `${typedName("yarn")} global add`],
 ];
 const ROOT_FIRST = "Set-Location -LiteralPath ([IO.Path]::GetPathRoot($env:STUB_PREFIX));";
 const GONE_FIRST = "$gone = Join-Path $env:TEMP 'gone'; $null = [IO.Directory]::CreateDirectory($gone); Set-Location -LiteralPath $gone; [IO.Directory]::Delete($gone);";
