@@ -376,6 +376,26 @@ function resolveShimExe(shimPath: string): string | null {
   }
 }
 
+/** What npm answered for each `npm.cmd` or `npx.cmd` in this run; empty for none. */
+const npmPrefixes = new Map<string, string>();
+
+/** The global folder as npm names it, or an empty string. Asked once per run. */
+function npmPrefix(shimPath: string, bin: string, env: LaunchEnv): string {
+  const known = npmPrefixes.get(shimPath);
+  if (known !== undefined) return known;
+  const script = join(bin, "npm-prefix.js");
+  // In the shim's folder: in a project, npm would take `prefix` from its .npmrc.
+  const asked = startProgram(
+    env.execPath ?? process.execPath,
+    isFile(script) ? [script] : [join(bin, "npm-cli.js"), "prefix", "-g"],
+    { cwd: dirname(shimPath), timeout: 5_000, killSignal: "SIGKILL" },
+    env,
+  );
+  const said = asked.status === 0 ? (asked.stdout.trim().split(/\r?\n/).pop() ?? "") : "";
+  npmPrefixes.set(shimPath, said);
+  return said;
+}
+
 /**
  * `npm.cmd` and `npx.cmd` run the npm of npm's global folder, when there is one,
  * before the one Node came with, and so does Core. They ask npm for that folder.
@@ -383,15 +403,7 @@ function resolveShimExe(shimPath: string): string | null {
 function globalNpmEntry(shimPath: string, bundled: string, env: LaunchEnv): string {
   const tool = /^(npm|npx)\.cmd$/i.exec(basename(shimPath))?.[1]?.toLowerCase();
   if (tool === undefined || basename(bundled) !== `${tool}-cli.js`) return bundled;
-  const bin = dirname(bundled);
-  const script = join(bin, "npm-prefix.js");
-  const asked = startProgram(
-    env.execPath ?? process.execPath,
-    isFile(script) ? [script] : [join(bin, "npm-cli.js"), "prefix", "-g"],
-    { cwd: dirname(shimPath), timeout: 15_000, killSignal: "SIGKILL" },
-    env,
-  );
-  const prefix = asked.status === 0 ? asked.stdout.trim().split(/\r?\n/).pop() : "";
+  const prefix = npmPrefix(shimPath, dirname(bundled), env);
   if (!prefix || !isAbsolute(prefix)) return bundled;
   const entry = join(prefix, "node_modules", "npm", "bin", `${tool}-cli.js`);
   if (!isFile(entry)) return bundled;

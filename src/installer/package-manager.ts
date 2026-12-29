@@ -119,7 +119,6 @@ function runPlan(
     platform: env.platform,
     comspec: env.comspec,
     systemRoot: env.systemRoot,
-    path: env.path,
     startFolder: env.startFolder,
     home: env.home,
   };
