@@ -491,7 +491,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     });
 
     test("installs below a home with letters outside ASCII, on any code page and without a console", () => {
-      expect(foreign.map((r) => [r.end, r.installs.length, r.setups])).toEqual(Array(5).fill([OK, 1, ["setup --yes"]]));
+      expect(foreign.map((r) => [r.end, r.installs.length, r.setups, r.end === OK ? "" : r.why])).toEqual(Array(5).fill([OK, 1, ["setup --yes"], ""]));
     });
 
     test("leaves a current Core, replaces an older one and takes OPUM_VERSION", () => {
