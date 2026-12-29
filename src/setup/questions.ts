@@ -2,7 +2,7 @@
  * The questions of `opum setup` in a terminal: yes or no, and a numbered list.
  *
  * One readline serves the questions that follow each other, so that lines typed
- * ahead aren't lost. `close()` must run before a program is started: while a
+ * ahead aren't lost. What was typed while nothing was read is dropped. `close()` must run before a program is started: while a
  * readline is open, Ctrl-C is a key and not a signal, so nothing else hears it.
  *
  * Ctrl-C, the end of input, a closed terminal and a stop signal all answer null.
@@ -56,6 +56,8 @@ const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Questions {
   let reader: Interface | null = null;
   let stopped = false;
+  let asking = false;
+  let listening = false;
   const typedAhead: string[] = [];
   let waiting: ((line: string | null) => void) | null = null;
 
@@ -65,20 +67,25 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     resolve?.(line);
   };
 
+  const listen = (on: boolean): void => {
+    if (on === listening) return;
+    listening = on;
+    for (const signal of STOP_SIGNALS) process[on ? "on" : "off"](signal, stop);
+  };
+
   const release = (): void => {
     const open = reader;
     reader = null;
     typedAhead.length = 0;
-    if (open === null) return;
-    for (const signal of STOP_SIGNALS) process.off(signal, stop);
-    open.close();
+    listen(false);
+    open?.close();
   };
 
   function stop(): void {
     if (stopped) return;
     stopped = true;
     // The caller's words begin on a line of their own.
-    if (waiting !== null) output.write("\n");
+    if (asking) output.write("\n");
     answer(null);
     release();
   }
@@ -90,32 +97,70 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
   // Kept after close: writing to a terminal that is gone must not end setup with a stack trace.
   input.on("error", stop);
   output.on("error", stop);
+  // Before readline's own listener: at the end it hands over a half line as if it had been entered.
+  input.on("end", stop);
 
-  const open = (): Interface => {
+  /** What waits in the terminal was typed before the question: an Enter there would answer it. */
+  const dropWaiting = async (terminal: NodeJS.ReadStream): Promise<void> => {
+    const drop = (data: unknown): void => {
+      // Ctrl-C and Ctrl-D still stop.
+      if (/[\x03\x04]/.test(String(data))) stop();
+    };
+    terminal.setRawMode(true);
+    terminal.on("data", drop).resume();
+    await new Promise((later) => setTimeout(later, 30));
+    terminal.off("data", drop);
+    if (!stopped) return;
+    terminal.setRawMode(false);
+    terminal.pause();
+  };
+
+  /** Leaves no reader behind after a stop, so a later question answers at once. */
+  const open = async (): Promise<void> => {
+    if (stopped) return;
+    listen(true);
+    const terminal = input as NodeJS.ReadStream;
+    if (terminal.isTTY) await dropWaiting(terminal);
+    if (stopped) return;
     const made = createInterface({ input, output });
-    made.on("line", (line) => (waiting === null ? void typedAhead.push(line) : answer(line)));
+    made.on("line", (line) => {
+      if (stopped) return;
+      if (waiting === null) typedAhead.push(line);
+      else answer(line);
+    });
+    // Ctrl-Z does nothing at a question: it would end setup without a word, or hang `curl | sh`.
+    made.on("SIGTSTP", () => {});
     made.on("error", stop);
     // Ctrl-C, Ctrl-D or the end of input; our own `release()` has let go of the reader first.
     made.on("close", () => {
       if (reader === made) stop();
     });
-    for (const signal of STOP_SIGNALS) process.on(signal, stop);
-    return made;
+    reader = made;
   };
 
-  const ask = (prompt: string): Promise<string | null> =>
-    new Promise((resolve) => {
-      if (stopped) return resolve(null);
-      reader ??= open();
+  const ask = async (prompt: string): Promise<string | null> => {
+    asking = true;
+    if (reader === null) await open();
+    const line = await new Promise<string | null>((resolve) => {
+      if (reader === null) return resolve(null);
       reader.setPrompt(prompt);
       reader.prompt();
       const early = typedAhead.shift();
       if (early === undefined) waiting = resolve;
       else {
-        output.write(`${early}\n`);
+        output.write(`${shown(early)}\n`);
         resolve(early);
       }
     });
+    asking = false;
+    return line;
+  };
+
+  /** After a wrong answer, what was pasted or typed behind it answers nothing. */
+  const wrong = (text: string): void => {
+    typedAhead.length = 0;
+    output.write(text);
+  };
 
   return {
     async confirm(question) {
@@ -124,7 +169,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
         if (line === null) return null;
         const value = parseYesNo(line);
         if (value !== null) return value;
-        output.write(ANSWER_Y_OR_N);
+        wrong(ANSWER_Y_OR_N);
       }
     },
     async pick(list, items) {
@@ -136,7 +181,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
         if (line === null) return null;
         const picked = parsePick(line, items);
         if ("names" in picked) return picked.names;
-        output.write("wrongNumber" in picked ? noSuchNumber(picked.wrongNumber) : noSuchName(picked.wrongName));
+        wrong("wrongNumber" in picked ? noSuchNumber(picked.wrongNumber) : noSuchName(picked.wrongName));
       }
     },
     close() {

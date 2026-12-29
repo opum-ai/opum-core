@@ -3,8 +3,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 
-import { parsePick, parseYesNo } from "../src/setup/questions.js";
+import { openQuestions, parsePick, parseYesNo } from "../src/setup/questions.js";
 import { PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js";
 
 /**
@@ -27,6 +28,11 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
 (async () => {
   const questions = openQuestions(process.stdin, process.stdout);
   for (const step of spec) {
+    if (step.fail) {
+      // A stream that fails, as a terminal that is gone does.
+      setTimeout(() => process[step.fail].emit("error", new Error("gone")), 200);
+      continue;
+    }
     if (step.close) {
       if (!questions.close()) continue;
       process.stdout.write("STOPPED\\n"); process.exitCode = 130; break;
@@ -40,7 +46,11 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
       continue;
     }
     const reply = step.list ? await questions.pick(step.list, step.items) : await questions.confirm(step.ask);
-    if (reply === null) { process.stdout.write("STOPPED\\n"); process.exitCode = 130; break; }
+    if (reply === null) {
+      process.stdout.write("STOPPED\\n"); process.exitCode = 130;
+      if (step.on) continue;
+      break;
+    }
     say("RESULT " + JSON.stringify(reply));
   }
   questions.close();
@@ -99,6 +109,10 @@ for step in spec["steps"]:
         os.write(fd, step["send"].encode())
     elif "signal" in step:
         os.kill(pid, getattr(signal, step["signal"]))
+    elif "sleep" in step:
+        last = time.time() + step["sleep"]
+        while time.time() < last:
+            read(0.02)
     elif "hangup" in step:
         os.close(fd)
         open_ = False
@@ -147,7 +161,7 @@ function specFile(spec: object[]): string {
   return file;
 }
 
-type Step = { expect: string } | { send: string } | { signal: string } | { hangup: true } | { file: string };
+type Step = { expect: string } | { send: string } | { signal: string } | { hangup: true } | { file: string } | { sleep: number };
 interface Seen {
   readonly status: number | null;
   readonly failed: string | null;
@@ -167,6 +181,9 @@ function terminal(spec: object[], steps: Step[], more: { columns?: number; comma
   if (done.status !== 0) throw new Error(done.stderr);
   return JSON.parse(done.stdout) as Seen;
 }
+
+/** Without the codes that move the cursor. */
+const plain = (text: string): string => text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
 
 const results = (text: string): string[] =>
   text.split(/\r?\n/).filter((line) => line.startsWith("RESULT ")).map((line) => line.slice(7));
@@ -214,7 +231,8 @@ describe("answers", () => {
 
   test("what is printed back has no control characters and is short", () => {
     expect(parsePick("ya\u001bml\u0007\u202e", ITEMS)).toEqual({ wrongName: "yaml" });
-    expect(parsePick("x".repeat(500), ITEMS)).toEqual({ wrongName: "x".repeat(40) });
+    expect(parsePick("a\u009bb\u200fc\u2066d\u0090e", ITEMS)).toEqual({ wrongName: "abcde" });
+    expect(parsePick("x".repeat(50_000), ITEMS)).toEqual({ wrongName: "x".repeat(40) });
     expect(parsePick("9".repeat(500), ITEMS)).toEqual({ wrongNumber: "9".repeat(40) });
     // Whole characters, also those of two units.
     expect(parsePick("\u{1F600}".repeat(50), ITEMS)).toEqual({ wrongName: "\u{1F600}".repeat(40) });
@@ -227,6 +245,19 @@ describe("answers", () => {
   });
 });
 
+// A stand-in for a terminal: the moment in which waiting input is dropped is too short to type into.
+test("Ctrl-C and Ctrl-D that arrive while waiting input is dropped still stop", async () => {
+  for (const key of ["\x03", "\x04"]) {
+    const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => {} });
+    const output = new PassThrough();
+    const answer = openQuestions(input, output).confirm("One?");
+    input.write(key);
+    expect(await answer).toBeNull();
+    // No question was shown; only the line end before the words of the caller.
+    expect(String(output.read())).toBe("\n");
+  }
+}, 5_000);
+
 describe("over a pipe, on every system", () => {
   const piped = (spec: object[], input: string) =>
     spawnSync("node", [join(base, "harness.js"), specFile(spec)], { input, encoding: "utf8", timeout: 20_000 });
@@ -235,6 +266,12 @@ describe("over a pipe, on every system", () => {
     const done = piped([{ ask: TASKS }, { ask: TASKS }, { list: SKILLS, items: ITEMS }], "n\r\n\r\n2\r\n");
     expect(results(done.stdout)).toEqual(["false", "true", '["proof-skills"]']);
     expect(done.status).toBe(0);
+  });
+
+  test("a last line without its end is no answer", () => {
+    const done = piped([{ ask: TASKS }], "y");
+    expect(results(done.stdout)).toEqual([]);
+    expect(done.status).toBe(130);
   });
 
   test("the end of input stops with 130", () => {
@@ -310,7 +347,110 @@ describe.skipIf(!posix)("in a terminal", () => {
     const seen = terminal([{ ask: "One?" }, { ask: "Two?" }, { ask: "Three?" }], [{ expect: "One?" }, { send: "n\ry\rn\r" }]);
     ended(seen, 0);
     expect(results(seen.text)).toEqual(["false", "true", "false"]);
+    // An answer that was typed ahead is shown behind its question.
+    expect(plain(seen.text)).toContain("Two?y");
+    expect(plain(seen.text)).toContain("Three?n");
   });
+
+  test("an answer typed ahead is shown without control characters", () => {
+    const seen = terminal([{ ask: "One?" }, { ask: "Two?" }], [{ expect: "One?" }, { send: "n\ry\u009bes\r" }, { expect: "Please answer" }, { send: "n\r" }]);
+    ended(seen, 0);
+    expect(plain(seen.text)).toContain("Two?yes");
+    expect(seen.text).not.toContain("Two?y\u009b");
+  });
+
+  test("pasted text answers no question after the first wrong line", () => {
+    const asked = [{ ask: "One?" }, { ask: "Two?" }, { ask: "Three?" }];
+    const seen = terminal(asked, [
+      { expect: "One?" },
+      { send: "Dear Sam,\r\rhow are you\r\ryes\r" },
+      { expect: "Please answer y or n." },
+      { expect: "One?" },
+      { send: "n\r" },
+      { expect: "Two?" },
+      { send: "n\r" },
+      { expect: "Three?" },
+      { send: "n\r" },
+    ]);
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "false", "false"]);
+  });
+
+  test("Enter pressed while nothing is read answers nothing", () => {
+    const seen = terminal(
+      [{ ask: "One?" }, { close: true }, { wait: 500 }, { ask: "Two?" }],
+      [{ expect: "One?" }, { send: "n\r" }, { expect: "WAITING" }, { send: "\r\ry\r" }, { expect: "Two?" }, { send: "n\r" }],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "false"]);
+  });
+
+  for (const [how, command] of [
+    ["", undefined],
+    [" through `curl | sh`", (run: string) => `echo ${quoted(`${run} </dev/tty`)} | sh`],
+    // A shell that would take the terminal back, and then hand it over again with `fg`.
+    [" in a shell with job control", (run: string) => `set -m; ${run}; code=$?; if [ $code -gt 140 ]; then fg; else exit $code; fi`],
+  ] as const) {
+    test(`Ctrl-Z at a question does nothing${how}`, () => {
+      const seen = terminal(
+        [{ ask: TASKS }],
+        [{ expect: ASKS }, { send: "\x1a" }, { sleep: 0.5 }, { send: "n\r" }],
+        command === undefined ? {} : { command },
+      );
+      ended(seen, 0);
+      expect(results(seen.text)).toEqual(["false"]);
+    });
+  }
+
+  for (const [how, command] of [
+    ["", undefined],
+    [" where the hangup signal is ignored", (run: string) => `trap '' HUP; exec ${run}`],
+  ] as const) {
+    test(`a half line is no answer when the terminal closes${how}`, () => {
+      const seen = terminal(
+        [{ ask: TASKS }, { close: true }],
+        [{ expect: ASKS }, { send: "y" }, { expect: "y" }, { hangup: true }],
+        command === undefined ? {} : { command },
+      );
+      ended(seen, 130);
+    });
+  }
+
+  test("after a stop, a further question and list answer at once", () => {
+    const seen = terminal(
+      [{ ask: "One?", on: true }, { ask: "Two?", on: true }, { list: SKILLS, items: ITEMS, on: true }, { close: true }],
+      [{ expect: "One?" }, { send: "\x03" }],
+    );
+    ended(seen, 130);
+    expect(seen.text.split("STOPPED").length).toBe(5);
+    expect(seen.text).not.toContain("Two?");
+    expect(seen.text).not.toContain("About proof-skills");
+  });
+
+  test("after a stop, Ctrl-C ends setup as usual", () => {
+    const seen = terminal(
+      [{ ask: "One?", on: true }, { ask: "Two?", on: true }, { wait: 6000 }],
+      [{ expect: "One?" }, { send: "\x03" }, { expect: "WAITING" }, { send: "\x03" }],
+    );
+    ended(seen, -2);
+  });
+
+  test("an input that fails stops the question", () => {
+    const seen = terminal([{ fail: "stdin" }, { ask: TASKS }], []);
+    ended(seen, 130);
+    expect(seen.text).toContain("STOPPED");
+  });
+
+  for (const stream of ["stdin", "stdout"] as const) {
+    test(`${stream} failing after close() doesn't end setup`, () => {
+      const seen = terminal(
+        [{ ask: TASKS }, { close: true }, { fail: stream }, { wait: 500 }],
+        [{ expect: ASKS }, { send: "n\r" }],
+      );
+      ended(seen, 0);
+    });
+  }
+
 
   for (const [what, step] of [
     ["Ctrl-C", { send: "\x03" }],
