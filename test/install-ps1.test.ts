@@ -388,6 +388,8 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     let windowStop: Result;
     let windowSetup: Result;
     const foreign: Result[] = [];
+    // PowerShell 7 can start no program once it has let go of its console; see the control below.
+    const consoleless = !windows || exe.toLowerCase().endsWith("powershell.exe");
 
     beforeAll(async () => {
       const jobs: (() => Promise<void>)[] = [
@@ -412,7 +414,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
             void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 \u00dc ", tools: ["node", "git", tool] }, `[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(${page});`)),
           ),
         ),
-        async () => void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 " }, windows ? NO_CONSOLE : "")),
+        ...(consoleless ? [async () => void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 " }, windows ? NO_CONSOLE : ""))] : []),
       ];
       await Promise.all(Array.from({ length: 6 }, async () => {
         for (let job = jobs.shift(); job; job = jobs.shift()) await job();
@@ -490,8 +492,13 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       expect([windowStop.end, windowSetup.end]).toEqual(["code=1 threw=False moved=False", "code=7 threw=False moved=False"]);
     });
 
+    test.skipIf(consoleless)("control: without its console, PowerShell 7 cannot start even a bare node", async () => {
+      const result = await shell(exe, `${NO_CONSOLE} $said = try { "$(& node --version)" } catch { "$_" }; Write-Output "@@ $said"`, world({}).env);
+      expect(result.out.split("@@ ")[1]).toContain("getting the console mode");
+    }, 30_000);
+
     test("installs below a home with letters outside ASCII, on any code page and without a console", () => {
-      expect(foreign.map((r) => [r.end, r.installs.length, r.setups, r.end === OK ? "" : r.why])).toEqual(Array(5).fill([OK, 1, ["setup --yes"], ""]));
+      expect(foreign.map((r) => [r.end, r.installs.length, r.setups, r.end === OK ? "" : r.why])).toEqual(Array(consoleless ? 5 : 4).fill([OK, 1, ["setup --yes"], ""]));
     });
 
     test("leaves a current Core, replaces an older one and takes OPUM_VERSION", () => {
