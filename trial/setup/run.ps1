@@ -107,10 +107,10 @@ function Answer-Questions([string]$until, [int]$seconds) {
     $text = "$(Read-Screen)"
     if ($text.Length -gt $script:W.Mark) {
       $rest = $text.Substring($script:W.Mark)
-      $q = [regex]::Match($rest, '[^\r\n]*\? \[Y/n\]')
+      $q = [regex]::Match($rest, '[^\r\n]*\? \[Y/n\]|[^\r\n]*Enter for none:')
       $u = [regex]::Match($rest, $until)
       if ($q.Success -and (-not $u.Success -or $q.Index -lt $u.Index)) {
-        $answer = if ($q.Value -match 'Opum (Tasks|Context),') { 'y' } else { 'n' }
+        $answer = if ($q.Value -match 'Enter for none') { '' } elseif ($q.Value -match 'Opum (Tasks|Context),') { 'y' } else { 'n' }
         Write-Result "ASKED $($q.Value.Trim()) answered=$answer"
         $script:Asked += $q.Value.Trim()
         $script:W.Mark += $q.Index + $q.Length
@@ -225,6 +225,91 @@ function Stall-Scenario([string]$shell, [string]$name) {
   } catch { $script:Fails++; Write-Result "FAIL $name $($_.Exception.Message)" }
 }
 
+# Claude Code and Codex, real and without a login, in a folder of their own.
+function Install-Agents {
+  $script:AgentsDir = Join-Path $root 'agents'
+  if (Test-Path (Join-Path $script:AgentsDir 'claude.cmd')) { return }
+  $keep = $env:npm_config_prefix
+  $env:npm_config_prefix = $script:AgentsDir
+  Install-Or-Stop 'AGENTS' @('install', '-g', '@anthropic-ai/claude-code', '@openai/codex')
+  $env:npm_config_prefix = $keep
+}
+function Invoke-Agent([string]$agent, [string[]]$arguments) {
+  if ($agent -eq 'codex') { return Invoke-Quiet (@(Join-Path $script:AgentsDir 'node_modules\@openai\codex\bin\codex.js') + $arguments) }
+  $start = New-Object Diagnostics.ProcessStartInfo (Join-Path $script:AgentsDir 'node_modules\@anthropic-ai\claude-code\bin\claude.exe')
+  foreach ($a in $arguments) { $start.ArgumentList.Add($a) }
+  $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+  $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true; $start.RedirectStandardInput = $true
+  $start.WorkingDirectory = $env:USERPROFILE
+  $p = [Diagnostics.Process]::Start($start)
+  $p.StandardInput.Close()
+  $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+  if (-not $p.WaitForExit(120000)) { $p.Kill($true); return @{ Code = 'timeout'; Text = '' } }
+  return @{ Code = $p.ExitCode; Text = ($out.Result + $err.Result).Trim() }
+}
+# Which of the four plugins each agent says it has.
+function Get-Plugins([string]$when) {
+  $have = @()
+  foreach ($agent in 'claude', 'codex') {
+    foreach ($what in @('marketplace', 'list'), @('list')) {
+      $run = Invoke-Agent $agent (@('plugin') + $what + '--json')
+      $text = $run.Text -replace '\s*\r?\n\s*', ' '
+      Write-Result "AGENT $when $agent plugin $($what -join ' ') -> exit $($run.Code) : $($text.Substring(0, [Math]::Min(400, $text.Length)))"
+    }
+    $installed = try { @(($run.Text | ConvertFrom-Json) | ForEach-Object { if ($_.installed) { $_.installed } else { $_ } }) } catch { @() }
+    foreach ($name in 'opum-tasks', 'opum-context') {
+      if (@($installed | Where-Object { "$($_.id) $($_.name) $($_.pluginId)" -match $name }).Count) { $have += "$agent/$name" }
+    }
+  }
+  Write-Result "PLUGINS $when : $($have -join ' ')"
+  return $have
+}
+function Get-AgentProcesses { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'plugin\b.*(marketplace|install|add)' -and $_.Name -notin 'conhost.exe' }) }
+# The window is closed while an agent runs the step that matches $moment.
+function Plugin-Scenario([string]$shell, [string]$name, [string]$moment) {
+  Write-Result "===== $name"
+  try {
+    New-Place $name
+    Install-Or-Stop 'CORE' @('install', '-g', $CoreTgz, '--ignore-scripts')
+    Install-Agents
+    $env:CLAUDE_CONFIG_DIR = Join-Path $root "$name\claude"
+    $env:CODEX_HOME = Join-Path $root "$name\codex"
+    $env:DISABLE_AUTOUPDATER = '1'
+    New-Item -ItemType Directory -Force $env:CLAUDE_CONFIG_DIR, $env:CODEX_HOME | Out-Null
+    $env:Path = "$script:Prefix;$script:AgentsDir;$basePath"
+    Set-Hold ''
+    $script:Asked = @()
+    Open-Window $shell "$name-first"
+    Send-Command 'opum setup'
+    # Every question first, then wait for the step itself.
+    [void](Answer-Questions 'Enter for none:|Installing Opum Tasks' 240)
+    if ("$(Read-Screen)" -notmatch 'Installing Opum') { Send-Line '' }
+    $end = (Get-Date).AddSeconds(240); $hit = $null
+    while (-not $hit -and (Get-Date) -lt $end) { $hit = Get-AgentProcesses | Where-Object { $_.CommandLine -match $moment } | Select-Object -First 1 }
+    Assert-That ([bool]$hit) "$name an agent was seen at /$moment/"
+    if ($hit) { Write-Result "  SEEN pid=$($hit.ProcessId) $($hit.Name) $($hit.CommandLine.Substring([Math]::Max(0, $hit.CommandLine.Length - 90)))" }
+    Note-Screen 'before the close'
+    Close-ByButton
+    $left = Get-AgentProcesses
+    Write-Result "AGENT PROCESSES left after the close: $($left.Count)"
+    $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $have = @(Get-Plugins 'after the close')
+    # Without this the run again would prove nothing.
+    Assert-That ($have.Count -lt 4) "$name the close left a plugin missing ($($have.Count) of 4 there)"
+    Open-Window $shell "$name-again"
+    $script:Asked = @()
+    Send-Command 'opum setup'
+    [void](Answer-Questions 'EXIT=\d+\.' 420)
+    Note-Screen 'run again'
+    $screen = "$(Read-Screen)"
+    $have = @(Get-Plugins 'after run again')
+    Assert-That ($have.Count -eq 4) "$name after one run again: all four plugins are there ($($have -join ' '))"
+    Assert-That ($screen -notmatch 'Not installed') "$name after one run again: nothing is named as not installed"
+    Assert-Repaired $name
+    Close-Window
+  } catch { $script:Fails++; Write-Result "FAIL $name $($_.Exception.Message)" }
+}
+
 try {
   $shells = @(@("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", 'ps51'), @((Get-Command pwsh).Source, 'ps7'))
   foreach ($pair in $shells) {
@@ -239,6 +324,10 @@ try {
       Scenario $shell "$s-second" '^context-win32-x64- 0.6' 'context-win32' 'opum setup' 'Installing Opum Context \.\.\.' $null
     }
     if ($Set -eq 'stall') { Stall-Scenario $shell "$s-stall" }
+    if ($Set -eq 'plugin') {
+      Plugin-Scenario $shell "$s-market" 'marketplace\W+add'
+      Plugin-Scenario $shell "$s-install" 'plugin\W+(install|add)\W+opum-'
+    }
     if ($Set -eq 'update') {
       Scenario $shell "$s-update" '^tasks-win32-x64- 0.6' 'tasks-win32' 'opum update' 'opum update; [^\r\n]*' {
         Install-Or-Stop 'OLD' @('install', '-g', '@opum-ai/tasks@1.0.1', '@opum-ai/context@1.0.1', '--ignore-scripts')

@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  # The one commit of opum-core both jobs build. d170b3b is #111: not wired, newer stops and repair.
-  CORE_REF: d170b3b48875f326c4be6c07d85d48997a819095
+  # The one commit of opum-core both jobs build. 14eae24 is dev with #111.
+  CORE_REF: 14eae24945b5029068c88dc1a38354ac659c6968
   # 'true' for the proof run: the built `opum setup` must be there, and the trial's starter is never copied.
   REQUIRE_REAL_COMMAND: 'false'
 
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [download, extract, second, update, stall]
+        set: [plugin]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -69,6 +69,8 @@ jobs:
           Get-Content "$env:RUNNER_TEMP\results\${{ matrix.set }}-registry.log" -ErrorAction SilentlyContinue
 
   keys:
+    # Saved for the run on the last common commit.
+    if: false
     name: real keys (${{ matrix.set }})
     runs-on: windows-2025
     timeout-minutes: 25
