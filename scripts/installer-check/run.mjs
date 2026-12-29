@@ -162,7 +162,11 @@ const PROBE = /^(-o ?\S+ |-T )*git@github\.com *$/;
 const allowed = ([parent, args]) =>
   PROBE.test(args) && /(^| )-T /.test(args) && !/opum/i.test(args) && !/opum\.cjs|install\.(sh|ps1)/.test(parent);
 const callsIn = (logs) => logs.filter((log) => existsSync(log))
-  .flatMap((log) => readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean).map((line) => line.split("\t")));
+  .flatMap((log) => readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean).map((line) => {
+    const [parent, args = ""] = line.split("\t");
+    // Windows hands on each argument in its quotes.
+    return [parent, WINDOWS ? args.replaceAll('"', "") : args];
+  }));
 const sshLogs = [];
 
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
@@ -301,6 +305,16 @@ function scriptCommand(shell, options) {
 function install(at, options, shell = SHELLS[0]) {
   const [file, argv] = scriptCommand(shell, options);
   return call(where(file, at.env) || file, argv, { env: at.env, cwd: at.home, timeout: 900_000 });
+}
+
+/**
+ * A script that stops. In PowerShell without a window it throws, and the process then ends with 1
+ * whatever the code was; its message names the code.
+ */
+function stoppedWith(what, done, code) {
+  if (!WINDOWS) return same(`${what}: exit code`, done.code, code, done.out);
+  report(done.code === 1 && done.out.includes(`stopped with code ${code}.`), `${what}: exit code`,
+    `got ${done.code}, expected 1 and "stopped with code ${code}."`, done.out);
 }
 
 /** The same in a terminal, with typed answers. A step: [wait for, type, seconds first]. */
@@ -483,6 +497,13 @@ function pluginFiles(root, id) {
     readdirSync(versions, { recursive: true }).some((path) => /(^|[\\/])\.(claude|codex)-plugin[\\/]plugin\.json$/.test(String(path)));
 }
 
+/** What there is of a plugin below an agent's folder, for a log that says its files are missing. */
+function traces(root, id) {
+  if (!existsSync(root)) return `there is no ${root}`;
+  const found = readdirSync(root, { recursive: true }).map(String).filter((path) => path.includes(`opum-${id}`));
+  return `below ${root}: ${found.length} paths with opum-${id}: ${found.slice(0, 12).join(" | ")}`;
+}
+
 /** A plugin that isn't installed or isn't enabled is red; so is an unreadable list. */
 async function listed(at, what) {
   for (const agent of at.agents) {
@@ -492,8 +513,9 @@ async function listed(at, what) {
       const state = pluginState(agent, done.stdout, id);
       same(`${what}: ${agent} has opum-${id} installed and enabled`, state, "installed",
         `its answer is ${state}\n${done.stdout.slice(-2000)}`);
-      report(pluginFiles(join(at.home, agent === "claude" ? ".claude" : ".codex", "plugins"), id),
-        `${what}: the files of opum-${id} for ${agent} are there`, "looked for its plugin.json");
+      const folder = join(at.home, agent === "claude" ? ".claude" : ".codex");
+      const there = pluginFiles(join(folder, "plugins"), id);
+      report(there, `${what}: the files of opum-${id} for ${agent} are there`, there ? "looked for its plugin.json" : traces(folder, id));
     }
   }
 }
@@ -563,12 +585,12 @@ const scenarios = {
     // The script itself stops at an option it doesn't know, before it installs.
     const option = await world(["claude"]);
     const unknown = await install(option, ["--yes", "--no-such-option"]);
-    same("an option that doesn't exist: exit code", unknown.code, 2, unknown.out);
+    stoppedWith("an option that doesn't exist", unknown, 2);
     same("an option that doesn't exist: Core installed", present(option, "core"), false);
     // Setup refuses a product it doesn't know.
     const product = await world(["claude"]);
     const done = await install(product, ["--yes", "--products", "no-such-product"]);
-    same("a product that doesn't exist: exit code", done.code, 2, done.out);
+    stoppedWith("a product that doesn't exist", done, 2);
     holds("a product that doesn't exist: the refusal", done.out, "no-such-product");
     for (const id of PRODUCTS.split(",")) same(`a product that doesn't exist: ${id} installed`, present(product, id), false);
   },
@@ -622,7 +644,7 @@ const scenarios = {
     await fetch(`${server}/__stall?@opum-ai/context/-/`);
     const done = await install(at, withProducts);
     await fetch(`${server}/__stall`);
-    same("stalled download: exit code", done.code, 6, done.out);
+    stoppedWith("stalled download", done, 6);
     holds("stalled download: the last screen", done.out, "Not installed");
     same("stalled download: exit code of opum --version", (await run(at, "opum", ["--version"])).code, 0);
     await noneLeft("stalled download", at);
@@ -666,7 +688,8 @@ const scenarios = {
       ["Installing Opum Context", "\x03", 5], ["", "\x03", 3],
     ]);
     await fetch(`${server}/__stall`);
-    same("Ctrl-C during an install: exit code", forced.code, 130, forced.out);
+    // During an install Windows sends Ctrl-C to PowerShell too, which then ends with 1.
+    same("Ctrl-C during an install: exit code", forced.code, WINDOWS ? 1 : 130, forced.out);
     await noneLeft("Ctrl-C during an install", busy);
   },
   // Linux only, once: Tracker, with Bun from npm.
