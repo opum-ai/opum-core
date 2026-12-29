@@ -14,6 +14,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
 import {
@@ -39,6 +40,7 @@ import {
   type PackageManager,
   type UsableManager,
 } from "./package-manager.js";
+import { printable } from "../setup/questions.js";
 
 /**
  * The ruled defaults (DEC-330 (a2), opum-ai/opum-doc#2272): Q3 pair-locked add,
@@ -612,6 +614,9 @@ const CORE_PACKAGE = "@opum-ai/core";
 const LOOKUPS_TIMEOUT_MS = 40_000;
 const LOOKUP_TIMEOUT_MS = 10_000;
 
+/** How much of the manager's message a failed lookup shows. */
+const MOST_MESSAGE = 2_000;
+
 /** One retry after half a second, in place of npm's two after 10 s and more. */
 const NPM_LOOKUP_RETRY = [
   "--fetch-retries=1",
@@ -630,7 +635,8 @@ function isNetworkFailure(result: ManagerRunResult): boolean {
   return (
     result.error?.includes("ETIMEDOUT") === true ||
     /\bcode (E5\d\d|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EPIPE|EIDLETIMEOUT|ERR_SOCKET_TIMEOUT)\b|\bnetwork timeout at:|^(ConnectionRefused|ConnectionClosed|ConnectionReset|DNSResolveFailed|FailedToOpenSocket|Timeout)\b|^5\d\d /m.test(
-      result.stderr,
+      // `color=always` in an .npmrc puts codes between `code` and the code.
+      stripVTControlCharacters(result.stderr),
     )
   );
 }
@@ -807,7 +813,9 @@ function pairTarget(
       said = text;
     });
     if (info == null) {
-      if (said !== undefined) io.stderr.write(said);
+      // It can carry what a registry sent.
+      const message = printable(stripVTControlCharacters(said ?? ""), MOST_MESSAGE);
+      if (message !== "") io.stderr.write(message.endsWith("\n") ? message : `${message}\n`);
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
       );
