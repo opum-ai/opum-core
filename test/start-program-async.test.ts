@@ -48,6 +48,11 @@ if (mode === "report") {
 } else if (mode === "finish") {
   ready();
   setTimeout(() => { fs.writeFileSync(folder + "/done", ""); process.exit(0); }, 2_500);
+} else if (mode === "wrapper" && role === "parent") {
+  // Ends at once when asked; the program it started still has to tidy up.
+  spawn(process.execPath, [__filename, "child", folder, "slow-tidy"], { stdio: "ignore" });
+  ready();
+  setTimeout(() => {}, 60_000);
 } else {
   if (role === "parent") {
     const child = spawn(process.execPath, [__filename, "child", folder, mode], { stdio: "inherit" });
@@ -91,7 +96,45 @@ Promise.all(spec.runs.map((r) => startProgramAsync(r.file, r.argv, r.options, r.
   }, 200));
 `;
 
+/**
+ * One start in a process that never used stdout or stderr, as Core may not have.
+ * It leaves a file when the start has returned.
+ */
+const QUIET_DRIVER = `
+const fs = require("node:fs");
+const { startProgramAsync } = require("./start-program.js");
+const [folder, never] = process.argv.slice(2);
+startProgramAsync(process.execPath, [__dirname + "/stand-in.js", "parent", folder, "finish"],
+  { cwd: folder, ...(never === "never" ? { neverForce: {} } : { timeoutMs: 60000 }) }, {})
+  .then(() => fs.writeFileSync(folder + "/returned", ""));
+`;
+
+/** Runs a command in its own terminal, closes it once a file appears, and says whether the command ended. */
+const PSEUDO_TERMINAL = `
+import os, pty, signal, sys, time
+ready, command = sys.argv[1], sys.argv[2:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(command[0], command)
+def wait(done, seconds):
+    last = time.time() + seconds
+    while time.time() < last:
+        if done():
+            return True
+        time.sleep(0.05)
+    return False
+wait(lambda: any(name.startswith("parent.") for name in os.listdir(ready)), 15)
+os.close(terminal)
+if wait(lambda: os.waitpid(pid, os.WNOHANG)[0] == pid, 20):
+    print("ended")
+else:
+    os.kill(pid, signal.SIGKILL)
+    print("hung")
+`;
+
 beforeAll(() => {
+  writeFileSync(join(base, "quiet-driver.js"), QUIET_DRIVER);
+  writeFileSync(join(base, "pseudo-terminal.py"), PSEUDO_TERMINAL);
   const source = readFileSync(join(__dirname, "..", "src", "launcher", "start-program.ts"), "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -362,4 +405,31 @@ test("taskkill is started only by its full path", () => {
   });
   for (const root of [undefined, "", "Windows", ".\\x", "\\Windows"])
     expect(windowsTreeKill(1234, root).file).toBe("C:\\Windows\\System32\\taskkill.exe");
+});
+
+// Pipes don't show it: only a closed terminal can't be opened again.
+for (const way of ["never", "limit"])
+  test.skipIf(process.platform !== "darwin")(`after the terminal closes, Core still ends (${way})`, async () => {
+    const folder = mkdtempSync(join(base, "pty-"));
+    const python = spawn("python3", [join(base, "pseudo-terminal.py"), folder, Bun.which("node") as string, join(base, "quiet-driver.js"), folder, way], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    let said = "";
+    python.stdout.on("data", (chunk) => (said += chunk));
+    await new Promise((done) => python.on("close", done));
+    expect(said.trim()).toBe("ended");
+    expect(existsSync(join(folder, "returned"))).toBe(true);
+  }, 60_000);
+
+posixTest("never forced: the wait covers a program behind a wrapper", async () => {
+  const wrapped = run("wrapper", unforced());
+  await until(() => records(wrapped.folder).length === 2, "not ready");
+  wrapped.driver.kill("SIGINT");
+  expect((await wrapped.done).results[0]).toMatchObject({ outcome: "stopped", ending: "asked" });
+  expect(existsSync(join(wrapped.folder, "tidied-child"))).toBe(true);
+}, 30_000);
+
+posixTest("never forced: no second try, also where untyped code asks for one", async () => {
+  const failing = run("fail", unforced({ retry: true }));
+  expect((await failing.done).results[0]).toMatchObject({ outcome: "failed", tries: 1 });
 });

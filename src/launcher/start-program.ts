@@ -432,6 +432,8 @@ function listen(on: boolean): void {
 /**
  * Start a program without waiting, with the same rules as {@link startProgram}.
  * It gets no input. When this returns, the program and its children are ended.
+ * One exception: with `neverForce`, what a program that ended by itself leaves
+ * behind is left running.
  */
 export async function startProgramAsync(
   file: string,
@@ -461,6 +463,11 @@ export async function startProgramAsync(
     if (!WINDOWS) endNow?.(false);
     never.onFirstPress?.();
   };
+
+  // Opened now, while the terminal is there. Node first touches them when a child
+  // ends; opening a closed terminal then never returns, and Core never ends.
+  void process.stdout;
+  void process.stderr;
 
   const attempt = async (tries: number): Promise<AsyncStartResult> => {
     const output = { stdout: "", stderr: "" };
@@ -556,7 +563,7 @@ export async function startProgramAsync(
   calls.add(stop);
   try {
     let result = await attempt(1);
-    if (options.retry && result.outcome !== "done" && stoppedBy === undefined)
+    if (!never && options.retry && result.outcome !== "done" && stoppedBy === undefined)
       result = await attempt(2);
     return stoppedBy === undefined
       ? result
