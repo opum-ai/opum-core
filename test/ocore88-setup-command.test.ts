@@ -10,6 +10,11 @@ import { HELP, NO_TERMINAL, NOT_FROM_MAIN, unknownOption } from "../src/setup/te
 
 const root = realpathSync(join(__dirname, ".."));
 const bin = join(root, "bin", "opum.cjs");
+// The bin loads dist/, and CI runs `bun test` before the build.
+if (!existsSync(join(root, "dist", "cli.js"))) {
+  const built = spawnSync("node", [join(root, "node_modules", "typescript", "bin", "tsc"), "-p", "tsconfig.build.json"], { cwd: root, encoding: "utf8" });
+  if (built.status !== 0) throw new Error(`the build for this file failed:\n${built.stdout}${built.stderr}`);
+}
 const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum-setup-command-"));
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 
@@ -28,6 +33,7 @@ function world(): NodeJS.ProcessEnv {
     PATH: path, HOME: home, USERPROFILE: home, TMPDIR: base,
     npm_config_prefix: join(home, "prefix"), npm_config_cache: join(home, "cache"),
     GIT_SSH_COMMAND: "false", GIT_CONFIG_GLOBAL: "/dev/null",
+    ...(process.env["SystemRoot"] !== undefined && { SystemRoot: process.env["SystemRoot"] }),
   };
 }
 
@@ -46,6 +52,27 @@ test("a wrong option and a missing terminal end with 2 and say why on stderr onl
   expect([wrong.status, wrong.stdout, wrong.stderr]).toEqual([2, "", unknownOption("--nonsense")]);
   const piped = opum(["setup"]);
   expect([piped.status, piped.stderr]).toEqual([2, NO_TERMINAL]);
+});
+
+/** node arguments that run `code` in the child before the bin. */
+function before(code: string): string[] {
+  const file = join(mkdtempSync(join(base, "preload-")), "preload.cjs");
+  writeFileSync(file, `${code}\n`);
+  return ["--require", file];
+}
+
+test("setup asks only when stdin and stdout are both terminals", () => {
+  for (const stream of ["stdin", "stdout"]) {
+    const run = opum(["setup"], before(`process.${stream}.isTTY = true;`));
+    expect([stream, run.status, run.stdout, run.stderr]).toEqual([stream, 2, "", NO_TERMINAL]);
+  }
+});
+
+test("a setup that fails says why and ends with 1", () => {
+  const run = opum(["setup"], before(`const at = require.resolve(${JSON.stringify(join(root, "dist", "setup", "run.js"))});
+require(at);
+require.cache[at].exports = { runSetup: () => Promise.reject(new Error("boom")), realSetupDeps: () => ({}) };`));
+  expect([run.status, run.stdout, run.stderr]).toEqual([1, "", "opum: boom\n"]);
 });
 
 test("the usage names setup exactly once", () => {
