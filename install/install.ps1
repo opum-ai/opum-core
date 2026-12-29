@@ -33,8 +33,8 @@ function Install-Opum {
         FailedSilently = "{0} could not install Opum Core.`nTo try again, run the same command."
         BadAnswer = "{0} gave an answer this script can't use: `"{1}`". Nothing was changed. Check your npm settings, for example the file .npmrc in your home folder."
         Interrupted = 'The install was stopped. If Opum Core does not start, run the same command again.'
-        Unknown = 'opum: unknown option {0}. Run opum setup --help.'
-        NoValue = 'opum: {0} needs a value. Run opum setup --help.'
+        Unknown = 'opum: unknown option "{0}". Run opum setup --help.'
+        NoValue = 'opum: {0} needs a list. Run opum setup --help.'
         Help = @'
 Usage: opum setup [options]
 
@@ -55,6 +55,7 @@ Lists are separated by commas: --products tasks,context
         DryRun = "Nothing is changed. The script would run:`n  {0}@opum-ai/core@{1}`n  opum setup`nAfter Core is installed, opum setup --dry-run shows the rest."
         InProject = "{0}'s global folder lies inside the project folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         Stopped = 'The Opum installer stopped with code {0}.'
+        SeeAbove = ' The message above says why.'
         Hidden = "{0} is only found inside the folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         NoFolder = "{0} did not name its global folder.`nRun {1} to see why, then run the Opum command again."
         Missing = "This file of Opum Core is missing:`n  {0}`nInstall Core again with:`n  {1}@opum-ai/core@{2}`nThen run the Opum command again."
@@ -67,9 +68,10 @@ Lists are separated by commas: --products tasks,context
 
     # Ends with a code. Never exit, which would close the window; without a
     # person, throw, so that the caller sees the failure.
-    function Complete-Install([int]$code) {
+    # $said: this script printed a message that says why.
+    function Complete-Install([int]$code, [bool]$said = $true) {
         $global:LASTEXITCODE = $code
-        if ($code -ne 0 -and $unattended) { throw ($text.Stopped -f $code) }
+        if ($code -ne 0 -and $unattended) { throw (($text.Stopped -f $code) + $(if ($said) { $text.SeeAbove })) }
     }
     function Show-Stop([string]$message) {
         Write-Host $message
@@ -151,29 +153,36 @@ Lists are separated by commas: --products tasks,context
         }
     }
 
-    # Options are checked before anything is installed.
-    for ($i = 0; $i -lt $options.Count; $i++) {
-        $option = $options[$i] -replace '=.*$'
-        if ($option -cin '--products', '--skills', '--agents') {
-            if ($options[$i] -notmatch '=') {
-                $i++
-                if ($i -ge $options.Count -or $options[$i] -match '^(--|$)') {
-                    Write-Host ($text.NoValue -f $option)
-                    return Complete-Install 2
-                }
-            }
-        } elseif ($option -cnotin '--yes', '--no-agents', '--dry-run', '--help') {
-            Write-Host ($text.Unknown -f $options[$i])
+    # What was typed, as it is shown: no control characters, at most 40.
+    function Format-Typed([string]$typed) {
+        $shown = $typed -replace '\p{C}'
+        if ($shown.Length -gt 40) { $shown.Substring(0, 40) } else { $shown }
+    }
+
+    # Options are checked before anything is installed, as install.sh does it.
+    $valueFor = $null
+    foreach ($option in $options) {
+        if ($valueFor) {
+            if ("$option" -match '^(--|$)') { break }
+            $valueFor = $null
+        } elseif ($option -cin '--products', '--skills', '--agents') {
+            $valueFor = $option
+        } elseif ($option -ceq '--help') {
+            Write-Host $text.Help
+            return Complete-Install 0
+        } elseif ($option -cnotin '--yes', '--no-agents', '--dry-run') {
+            Write-Host ($text.Unknown -f (Format-Typed "$option"))
             return Complete-Install 2
         }
     }
-    if ($options -ccontains '--help') {
-        Write-Host $text.Help
-        return Complete-Install 0
+    if ($valueFor) {
+        Write-Host ($text.NoValue -f $valueFor)
+        return Complete-Install 2
     }
 
-    # Left out of PATH while this runs: relative folders, the start folder and, by
-    # Core's rule, the project's. cmd.exe is told not to look in the current
+    # Left out of PATH while this runs: relative folders, the start folder, the
+    # project's by Core's rule, and node_modules\.bin of this folder and of those
+    # above it. cmd.exe is told not to look in the current
     # folder. The end of this file puts both settings back.
     $start = (Get-Location -PSProvider FileSystem).ProviderPath
     $kept = @()
@@ -181,12 +190,19 @@ Lists are separated by commas: --products tasks,context
     foreach ($entry in ($env:PATH -split [IO.Path]::PathSeparator)) {
         $folder = $entry.Trim('"')
         if (-not $folder) { continue }
-        if ((Test-Folder $folder) -and -not (Test-Same $folder $start) -and -not (Test-InProject $folder $start)) { $kept += $entry }
+        $out = -not (Test-Folder $folder) -or (Test-Same $folder $start) -or (Test-InProject $folder $start)
+        if (-not $out -and (Get-Ended $folder) -match '[\\/]node_modules[\\/]\.bin[\\/]$') {
+            $out = Test-Contain (Split-Path -Parent (Split-Path -Parent (Get-Ended $folder).TrimEnd('\', '/'))) $start
+        }
+        if (-not $out) { $kept += $entry }
         else { $skipped += $folder }
     }
     $env:PATH = $kept -join [IO.Path]::PathSeparator
     $env:NoDefaultCurrentDirectoryInExePath = '1'
 
+    # Set here, so that no variable of the person's own session is read.
+    $ready = $false
+    $entry = $null
     $wanted = $env:OPUM_VERSION
     if ($wanted -and -not ($wanted -match '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z' -and [version]$wanted -ge [version]'1.0.3')) {
         return Show-Stop ($text.BadVersion -f $wanted)
@@ -227,6 +243,8 @@ Lists are separated by commas: --products tasks,context
         $opum = Find-Program 'opum'
         $owner = $null
         $here = if ($opum) { Split-Path -Parent $opum }
+        $volta = if ($env:VOLTA_HOME) { $env:VOLTA_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Volta' }
+        $voltaBin = if ($volta) { Join-Path $volta 'bin' }
         if ($here -and -not ($npmRoot -and (Test-Folder $npmRoot.Text) -and (Test-Same $here (Split-Path -Parent $npmRoot.Text)))) {
             $asks = @{ pnpm = 'bin -g'; yarn = 'global bin'; bun = 'pm bin -g' }
             foreach ($tool in 'pnpm', 'yarn', 'bun') {
@@ -235,8 +253,7 @@ Lists are separated by commas: --products tasks,context
                 $answer = Read-Program $program $asks[$tool]
                 if ($answer.Code -eq 0 -and (Test-Same $here $answer.Text)) { $owner = $tool; break }
             }
-            $volta = if ($env:VOLTA_HOME) { $env:VOLTA_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Volta' }
-            if (-not $owner -and $volta -and (Test-Same $here (Join-Path $volta 'bin'))) { $owner = 'volta' }
+            if (-not $owner -and $voltaBin -and (Test-Same $here $voltaBin)) { $owner = 'volta' }
         }
 
         if ($bun -and (-not $npm -or $owner -eq 'bun')) {
@@ -262,7 +279,7 @@ Lists are separated by commas: --products tasks,context
             $version = "$(& $npm --version)".Trim()
             $root = if ($npmRoot.Code -eq 0) { $npmRoot.Text } else { '' }
             $asked = 'npm.cmd root -g'
-            $view = 'view @opum-ai/core version --fetch-retries=0 --fetch-timeout=10000'
+            $view = 'view @opum-ai/core version --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=500 --fetch-timeout=7000'
             $shown = 'npm.cmd install -g --ignore-scripts '
         }
         if ($owner -notin 'pnpm', 'yarn', 'volta' -and -not (Test-Folder $root)) {
@@ -276,14 +293,32 @@ Lists are separated by commas: --products tasks,context
             $ready = "$(& $opum setup --help)" -cmatch '^Usage: opum setup'
             $installed = $null
         } else {
-            # A manifest that can't be read counts as no install.
+            # A manifest that can't be read, or a Core without its command file, counts as no install.
+            $entry = Join-Path $core 'bin/opum.cjs'
             $installed = try { (Get-Content -LiteralPath (Join-Path $core 'package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { $null }
+            if ($root -and -not (Test-Path -LiteralPath $entry)) { $installed = $null }
             if ($root -and (Test-InProject $root $start)) {
                 Write-Host ($text.Using -f $name, $version, $manager, $root)
                 return Show-Stop ($text.InProject -f $name, $root)
             }
             # A dry run without Core prints only what the script would run.
             if ($installed -or $options -notcontains '--dry-run') { Write-Host ($text.Using -f $name, $version, $manager, $root) }
+        }
+
+        # Only npm's folder is tried: make a file in it, or in the nearest one that
+        # exists. A Core that may be current is not refused before its version is known.
+        $readOnly = $false
+        if ($name -eq 'npm' -and $owner -notin 'pnpm', 'yarn', 'volta' -and -not ($wanted -and $installed -eq $wanted)) {
+            $folder = $root
+            while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
+            try {
+                $probe = Join-Path $folder ".opum-write-test-$PID"
+                [IO.File]::Create($probe).Dispose()
+                [IO.File]::Delete($probe)
+            } catch {
+                $readOnly = $true
+            }
+            if ($readOnly -and (-not $installed -or $wanted)) { return Show-Stop ($text.ReadOnly -f $name, $root) }
         }
 
         if (-not $wanted -and -not $ready) {
@@ -322,6 +357,8 @@ Lists are separated by commas: --products tasks,context
                 $add = @{ pnpm = 'pnpm add -g '; yarn = 'yarn global add '; volta = 'volta install ' }[$owner]
                 return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted)
             }
+        } elseif ($readOnly -and $installed -ne $wanted) {
+            return Show-Stop ($text.ReadOnly -f $name, $root)
         } elseif ($options -contains '--dry-run' -and $installed -ne $wanted) {
             Write-Host ($text.DryRun -f $shown, $wanted)
             return Complete-Install 0
@@ -337,18 +374,6 @@ Lists are separated by commas: --products tasks,context
             if ($installed -eq $wanted) {
                 Write-Host ($text.Already -f $wanted)
             } else {
-                # Only npm's folder is tried: make a file in it, or in the nearest one that exists.
-                if ($name -eq 'npm') {
-                    $folder = $root
-                    while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
-                    try {
-                        $probe = Join-Path $folder ".opum-write-test-$PID"
-                        [IO.File]::Create($probe).Dispose()
-                        [IO.File]::Delete($probe)
-                    } catch {
-                        return Show-Stop ($text.ReadOnly -f $name, $root)
-                    }
-                }
                 if ($installed) { Write-Host ($text.Replacing -f $installed, $wanted) }
                 else { Write-Host ($text.Installing -f $wanted) }
                 $global:LASTEXITCODE = -1
@@ -365,10 +390,15 @@ Lists are separated by commas: --products tasks,context
                     return Complete-Install 1
                 }
             }
-            $entry = Join-Path $core 'bin/opum.cjs'
+            # Volta keeps what npm installs elsewhere; then its own opum is the one.
             if (-not (Test-Path -LiteralPath $entry)) {
-                Write-Host ($text.Missing -f $entry, $shown, $wanted)
-                return Complete-Install 1
+                $opum = 'opum.exe', 'opum.cmd', 'opum' | ForEach-Object { if ($voltaBin) { Join-Path $voltaBin $_ } } |
+                    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+                if (-not $opum -or "$(& $opum --version)".Trim() -ne $wanted) {
+                    Write-Host ($text.Missing -f $entry, $shown, $wanted)
+                    return Complete-Install 1
+                }
+                $entry = $null
             }
         }
     } finally {
@@ -381,9 +411,17 @@ Lists are separated by commas: --products tasks,context
     if ($entry) {
         & $node $entry setup @options
     } else {
+        # opum may be a .cmd, and cmd.exe would read these characters itself.
+        foreach ($option in $options) {
+            $value = $option -join ','
+            if ($value -cmatch '[^A-Za-z0-9@._/:=+,-]') {
+                Write-Host ($text.Unknown -f (Format-Typed $value))
+                return Complete-Install 2
+            }
+        }
         & $opum setup @options
     }
-    Complete-Install $global:LASTEXITCODE
+    Complete-Install $global:LASTEXITCODE $false
 }
 $saved = $env:PATH, $env:NoDefaultCurrentDirectoryInExePath
 try { Install-Opum } finally { $env:PATH, $env:NoDefaultCurrentDirectoryInExePath = $saved }
