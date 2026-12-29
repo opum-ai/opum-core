@@ -76,8 +76,13 @@ function removeWorlds() {
   const left = worlds.splice(0);
   if (KEEP) return;
   for (const folder of left) {
-    rmSync(folder, { recursive: true, force: true });
-    console.log(`removed ${folder}`);
+    // Windows keeps a file busy for a moment after its program has ended. A folder left behind is no failure.
+    try {
+      rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      console.log(`removed ${folder}`);
+    } catch (error) {
+      console.log(`could not remove ${folder}: ${error.message}`);
+    }
   }
 }
 /** A stop that still leaves the made-up computers clean. */
@@ -393,7 +398,8 @@ function contents(...folders) {
   const hash = createHash("sha256");
   let files = 0;
   const walk = (folder) => {
-    if (!existsSync(folder)) return;
+    // PowerShell keeps caches of its own there and writes them at every start.
+    if (!existsSync(folder) || folder.endsWith(join("AppData", "Local", "Microsoft"))) return;
     // The two settings files are named directly.
     if (!statSync(folder).isDirectory()) {
       files += 1;
@@ -486,7 +492,7 @@ async function listed(at, what) {
       same(`${what}: ${agent} has opum-${id} installed and enabled`, state, "installed",
         `its answer is ${state}\n${done.stdout.slice(-2000)}`);
       report(pluginFiles(join(at.home, agent === "claude" ? ".claude" : ".codex", "plugins"), id),
-        `${what}: the files of opum-${id} for ${agent} are there`);
+        `${what}: the files of opum-${id} for ${agent} are there`, "looked for its plugin.json");
     }
   }
 }
@@ -587,13 +593,13 @@ const scenarios = {
     }
     const before = installedFiles(at);
     console.log("compared on the second run: the global folder, the plugins and settings of both agents, " +
-      "and the home folder; the agents' own state, history and telemetry are left out (rewritten on every start)");
+      "and the home folder; the agents' own state, history and telemetry, and Windows' caches in AppData\\Local\\Microsoft, are left out (rewritten on every start)");
     const second = await install(at, withProducts);
     same("second run: exit code", second.code, 0, second.out);
     doneWords("second run", second.out, PRODUCTS);
     for (const id of PRODUCTS.split(","))
       report(second.out.includes(`Opum ${NAMES[id]} `) && second.out.includes("is already installed"),
-        `second run: ${NAMES[id]} is already installed`, second.out);
+        `second run: ${NAMES[id]} is already installed`, `looked for it in ${second.out.length} characters`, second.out);
     const after = installedFiles(at);
     report(before.files > 0, "second run: files to compare", before.files);
     same(`second run: contents of ${after.files} installed files`, after.digest.slice(0, 16), before.digest.slice(0, 16));
