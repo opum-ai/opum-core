@@ -1030,6 +1030,18 @@ esac`,
     expect(run.code, run.err).toBe(0);
   });
 
+  // `docker run --user 1234` gives HOME=/.
+  describe.each(Object.entries(SHELLS))("in %s", (_name, shell) => {
+    test.each([["/", "/"], ["empty", ""], ["unset", undefined]])("HOME %s installs", async (_label, home) => {
+      const m = machine();
+      if (home === undefined) delete (m.env as Record<string, string | undefined>).HOME;
+      else m.env.HOME = home;
+      const run = await install(m, ["--yes"], shell);
+      expect(run.code, run.err).toBe(0);
+      expect(installs(m)).toHaveLength(1);
+    });
+  });
+
   test.each(["nowhere", "~", "a/b"])("HOME set to %s ends with a sentence", async (home) => {
     const m = machine({ env: () => ({ HOME: home }) });
     const run = await install(m);

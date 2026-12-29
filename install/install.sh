@@ -482,7 +482,8 @@ opum_install() {
   opum_start=$(pwd -P 2>/dev/null)
   { opum_absolute "$opum_start" && [ -d "$opum_start" ]; } || opum_stop text_gone_folder
   opum_home=$(opum_real "${HOME:-/}")
-  opum_absolute "$opum_home" || opum_stop text_bad_home "$HOME"
+  # Empty stands for /, which a user without an account has, as in a container.
+  [ -z "$opum_home" ] || opum_absolute "$opum_home" || opum_stop text_bad_home "$HOME"
   opum_project=''
   if [ "$opum_start" != / ] && ! opum_inside "$opum_home" "$opum_start"; then
     opum_project=$opum_start
