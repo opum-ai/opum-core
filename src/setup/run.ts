@@ -13,6 +13,7 @@ import {
   realInstallerDeps,
   type InstallerDeps,
 } from "../installer/install.js";
+import { isNewerVersion } from "../installer/install.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
@@ -104,9 +105,9 @@ interface Selection {
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
   outlastTerminal();
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
-    io.stderr.write(text);
+    io.stderr.write(texts.wrap(text));
     return code;
   };
   const parsed = parseOptions(argv);
@@ -134,9 +135,9 @@ async function checkAndInstall(
   setupDeps: SetupDeps,
   stopped: () => Promise<boolean>,
 ): Promise<number> {
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const complain = (text: string, code: number): number => {
-    io.stderr.write(text);
+    io.stderr.write(texts.wrap(text));
     return code;
   };
   const ask = !options.yes && io.terminal;
@@ -154,6 +155,8 @@ async function checkAndInstall(
   say(options.dryRun ? texts.DRY_RUN_TITLE : texts.TITLE);
   say(texts.CHECKING);
   const checked = await runChecks(remarks, { agents: options.agents?.length !== 0 });
+  // A stop during a lookup leaves it unanswered: that is no missing Git and no broken npm.
+  if (await stopped()) return stoppedEarly();
   if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
   const absent = options.agents?.find((id) => !facts.agents.some((agent) => agent.id === id));
@@ -183,10 +186,10 @@ async function checkAndInstall(
   const plan = makePlan(facts, { ...chosen, agents }, find);
   if (plan.outOfStep.length > 0) {
     const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
-    io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
+    io.stderr.write(texts.wrap(outOfStep(members, plan.outOfStep.map(({ version }) => version))));
   }
   for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
-  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
+  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(texts.wrap(text)), say);
   if (await stopped()) return stoppedEarly();
   if (options.dryRun) {
     say(dryRun(facts, plan, deps));
@@ -203,7 +206,7 @@ async function checkAndInstall(
   const installed = await installProducts(facts, plan, chosen, deps, io, ask, stopped);
   if (installed === null) return STOPPED;
   const { done, without, olderBun } = installed;
-  const agentRun = await installPlugins(facts, plan, agents, without, chosen, deps, say, stopped);
+  const agentRun = await installPlugins(facts, plan, agents, without, chosen, list, deps, say, stopped);
   if (agentRun.stopped !== null) {
     say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], agentRun.stopped.underWay));
     return STOPPED;
@@ -227,7 +230,7 @@ async function installProducts(
   ask: boolean,
   stopped: () => Promise<boolean>,
 ): Promise<{ readonly done: string[]; readonly without: ReadonlySet<string>; readonly olderBun: string | null } | null> {
-  const say = (text: string): void => void io.stdout.write(text);
+  const say = (text: string): void => void io.stdout.write(texts.wrap(text));
   const manager = facts.manager.usable ? facts.manager.name : null;
   const npm = texts.npmCommand(facts.system.platform);
   // Planned before anything runs: the npm question blocks.
@@ -273,7 +276,13 @@ async function installProducts(
       }
       return null;
     }
-    if (result.outcome === "done") {
+    // npm and Bun can say they worked and leave a command that doesn't answer.
+    const root = result.outcome === "done" && step.kind === "product" ? deps.installer.globalRoot(tool) : null;
+    if (step.kind === "product" && root !== null && deps.probe.wholeVersion(tool, root, packageName(step.id)) === null) {
+      say("\n");
+      chosen.missing.push(texts.mayNotStart(name, repair));
+      without.add(PRODUCT_PLUGINS[step.id] ?? "");
+    } else if (result.outcome === "done") {
       say(step.kind === "product" ? `${step.version}\n` : texts.DONE_STEP);
       done.push(short);
       if (step.kind === "bun") olderBun = olderBunThan(deps);
@@ -340,6 +349,7 @@ async function installPlugins(
   agents: readonly AgentId[],
   without: ReadonlySet<string>,
   chosen: Selection,
+  list: List | null,
   deps: SetupDeps,
   say: (text: string) => void,
   signalled: () => Promise<boolean>,
@@ -347,6 +357,13 @@ async function installPlugins(
   const outcomes = new Map<AgentId, string[]>();
   const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), unmet: new Set() };
   let stopped: Halt | null = null;
+  let asked = list === null ? undefined : Promise.resolve<SkillList>(list);
+  /** Why an agent failed, when it is older than the marketplace asks for. The list is read now if it wasn't. */
+  const tooOld = async (id: AgentId, have: string | null): Promise<string | null> => {
+    const read = await (asked ??= (async () => deps.readSkills())().catch((): SkillList => ({ kind: "unreadable" })));
+    const needs = read.kind === "read" ? read.oldest?.[id] : undefined;
+    return needs !== undefined && have !== null && isNewerVersion(needs, have) ? texts.agentTooOld(id, needs, have) : null;
+  };
   await Promise.all(
     agents.map(async (id) => {
       const agent = facts.agents.find((found) => found.id === id) as Facts["agents"][number];
@@ -398,7 +415,14 @@ async function installPlugins(
           if (unrefreshed) marketplaces.stale.add(id);
           continue;
         }
-        const why = result.kind === "timed-out" ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries);
+        const old = result.kind === "failed" ? await tooOld(id, agent.version) : null;
+        // `tooOld` can read the list of skills, which takes seconds: a stop in
+        // that time is not lost, even when this was the last step.
+        if (result.kind === "failed" && (await signalled())) {
+          stopped ??= { underWay: null };
+          return;
+        }
+        const why = old ?? (result.kind === "timed-out" ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries));
         chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, `${addFirst}${again}`));
       }
     }),
@@ -651,7 +675,7 @@ function lastScreen(
   if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + bun + (chosen.missing.length > 0 ? texts.NOT_INSTALLED + chosen.missing.join("") : "");
   else if (!changed) text += texts.NOTHING_TO_CHANGE;
   else {
-    text += texts.DONE + (items.length > 0 ? texts.installed(items) : "") + bun;
+    text += (olderBun === null ? texts.DONE : texts.DONE_WITHOUT_TRACKER) + (items.length > 0 ? texts.installed(items) : "") + bun;
     const paned = present.filter((id) => PRODUCT_PLUGINS[id] !== undefined);
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
@@ -668,6 +692,7 @@ function lastScreen(
     text += texts.newerCore(facts.newerCore, facts.coreVersion, facts.manager.name, facts.system.platform);
   if (facts.earlier.length > 0) text += texts.earlierCommands(facts.earlier, facts.system.platform);
   if (facts.pathFolder !== null) text += texts.notOnPath(facts.pathFolder, facts.system.platform);
+  if (facts.otherOpum) text += texts.otherOpumFirst(facts.coreVersion, facts.otherOpum.path, facts.otherOpum.folder);
   text += texts.OTHER_AGENTS;
   if (changed) text += texts.next(present);
   return text;
