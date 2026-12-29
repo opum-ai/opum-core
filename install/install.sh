@@ -131,6 +131,11 @@ opum_install() {
     opum_say 'This file of Opum Core is missing:' "  $1" 'Install Core again with:' "  $2" \
       'Then run the Opum command again.'
   }
+  # $1 the command, $2 the command that installs Core again.
+  text_no_answer() {
+    opum_say 'The command of Opum Core does not answer:' "  $1" 'Install Core again with:' "  $2" \
+      'Then run this script again.'
+  }
   text_other_folder() {
     opum_say 'Run the command again from another folder, for example your home folder.'
   }
@@ -207,11 +212,43 @@ opum_install() {
     wait "$opum_pid" 2>/dev/null
     opum_code=$?
     kill "$opum_timer" 2>/dev/null
+    wait "$opum_timer" 2>/dev/null
     return "$opum_code"
   }
   # The lines of a file, by the shell alone.
   opum_read() {
     while IFS= read -r opum_line || [ -n "$opum_line" ]; do printf '%s\n' "$opum_line"; done <"$1"
+  }
+  # Sets opum_answer to the version the command $1 answers, or to nothing: no such command,
+  # a failure, no answer within 15 seconds or no version. The command gets no input, so
+  # that it can't read the rest of a piped script. A second process is the time limit,
+  # since not every system has `timeout`.
+  opum_ask_version() {
+    opum_answer=''
+    if [ ! -x "$1" ]; then return; fi
+    opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || return
+    (cd / && exec "$1" --version </dev/null >"$opum_dir/answer" 2>/dev/null) &
+    opum_pid=$!
+    (sleep 15 && kill -9 "$opum_pid") </dev/null >/dev/null 2>&1 &
+    opum_timer=$!
+    if wait "$opum_pid" 2>/dev/null; then opum_answer=$(opum_read "$opum_dir/answer"); fi
+    kill "$opum_timer" 2>/dev/null
+    wait "$opum_timer" 2>/dev/null
+    rm -f "$opum_dir/answer" && rmdir "$opum_dir"
+    opum_full_version "$opum_answer" || opum_answer=''
+  }
+  # Sets opum_command_file to the opum of npm's or Bun's global folder.
+  opum_find_command() {
+    if [ "$opum_tool" = bun ]; then
+      opum_command_file=$(cd / && "$opum_bin" pm bin -g </dev/null 2>/dev/null)
+    else
+      opum_command_file=$(cd / && "$opum_bin" prefix -g </dev/null) && opum_command_file=$opum_command_file/bin
+    fi
+    if opum_absolute "$opum_command_file"; then
+      opum_command_file=$opum_command_file/opum
+    else
+      opum_command_file=''
+    fi
   }
   # The newest version of Core, with one quick retry.
   opum_lookup() {
@@ -626,11 +663,20 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     if [ -n "$opum_project" ] && opum_inside "$(opum_real "$opum_root")" "$opum_project"; then
       opum_stop text_inside_project "$opum_name's" "$opum_root"
     fi
-    # A Core without its command file is not there.
+    # Core is there when its package and entry file are and its command answers. A stopped
+    # install can leave that half done, and the same install brings it back.
     opum_entry=$opum_root/@opum-ai/core/bin/opum.cjs
     opum_have=''
-    if [ -f "$opum_root/@opum-ai/core/package.json" ] && [ -f "$opum_entry" ]; then
-      opum_have=$(cd / && "$opum_node" -p 'require(process.argv[1]).version' "$opum_root/@opum-ai/core/package.json" </dev/null)
+    opum_force=''
+    opum_command_file=''
+    if [ -f "$opum_root/@opum-ai/core/package.json" ]; then
+      if [ -f "$opum_entry" ]; then
+        opum_find_command
+        opum_ask_version "$opum_command_file"
+        opum_have=$opum_answer
+      fi
+      # Bun only brings a missing file back when told to.
+      if [ -z "$opum_have" ] && [ "$opum_tool" = bun ]; then opum_force=1; fi
     fi
     # A dry run without Core prints only what the script would run.
     if [ -n "$opum_have$opum_wet" ]; then
@@ -651,7 +697,7 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     if [ "$opum_have" = "$opum_want" ]; then
       opum_say "Opum Core $opum_want is already installed."
     elif [ -n "$opum_dry" ]; then
-      text_dry_run "$opum_tool $opum_add -g --ignore-scripts @opum-ai/core@$opum_want"
+      text_dry_run "$opum_tool $opum_add -g ${opum_force:+--force }--ignore-scripts @opum-ai/core@$opum_want"
       exit 0
     else
       if [ -n "$opum_have" ]; then
@@ -667,7 +713,7 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       if [ "$opum_tool" = npm ]; then
         (cd / && "$opum_bin" install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       else
-        (cd / && "$opum_bin" add -g --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
+        (cd / && "$opum_bin" add -g ${opum_force:+--force} --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       fi
       trap - INT
       if [ -n "$opum_stopped" ]; then
@@ -676,17 +722,33 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       fi
       if [ "$opum_code" -ne 0 ]; then opum_fail; fi
     fi
-    # Volta keeps what npm installs elsewhere. An opum of another version is not the one.
-    opum_volta=${VOLTA_HOME:-${HOME-}/.volta}/bin/opum
-    if [ -f "$opum_entry" ]; then
+    # npm or Bun reporting success is not enough: the command has to answer. Volta keeps
+    # what npm installs elsewhere, in its own folder.
+    if [ "$opum_have" = "$opum_want" ]; then
       set -- "$opum_node" "$opum_entry" setup "$@"
-    elif [ -x "$opum_volta" ] && [ "$(cd / && "$opum_volta" --version 2>/dev/null </dev/null)" = "$opum_want" ]; then
-      set -- "$opum_volta" setup "$@"
-    elif [ "$(cd / && opum --version 2>/dev/null </dev/null)" = "$opum_want" ]; then
-      set -- opum setup "$@"
     else
-      text_missing "$opum_entry" "$opum_tool $opum_add -g --ignore-scripts @opum-ai/core@$opum_want" >&2
-      exit 1
+      opum_find_command
+      opum_ask_version "$opum_command_file"
+      if [ "$opum_answer" = "$opum_want" ] && [ -f "$opum_entry" ]; then
+        set -- "$opum_node" "$opum_entry" setup "$@"
+      else
+        opum_volta=${VOLTA_HOME:-${HOME-}/.volta}/bin/opum
+        opum_ask_version "$opum_volta"
+        if [ "$opum_answer" = "$opum_want" ]; then
+          set -- "$opum_volta" setup "$@"
+        else
+          if [ "$opum_tool" = bun ]; then opum_force=1; fi
+          opum_again="$opum_tool $opum_add -g ${opum_force:+--force }--ignore-scripts @opum-ai/core@$opum_want"
+          if [ ! -f "$opum_entry" ]; then
+            text_missing "$opum_entry" "$opum_again" >&2
+          elif [ -n "$opum_command_file" ] && [ ! -e "$opum_command_file" ]; then
+            text_missing "$opum_command_file" "$opum_again" >&2
+          else
+            text_no_answer "${opum_command_file:-opum}" "$opum_again" >&2
+          fi
+          exit 1
+        fi
+      fi
     fi
   fi
 
