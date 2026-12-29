@@ -23,11 +23,17 @@ const { spawn } = require("node:child_process");
 const [role, folder, mode] = process.argv.slice(2);
 const stubborn = mode === "stubborn" || (mode === "stubborn-child" && role === "child");
 if (stubborn) for (const s of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) process.on(s, () => {});
-// Needs a moment to tidy up, and says when it has.
-if (mode === "tidy") process.on("SIGTERM", () => setTimeout(() => {
-  fs.writeFileSync(folder + "/tidied-" + role, "");
-  process.exit(0);
-}, 500));
+// Needs a moment to tidy up, and says when it has. Like npm, it gives up if asked twice.
+let asked = false;
+if (mode === "tidy") process.on("SIGTERM", () => {
+  if (asked) process.exit(1);
+  asked = true;
+  fs.writeFileSync(folder + "/asked-" + role, "");
+  setTimeout(() => {
+    fs.writeFileSync(folder + "/tidied-" + role, "");
+    process.exit(0);
+  }, 800);
+});
 const ready = () => fs.writeFileSync(folder + "/" + role + "." + process.pid, "");
 const starts = () => fs.readdirSync(folder).filter((n) => n.startsWith("parent.")).length;
 if (mode === "report") {
@@ -253,6 +259,14 @@ posixTest("the same signal arriving twice at once doesn't force", async () => {
   await allGone(tidy.folder, 2);
   expect(readdirSync(tidy.folder).filter((name) => name.startsWith("tidied-")).length).toBe(2);
 });
+
+posixTest("a signal after the limit doesn't ask a second time", async () => {
+  const tidy = run("tidy", { timeoutMs: 3_000, graceMs: 60_000 });
+  await until(() => readdirSync(tidy.folder).filter((name) => name.startsWith("asked-")).length === 2, "not asked");
+  tidy.driver.kill("SIGINT");
+  expect((await tidy.done).results[0]).toMatchObject({ outcome: "stopped" });
+  expect(readdirSync(tidy.folder).filter((name) => name.startsWith("tidied-")).length).toBe(2);
+}, 30_000);
 
 posixTest("a second signal doesn't wait for the grace time", async () => {
   const hung = run("stubborn", { graceMs: 60_000 });
