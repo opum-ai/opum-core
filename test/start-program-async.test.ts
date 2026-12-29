@@ -22,7 +22,12 @@ const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const [role, folder, mode] = process.argv.slice(2);
 const stubborn = mode === "stubborn" || (mode === "stubborn-child" && role === "child");
-if (stubborn) for (const s of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => {});
+if (stubborn) for (const s of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) process.on(s, () => {});
+// Needs a moment to tidy up, and says when it has.
+if (mode === "tidy") process.on("SIGTERM", () => setTimeout(() => {
+  fs.writeFileSync(folder + "/tidied-" + role, "");
+  process.exit(0);
+}, 500));
 const ready = () => fs.writeFileSync(folder + "/" + role + "." + process.pid, "");
 const starts = () => fs.readdirSync(folder).filter((n) => n.startsWith("parent.")).length;
 if (mode === "report") {
@@ -54,14 +59,22 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const { startProgramAsync } = require("./start-program.js");
 const spec = JSON.parse(process.argv[2]);
-const near = spawn(process.execPath, ["-e", "for(const s of ['SIGINT','SIGTERM','SIGHUP'])process.on(s,()=>{});setTimeout(()=>{},10000)"], { stdio: "ignore" });
+// Every signal and probe sent to a process group, with what came back.
+const groups = [];
+const kill = process.kill.bind(process);
+process.kill = (pid, signal) => {
+  if (pid >= 0) return kill(pid, signal);
+  try { kill(pid, signal); groups.push([pid, signal, "sent"]); return true; }
+  catch (error) { groups.push([pid, signal, error.code]); throw error; }
+};
+const near = spawn(process.execPath, ["-e", "for(const s of ['SIGINT','SIGTERM','SIGHUP','SIGQUIT'])process.on(s,()=>{});setTimeout(()=>{},10000)"], { stdio: "ignore" });
 if (spec.exitAfter) setTimeout(() => process.exit(7), spec.exitAfter);
 Promise.all(spec.runs.map((r) => startProgramAsync(r.file, r.argv, r.options, r.env || {})))
   // Asked while this driver runs: on Windows its own children end with it.
   .then((results) => setTimeout(() => {
     const nearLives = near.exitCode === null && near.signalCode === null;
     near.kill("SIGKILL");
-    console.log(JSON.stringify({ results, nearLives, left: process.listenerCount("SIGINT") }));
+    console.log(JSON.stringify({ results, nearLives, groups, left: process.listenerCount("SIGINT") }));
   }, 200));
 `;
 
@@ -143,8 +156,8 @@ function run(mode: string, options: object = {}, more: { env?: object; path?: st
   let out = "";
   driver.stdout.on("data", (chunk) => (out += chunk));
   const done = new Promise<number | null>((settle) => driver.on("close", settle)).then((code) => {
-    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; nearLives: boolean; left: number }) : null;
-    return { code, nearLives: parsed?.nearLives, results: parsed?.results ?? [], left: parsed?.left };
+    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; nearLives: boolean; left: number; groups: Array<[number, unknown, string]> }) : null;
+    return { code, nearLives: parsed?.nearLives, results: parsed?.results ?? [], left: parsed?.left, groups: parsed?.groups ?? [] };
   });
   return { folder: made[0] as string, folders: made, driver, done };
 }
@@ -204,8 +217,8 @@ test("a child left holding the output doesn't hold up the result, and ends where
   if (process.platform !== "win32") await allGone(left.folder, 2);
 });
 
-posixTest("Ctrl-C, SIGTERM and a closed terminal end every program, without a retry", async () => {
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+posixTest("Ctrl-C, Ctrl-\\, SIGTERM and a closed terminal end every program, without a retry", async () => {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
     const other = stranger();
     const both = run("stubborn-child", { retry: true }, { times: 2 });
     await until(() => both.folders.every((folder) => records(folder).length === 2), "not ready");
@@ -224,11 +237,28 @@ posixTest("Ctrl-C, SIGTERM and a closed terminal end every program, without a re
   }
 }, 30_000);
 
+posixTest("a group that is gone is not signalled again", async () => {
+  const short = run("fail");
+  const { groups } = await short.done;
+  expect(groups.map(([, , answer]) => answer)).toEqual(["ESRCH"]);
+});
+
+posixTest("the same signal arriving twice at once doesn't force", async () => {
+  const tidy = run("tidy", { graceMs: 60_000 });
+  await until(() => records(tidy.folder).length === 2, "not ready");
+  tidy.driver.kill("SIGINT");
+  await new Promise((later) => setTimeout(later, 50));
+  tidy.driver.kill("SIGINT");
+  expect((await tidy.done).results[0]).toMatchObject({ outcome: "stopped" });
+  await allGone(tidy.folder, 2);
+  expect(readdirSync(tidy.folder).filter((name) => name.startsWith("tidied-")).length).toBe(2);
+});
+
 posixTest("a second signal doesn't wait for the grace time", async () => {
   const hung = run("stubborn", { graceMs: 60_000 });
   await until(() => records(hung.folder).length === 2, "not ready");
   hung.driver.kill("SIGINT");
-  await new Promise((later) => setTimeout(later, 200));
+  await new Promise((later) => setTimeout(later, 1_300));
   hung.driver.kill("SIGINT");
   expect((await hung.done).results[0]).toMatchObject({ outcome: "stopped" });
   await allGone(hung.folder, 2);

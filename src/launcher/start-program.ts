@@ -326,7 +326,9 @@ export interface AsyncStartResult {
 
 /** Captured output is kept up to this length, from its end. */
 const MOST_OUTPUT = 1 << 20;
-const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
+/** One Ctrl-C arrives twice under `npm exec`: from the terminal and from npm. */
+const SAME_SIGNAL_MS = 1_000;
 
 /** Windows ends a program and its children with taskkill, by its full path. */
 export function windowsTreeKill(
@@ -405,12 +407,14 @@ export async function startProgramAsync(
   const grace = options.graceMs ?? 5_000;
   const childEnv = { ...childEnvironment(env, ownModule), GIT_TERMINAL_PROMPT: "0" };
   let stoppedBy: NodeJS.Signals | undefined;
+  let stoppedAt = 0;
   let endNow: ((force: boolean) => void) | undefined;
   const stop = (signal: NodeJS.Signals | "exit"): void => {
     if (signal === "exit") return endNow?.(true);
-    // A second signal doesn't wait.
-    const again = stoppedBy !== undefined;
-    stoppedBy = signal;
+    // A second signal, given later, doesn't wait.
+    const again = stoppedBy !== undefined && Date.now() - stoppedAt >= SAME_SIGNAL_MS;
+    if (stoppedBy === undefined) stoppedAt = Date.now();
+    stoppedBy ??= signal;
     endNow?.(again);
   };
 
