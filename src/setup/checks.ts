@@ -2,7 +2,7 @@
  * What setup looks at before it changes anything (plan 2.2 and 2.4): the checks
  * that stop it, and the facts the rest works from. Nothing here writes.
  */
-import { accessSync, constants, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { packageVersion } from "../cli.js";
@@ -20,11 +20,11 @@ export const packageName = (id: ProductId): string => `@opum-ai/${id}`;
 /** A lookup for a remark may not hold setup up for longer. */
 const LOOKUP_MS = 10_000;
 
-/** The newer usable version of a package, or null; undefined when the registry gave no answer. */
-function newer(installer: InstallerDeps, manager: UsableManager, name: string, current: string): string | null | undefined {
+/** The newer usable version of a package, or null. */
+function newer(installer: InstallerDeps, manager: UsableManager, name: string, current: string): string | null {
   if (!isExactVersion(current)) return null;
   const latest = installer.versionInfo(manager, name, undefined, LOOKUP_MS);
-  if (latest === null) return undefined;
+  if (latest === null || latest === undefined) return null;
   if (latest.deprecated || !isExactVersion(latest.version)) return null;
   return isNewerVersion(latest.version, current) ? latest.version : null;
 }
@@ -85,14 +85,8 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     return refuse(managerRefusalText(detection, "add", undefined, installer));
   } else manager = { usable: false, name: detection.kind, version: probe.version(detection.kind) ?? "" };
   const usable = manager.usable ? manager.name : null;
-  // Offline, each lookup takes its whole limit: after one unread answer, ask no more.
-  let unread = false;
-  const lookup = (name: string, current: string): string | null => {
-    if (usable === null || unread) return null;
-    const answered = newer(installer, usable, name, current);
-    unread = answered === undefined;
-    return answered ?? null;
-  };
+  const lookup = (name: string, current: string): string | null =>
+    usable === null ? null : newer(installer, usable, name, current);
 
   const products = PRODUCT_ORDER.map((id): ProductState => {
     const version = usable === null ? null : installer.installedVersion(usable, packageName(id));
@@ -191,6 +185,24 @@ export function realProbe(env: ManagerEnv): Probe {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(at) === at) return false;
         }
+      }
+    },
+    wholeVersion: (manager, root, name) => {
+      try {
+        const folder = join(root, ...name.split("/"));
+        const manifest = JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as {
+          version?: unknown;
+          bin?: Record<string, string>;
+        };
+        const commands = Object.entries(manifest.bin ?? {});
+        const bin = commandFolder(manager, root, process.platform);
+        // Windows: npm writes `name.cmd` shims, Bun `name.exe`.
+        const linked = (command: string): boolean =>
+          (process.platform === "win32" ? [".cmd", ".exe"] : [""]).some((ext) => existsSync(join(bin, command + ext)));
+        const whole = commands.length > 0 && commands.every(([command, entry]) => existsSync(join(folder, entry)) && linked(command));
+        return whole && typeof manifest.version === "string" ? manifest.version : null;
+      } catch {
+        return null;
       }
     },
     // The same rule that keeps a PATH folder of the project from being used.

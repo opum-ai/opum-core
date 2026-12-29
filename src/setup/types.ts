@@ -117,6 +117,11 @@ export interface Probe {
   /** True when the folder lies inside the project folder setup was started in. */
   inProject(folder: string): boolean;
   coreVersion(): string;
+  /**
+   * The version of a global package that is all there: its manifest, its entry
+   * files and its commands. Null otherwise.
+   */
+  wholeVersion(manager: "npm" | "bun", root: string, name: string): string | null;
 }
 
 export interface CheckDeps {

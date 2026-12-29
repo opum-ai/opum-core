@@ -97,6 +97,8 @@ export const projectFolder = (folder: string): string => stop(globalFolderInProj
 // ---- 2.3 and 2.7, the normal run --------------------------------------------
 
 export const TITLE = "Opum setup\n\n";
+/** Before the first thing that can take a while. */
+export const CHECKING = "Checking this computer ...\n";
 
 const fact = (label: string, value: string): string => `${label.padEnd(10)}${value}\n`;
 
@@ -232,6 +234,11 @@ const bunCommands = (platform: NodeJS.Platform, add: string): readonly string[] 
   `  ${npmCommand(platform)} ${BUN_INSTALL_ARGS.join(" ")}`,
   `  ${add}`,
 ];
+/** Bun is too old or missing, and there is no npm to install it with. */
+export const BUN_WITHOUT_NPM = lines(
+  `Tracker was left out, because it needs Bun ${BUN_MINIMUM} or newer. Update Bun, then run:`,
+  "  opum add tracker",
+);
 /** A person said no to Bun. */
 export const bunRefused = (platform: NodeJS.Platform): string =>
   lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform, "opum add tracker"));
@@ -318,8 +325,8 @@ export const stoppedWhileInstalling = (done: readonly string[], underWay: string
 export const waitingFor = (manager: "npm" | "bun"): string =>
   `Waiting for ${manager} to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n`;
 
-/** After the second press: the install was ended by force. */
-export const stoppedByForce = (done: readonly string[], name: string, repair: string): string =>
+/** After a stop that left an install incomplete. */
+export const stoppedBroken = (done: readonly string[], name: string, repair: string): string =>
   `Stopped.\n${installedSoFar(done)}${lines(`${name} may not start now. To repair it, run:`, `  ${repair}`)}To go on, run: opum setup\n`;
 
 // ---- 2.9, --dry-run ----------------------------------------------------------

@@ -579,25 +579,10 @@ export function updateAll(
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
-  // One limit for all lookups together; the installs don't count against it.
-  let left = LOOKUPS_TIMEOUT_MS;
-  let unread = false;
-  const watched: InstallerDeps = {
-    ...deps,
-    versionInfo: (manager, packageName, version) => {
-      let info: VersionInfo | null | undefined = null;
-      if (left > 0) {
-        const began = Date.now();
-        info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left));
-        left -= Date.now() - began;
-      }
-      if (info == null) unread = true;
-      return info;
-    },
-  };
-  const code = updatePairs(detection.manager, io, watched, modules);
+  const lookups = limitedLookups(deps);
+  const code = updatePairs(detection.manager, io, lookups.deps, modules);
   // A registry that did not answer for a product is not asked about Core too.
-  if (!unread) noteNewerCore(detection.manager, io, watched);
+  if (!lookups.unread()) noteNewerCore(detection.manager, io, lookups.deps);
   return code;
 }
 
@@ -607,15 +592,46 @@ const CORE_PACKAGE = "@opum-ai/core";
 const LOOKUPS_TIMEOUT_MS = 40_000;
 const LOOKUP_TIMEOUT_MS = 10_000;
 
+/**
+ * `deps` for one command's version lookups, which share one limit; the installs
+ * don't count against it. After a lookup without an answer no further one is made.
+ */
+export function limitedLookups(deps: InstallerDeps): {
+  readonly deps: InstallerDeps;
+  /** A lookup gave no answer, or one that can't be read. */
+  readonly unread: () => boolean;
+  /** A lookup gave no answer. */
+  readonly dead: () => boolean;
+} {
+  let left = LOOKUPS_TIMEOUT_MS;
+  let unread = false;
+  let dead = false;
+  return {
+    unread: () => unread,
+    dead: () => dead,
+    deps: {
+      ...deps,
+      versionInfo: (manager, packageName, version) => {
+        let info: VersionInfo | null | undefined = null;
+        if (left > 0 && !dead) {
+          const began = Date.now();
+          info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left));
+          left -= Date.now() - began;
+        }
+        dead ||= info === null;
+        unread ||= info == null;
+        return info;
+      },
+    },
+  };
+}
+
 /** One retry after half a second, in place of npm's two after 10 s and more. */
 const NPM_LOOKUP_RETRY = [
   "--fetch-retries=1",
   "--fetch-retry-mintimeout=500",
   "--fetch-retry-maxtimeout=500",
 ];
-
-/** For this one command: npm gives up after 2 minutes of silence, with one retry. */
-const NPM_INSTALL_LIMITS = ["--fetch-timeout=120000", "--fetch-retries=1"];
 
 /** The products an install failed for, and how to try again (plan 2.5). */
 function updateFailed(

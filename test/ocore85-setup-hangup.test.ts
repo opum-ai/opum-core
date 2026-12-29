@@ -31,6 +31,7 @@ const deps = {
     writable: () => true,
     inProject: () => false,
     coreVersion: () => "1.0.2",
+    wholeVersion: () => null,
   },
   agents: {},
   prepareInstall: (manager, args, watch) => () => {

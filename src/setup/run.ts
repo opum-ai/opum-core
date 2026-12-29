@@ -6,6 +6,7 @@
 import {
   installCommandName,
   isBelowInstallFloor,
+  limitedLookups,
   NPM_INSTALL_LIMITS,
   outOfStep,
   planAdd,
@@ -101,8 +102,11 @@ interface Selection {
   readonly missing: string[];
 }
 
-export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
+export async function runSetup(argv: readonly string[], io: SetupIo, setupDeps: SetupDeps): Promise<number> {
   outlastTerminal();
+  // One limit for every version lookup of this run, the same as `opum update` has.
+  const lookups = limitedLookups(setupDeps.installer);
+  const deps: SetupDeps = { ...setupDeps, installer: lookups.deps };
   const say = (text: string): void => void io.stdout.write(text);
   const complain = (text: string, code: number): number => {
     io.stderr.write(text);
@@ -123,6 +127,8 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
     say(texts.stoppedAtQuestion(deps.probe.coreVersion()));
     return STOPPED;
   };
+  say(options.dryRun ? texts.DRY_RUN_TITLE : texts.TITLE);
+  say(texts.CHECKING);
   const checked = await runChecks(deps, { agents: options.agents?.length !== 0 });
   if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
@@ -137,25 +143,21 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
 
-  say(options.dryRun ? texts.DRY_RUN_TITLE : header(facts));
+  if (!options.dryRun) say(header(facts));
   const chosen = await choose(options, ask, facts, agents, list, deps, say);
   if (chosen === null) return stoppedEarly();
   // A dry run has nothing a stop could leave half done.
   const watch = options.dryRun ? null : stopWatch();
   try {
-    // After one unread answer no further product is looked up: each could take minutes.
-    let unread = false;
-    const installer: InstallerDeps = {
-      ...deps.installer,
-      versionInfo: (...query) => {
-        const info = deps.installer.versionInfo(...query);
-        unread ||= info === null;
-        return info;
-      },
+    // After one unread answer no further product is planned, once its message has been said.
+    let told = false;
+    const find = (id: ProductId): ReturnType<typeof planAdd> => {
+      if (told) return { ok: false, exitCode: 1 };
+      const planned = planAdd(id, io, deps.installer);
+      told = !planned.ok && lookups.dead();
+      return planned;
     };
-    const plan = makePlan(facts, { ...chosen, agents }, (id) =>
-      unread ? { ok: false, exitCode: 1 } : planAdd(id, io, installer),
-    );
+    const plan = makePlan(facts, { ...chosen, agents }, find);
     if (plan.outOfStep.length > 0) {
       const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
       io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
@@ -207,7 +209,7 @@ async function installProducts(
       onFirstPress: () => say(`\n${texts.waitingFor(tool)}`),
       onStillWorking: () => say(texts.STILL_DOWNLOADING),
     });
-    return [{ step, start, repair: `${tool === "npm" ? npm : tool} ${step.args.join(" ")}` }];
+    return [{ step, tool, start, repair: `${tool === "npm" ? npm : tool} ${step.args.join(" ")}` }];
   });
   if (ask && plan.steps.length > 0) say("\n");
 
@@ -216,7 +218,7 @@ async function installProducts(
   const without = new Set<string>();
   let bunMissing = false;
   const sofar = (): string[] => [`Opum Core ${facts.coreVersion}`, ...done];
-  for (const { step, start, repair } of installs) {
+  for (const { step, tool, start, repair } of installs) {
     const name = step.kind === "bun" ? "Bun" : `Opum ${texts.PRODUCT_NAMES[step.id]}`;
     const short = step.kind === "bun" ? "Bun" : texts.PRODUCT_NAMES[step.id];
     const command = step.kind === "bun" ? repair : `opum add ${step.id}`;
@@ -231,11 +233,13 @@ async function installProducts(
     say(texts.installing(name));
     const result = await start();
     if (result.outcome === "stopped") {
-      if (result.ending === "forced") say(`\n${texts.stoppedByForce(sofar(), name, repair)}`);
-      else if (result.status === 0) {
-        done.push(short);
-        say(`\n${texts.stoppedWhileInstalling(sofar(), null)}`);
-      } else say(`\n${texts.stoppedWhileInstalling(sofar(), name)}`);
+      // However it ended: a second Ctrl-C can reach npm itself, so look what is there.
+      const there = whatIsThere(deps, step, tool);
+      if (there === "broken") say(`\n${texts.stoppedBroken(sofar(), name, repair)}`);
+      else {
+        if (there === "installed") done.push(short);
+        say(`\n${texts.stoppedWhileInstalling(sofar(), there === "installed" ? null : name)}`);
+      }
       return null;
     }
     if (result.outcome === "done") {
@@ -255,6 +259,16 @@ async function installProducts(
     return null;
   }
   return { done, without };
+}
+
+/** After a stop: is the product in, still usable without it, or left incomplete? */
+function whatIsThere(deps: SetupDeps, step: Exclude<Step, AgentStep>, tool: "npm" | "bun"): "installed" | "not-installed" | "broken" {
+  // A Bun that starts is not broken, wherever it came from.
+  if (step.kind === "bun") return deps.probe.version("bun") === null ? "broken" : "not-installed";
+  const root = deps.installer.globalRoot(tool);
+  const version = root === null ? null : deps.probe.wholeVersion(tool, root, packageName(step.id));
+  if (version === null) return "broken";
+  return version === step.version ? "installed" : "not-installed";
 }
 
 /** The agents side by side; within one, one step after another. */
@@ -289,9 +303,7 @@ async function installPlugins(
         const refresh = action.kind === "marketplace" && facts.states[id]?.marketplace === "added";
         const again = deps.agents.command(id, action);
         if (refresh) say(texts.refreshing(id));
-        const result = await deps.agents.run(agent, action, () => {
-          if (!refresh) say(`${texts.agentStep(id, label)}${texts.STILL_DOWNLOADING.trim()}\n`);
-        });
+        const result = await deps.agents.run(agent, action, () => say(`${texts.agentStep(id, label)}${texts.STILL_DOWNLOADING.trim()}\n`));
         if (result.kind === "stopped") {
           stopped = { underWay: texts.pluginIn(label, id) };
           return;
@@ -350,7 +362,6 @@ function wrongSkill(options: SetupOptions, list: List | null, agents: readonly A
 function header(facts: Facts): string {
   const { system, manager } = facts;
   return (
-    texts.TITLE +
     texts.checked(system.os, system.arch, system.nodeVersion, manager.name, manager.version, facts.gitVersion) +
     texts.found(facts.agents) +
     texts.core(facts.coreVersion)
@@ -389,7 +400,8 @@ async function choose(
     const tracker = facts.products.find((product) => product.id === "tracker");
     if (chosen.products.includes("tracker") && tracker?.kind === "missing" && !bunSuffices(facts.bunVersion)) {
       // Setup installs Bun only with a manager it can use.
-      const asked = facts.manager.usable ? questions : null;
+      const noNpm = facts.manager.usable && facts.manager.name === "bun" && !deps.probe.onPath("npm");
+      const asked = facts.manager.usable && !noNpm ? questions : null;
       const answer = asked === null ? false : await asked.confirm(texts.bunQuestion(facts.bunVersion));
       if (answer === null) return null;
       chosen.installBun = answer;
@@ -398,7 +410,10 @@ async function choose(
         const platform = facts.system.platform;
         // Asked for by name, it counts as missing; else it was never asked for.
         if (!facts.manager.usable) chosen.bunless = true;
-        else if (options.products !== null)
+        else if (noNpm) {
+          if (options.products !== null) chosen.missing.push(texts.notInstalled("Opum Tracker", texts.needsBun, "opum add tracker"));
+          say(texts.BUN_WITHOUT_NPM);
+        } else if (options.products !== null)
           chosen.missing.push(texts.notInstalled("Opum Tracker", texts.needsBun, `${texts.npmCommand(platform)} ${texts.BUN_INSTALL_ARGS.join(" ")}\n    opum add tracker`));
         else say(asked === null ? texts.bunLeftOut(platform) : texts.bunRefused(platform));
       }
@@ -487,7 +502,7 @@ function dryRun(facts: Facts, plan: Plan, deps: SetupDeps): string {
 /** A lookup for another tool's command, under the rules of `opum add`. Null when none is usable. */
 function exactVersion(installer: InstallerDeps, tool: OtherTool, id: ProductId): string | null {
   const info = installer.versionInfo(tool === "pnpm" ? "pnpm" : "npm", packageName(id), undefined, 10_000);
-  return info === null || info.deprecated || isBelowInstallFloor(info.version) ? null : info.version;
+  return info == null || info.deprecated || isBelowInstallFloor(info.version) ? null : info.version;
 }
 
 /** Core belongs to another tool: name its command, always at exact versions. */
