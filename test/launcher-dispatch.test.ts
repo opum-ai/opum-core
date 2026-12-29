@@ -647,7 +647,8 @@ test("npm from the global folder is refused when that folder is in the project",
   writeEntry(project, "prefix", "node_modules/npm/bin/npm-cli.js");
   const { shim } = npmInstallation(join(project, "prefix"), "prefix script");
   const env = { ...WIN, startFolder: project, home: fixtureDir() };
-  expect(() => planLaunch(shim, SAFE, env)).toThrow("doesn't start programs from there");
+  const words = `npm's global folder lies inside the project folder you are in:\n  ${join(project, "prefix")}\nRun the command again from another folder, for example your home folder.`;
+  expect(() => planLaunch(shim, SAFE, env)).toThrow(words);
 
   // `opum add`, `update` and `list` say the same, with what to do next.
   const found = detectManager({
@@ -656,17 +657,15 @@ test("npm from the global folder is refused when that folder is in the project",
     path: dirname(shim),
     pathExt: ".cmd",
   });
-  const advice = "doesn't start programs from there; run the command from another folder, for example your home folder";
   expect(found).toMatchObject({ ok: false, kind: "unreadable" });
   let said = "";
   const io = { stdout: { write: () => {} }, stderr: { write: (chunk: string) => void (said += chunk) } };
   const deps = { ...realInstallerDeps({ packageRoot: project }), detect: () => found };
   expect(addModule("context", io, deps)).toBe(6);
-  expect(said).toStartWith("opum: cannot start ");
-  expect(said).toEndWith(`${advice}. Nothing was changed.\n`);
+  expect(said).toBe(`opum: ${words}\n`);
   said = "";
   listInstalled(io, deps);
-  expect(said).toContain(advice);
+  expect(said).toEndWith(`: ${words}\n`);
 });
 
 test("started in the home folder, the npm of AppData\\Roaming\\npm below it runs", () => {

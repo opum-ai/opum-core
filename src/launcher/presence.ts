@@ -273,7 +273,7 @@ const CMD_SAFE_ARGUMENT = /^[A-Za-z0-9@._\/:=+-]+$/;
 
 /** What to do when the folder Core was started in is what stops a start. */
 export const RUN_ELSEWHERE =
-  "run the command from another folder, for example your home folder";
+  "Run the command again from another folder, for example your home folder.";
 
 /** Thrown by {@link planLaunch} when it starts nothing. */
 export class LaunchRefusedError extends Error {
@@ -395,11 +395,11 @@ function globalNpmEntry(shimPath: string, bundled: string, env: LaunchEnv): stri
   if (!prefix || !isAbsolute(prefix)) return bundled;
   const entry = join(prefix, "node_modules", "npm", "bin", `${tool}-cli.js`);
   if (!isFile(entry)) return bundled;
-  if (!mayStartFile(entry, namedFiles, env))
-    throw new LaunchRefusedError(
-      shimPath,
-      `it would run ${entry}, and Opum doesn't start programs from there; ${RUN_ELSEWHERE}`,
-    );
+  if (!mayStartFile(entry, namedFiles, env)) {
+    const refused = new LaunchRefusedError(shimPath);
+    refused.message = `npm's global folder lies inside the project folder you are in:\n  ${prefix}\n${RUN_ELSEWHERE}`;
+    throw refused;
+  }
   return entry;
 }
 

@@ -396,11 +396,9 @@ export function detectManager(env: ManagerEnv): ManagerDetection {
   }
   const npmResult = npmQuery.result;
   // A refusal that says what to do is passed on as it is.
-  const refusal = firstNonEmptyLine(npmResult?.stderr ?? "");
-  if (refusal.includes(RUN_ELSEWHERE)) {
-    const detail = refusal.slice("opum: ".length, refusal.indexOf(RUN_ELSEWHERE));
-    return { ok: false, kind: "unreadable", detail: detail + RUN_ELSEWHERE };
-  }
+  const said = npmResult?.stderr.trimEnd() ?? "";
+  if (said.endsWith(RUN_ELSEWHERE))
+    return { ok: false, kind: "unreadable", detail: said.slice("opum: ".length) };
   if (npmResult === null || npmResult.status !== 0) {
     const exit =
       npmResult === null || npmResult.status === null

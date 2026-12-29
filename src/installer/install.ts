@@ -383,7 +383,7 @@ function managerRefusalText(
     return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g @opum-ai/core\n`;
   }
   if (refusal.kind === "unreadable" && refusal.detail.endsWith(RUN_ELSEWHERE)) {
-    return `opum: ${refusal.detail}. Nothing was changed.\n`;
+    return `opum: ${refusal.detail}\n`;
   }
   if (refusal.kind === "unreadable") {
     return `opum: this opum could not tell which package manager installed it: ${refusal.detail}. Nothing was changed. Repair npm or PATH and try again.\n`;
