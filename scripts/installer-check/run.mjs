@@ -13,7 +13,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -170,13 +170,18 @@ const callsIn = (logs) => logs.filter((log) => existsSync(log))
 const sshLogs = [];
 
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
-async function world(agents) {
+async function world(agents, usersOwnCodex = false) {
   // The native form also turns a short Windows name (RUNNER~1) into the full one, as where.exe prints it.
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), "opum-check-")));
   worlds.push(base);
   const home = join(base, "home");
   const prefix = join(base, "prefix");
-  for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh")]) mkdirSync(folder);
+  // Codex on Windows asks Windows for the user's folder and doesn't look at USERPROFILE, so a made-up
+  // home is told to it by name; CODEX_HOME has to be there. On GitHub's machines one world leaves the
+  // name out and so uses the folder that a person's Codex uses.
+  const own = WINDOWS && usersOwnCodex && Boolean(process.env.GITHUB_ACTIONS);
+  const codexHome = own ? join(homedir(), ".codex") : join(home, ".codex");
+  for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh"), ...(WINDOWS && !own ? [codexHome] : [])]) mkdirSync(folder);
   const ssh = standIn(base);
   const bin = WINDOWS ? prefix : join(prefix, "bin");
   const system = WINDOWS
@@ -204,9 +209,10 @@ async function world(agents) {
       USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
       TEMP: join(base, "tmp"), TMP: join(base, "tmp"), SystemRoot: process.env.SystemRoot,
       ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT, ProgramFiles: process.env.ProgramFiles,
+      ...(!own && { CODEX_HOME: codexHome }),
     }),
   };
-  const at = { base, home, prefix, env, agents, earlier: new Set(processes().map(([id]) => id)) };
+  const at = { base, home, prefix, codexHome, env, agents, earlier: new Set(processes().map(([id]) => id)) };
   // Every ssh on the path: the stand-in first, and on Windows no ssh.exe at all,
   // which a program would start in place of a .cmd file.
   const found = spawnSync(WINDOWS ? "where.exe" : "which", WINDOWS ? ["ssh"] : ["-a", "ssh"], { env, encoding: "utf8" })
@@ -523,7 +529,7 @@ async function listed(at, what) {
       const state = pluginState(agent, done.stdout, id);
       same(`${what}: ${agent} has opum-${id} installed and enabled`, state, "installed",
         `its answer is ${state}\n${done.stdout.slice(-2000)}`);
-      const folder = join(at.home, agent === "claude" ? ".claude" : ".codex");
+      const folder = agent === "claude" ? join(at.home, ".claude") : at.codexHome;
       if (agent === "claude") {
         const there = pluginFiles(join(folder, "plugins"), id);
         report(there, `${what}: the files of opum-${id} for claude are there`, there ? "looked for its plugin.json" : traces(folder, id));
@@ -624,7 +630,7 @@ const scenarios = {
   async yes() {
     const at = await world(["claude", "codex"]);
     for (const [index, shell] of SHELLS.entries()) {
-      const one = index === 0 ? at : await world(["claude", "codex"]);
+      const one = index === 0 ? at : await world(["claude", "codex"], true);
       const first = await install(one, withProducts, shell);
       same(`--yes through ${shell}: exit code`, first.code, 0, first.out);
       doneWords(`--yes through ${shell}`, first.out, PRODUCTS);
