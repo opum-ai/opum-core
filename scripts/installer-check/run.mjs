@@ -17,7 +17,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { coreVersionAgrees, expectedChecks, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
+import { coreVersionAgrees, expectedChecks, mainSkillLoaded, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
 
 const WINDOWS = process.platform === "win32";
 const here = dirname(fileURLToPath(import.meta.url));
@@ -179,7 +179,7 @@ async function world(agents, usersOwnCodex = false) {
   // Codex on Windows asks Windows for the user's folder and doesn't look at USERPROFILE, so a made-up
   // home is told to it by name; CODEX_HOME has to be there. On GitHub's machines one world leaves the
   // name out and so uses the folder that a person's Codex uses.
-  const own = WINDOWS && usersOwnCodex && Boolean(process.env.GITHUB_ACTIONS);
+  const own = WINDOWS && usersOwnCodex && process.env.RUNNER_ENVIRONMENT === "github-hosted";
   const codexHome = own ? join(homedir(), ".codex") : join(home, ".codex");
   for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh"), ...(WINDOWS && !own ? [codexHome] : [])]) mkdirSync(folder);
   const ssh = standIn(base);
@@ -516,7 +516,9 @@ function traces(root, id) {
  */
 async function loadedByCodex(at) {
   const done = await run(at, "codex", ["debug", "prompt-input"]);
-  return done.code === 0 ? skillFiles(done.stdout) : new Map();
+  const loaded = done.code === 0 ? skillFiles(done.stdout) : new Map();
+  if (loaded.size === 0) console.log(`codex debug prompt-input: exit code ${done.code}, no skill read\n${done.out.slice(-2000)}`);
+  return loaded;
 }
 
 /** A plugin that isn't installed or isn't enabled is red; so is an unreadable list. */
@@ -537,7 +539,7 @@ async function listed(at, what) {
       }
       const files = loaded.get(`opum-${id}`) ?? [];
       const missing = files.filter((file) => !existsSync(file));
-      report(files.length > 0 && missing.length === 0, `${what}: codex loads the skills of opum-${id}`,
+      report(mainSkillLoaded(files, at.codexHome, id) && missing.length === 0, `${what}: codex loads the skills of opum-${id}`,
         `${files.length} loaded, ${missing.length} of their files missing${files.length ? `, the first is ${files[0]}` : ""}`, traces(folder, id));
     }
   }

@@ -110,3 +110,13 @@ export function skillFiles(answer) {
   }
   return found;
 }
+
+/**
+ * Whether Codex loaded a product's main skill from our plugin in this Codex home. One loaded skill
+ * isn't enough: opum-tasks has two, and a skill of the same name can lie elsewhere.
+ */
+export function mainSkillLoaded(files, codexHome, id) {
+  const plain = (path) => path.replaceAll("\\", "/");
+  const place = `${plain(codexHome)}/plugins/cache/opum/opum-${id}/`;
+  return files.map(plain).some((file) => file.startsWith(place) && file.endsWith(`/skills/${id}/SKILL.md`));
+}
