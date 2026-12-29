@@ -223,6 +223,9 @@ test.skipIf(process.platform === "win32")("a stop while asking for a version end
   rmSync(bin, { recursive: true });
 });
 
+/** For every run with an empty home: ssh would still find the operator's key, and git their settings. */
+const NO_SSH = { GIT_SSH_COMMAND: "false", GIT_CONFIG_GLOBAL: "/dev/null" };
+
 /** The real starter, under `node` as Core runs, against stand-in programs on PATH. */
 const posixTest = test.skipIf(process.platform === "win32");
 const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum-agents-"));
@@ -267,7 +270,7 @@ const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.s
 `);
   const run = spawnSync(node, [join(base, "driver.js")], {
     encoding: "utf8",
-    env: { PATH: [join(base, "bin"), dirname(node)].join(delimiter), HOME: join(base, "home"), TMPDIR: base },
+    env: { PATH: [join(base, "bin"), dirname(node)].join(delimiter), HOME: join(base, "home"), TMPDIR: base, ...NO_SSH },
   });
   expect(run.stderr).toBe("");
   const out = JSON.parse(run.stdout);
@@ -310,7 +313,7 @@ const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.s
   const run = spawnSync(node, [join(base, "stop.js")], {
     encoding: "utf8",
     timeout: 30_000,
-    env: { PATH: [bin, dirname(node)].join(delimiter), HOME: join(base, "home"), TMPDIR: base },
+    env: { PATH: [bin, dirname(node)].join(delimiter), HOME: join(base, "home"), TMPDIR: base, ...NO_SSH },
   });
   expect(run.stderr).toBe("");
   expect(JSON.parse(run.stdout)).toEqual({ state: { kind: "stopped" }, skills: { kind: "stopped" } });
