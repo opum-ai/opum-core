@@ -833,8 +833,12 @@ function planPairs(
   deps: InstallerDeps,
   modules: readonly KnownModule[],
 ): number | PlannedPair[] {
+  // A second Ctrl-C can leave the folder of a product and nothing in it: still one of the user's products.
+  const root = deps.globalRoot(manager);
   const installed = modules.filter(
-    (module) => deps.installedVersion(manager, module.packageName) !== null,
+    (module) =>
+      deps.installedVersion(manager, module.packageName) !== null ||
+      (root !== null && existsSync(join(root, ...module.packageName.split("/")))),
   );
   if (installed.length === 0) {
     // OCORE-77 B: when only a pre-rebrand package is installed, say which one

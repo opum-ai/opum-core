@@ -998,3 +998,16 @@ test("names that can't be looked up in an unreadable list are still cleaned befo
   expect(run.out).toContain(`  ${shown}: ${t.skillsUnread}. To try again:\n    opum setup --skills ${shown}\n`);
   expect(t.noSuchName("\u2028x\u2029")).toBe('There is no skill "x". Please try again.\n');
 });
+
+test("a Bun-installed product that is not all there is put back with --force", async () => {
+  const bun = { ok: true, manager: "bun" } as const;
+  const world: World = { manager: bun, installed: { [PACKAGES.context]: "1.0.2" }, halfway: [PACKAGES.tasks] };
+  const run = await setup(["--dry-run", "--products", "tasks"], world);
+  expect(run.out).toContain("bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2");
+  // A product that was simply missing needs no force, but its repair after a stop does.
+  const fresh = await setup(["--dry-run", "--products", "tasks"], { manager: bun });
+  expect(fresh.out).not.toContain("--force");
+  const halfway: string[] = [];
+  const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
+  expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
+});
