@@ -25,14 +25,14 @@ const stubborn = mode === "stubborn" || (mode === "stubborn-child" && role === "
 if (stubborn) for (const s of ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"]) process.on(s, () => {});
 // Needs a moment to tidy up, and says when it has. Like npm, it gives up if asked twice.
 let asked = false;
-if (mode === "tidy") process.on("SIGTERM", () => {
+if (mode === "tidy" || mode === "slow-tidy") process.on("SIGTERM", () => {
   if (asked) process.exit(1);
   asked = true;
   fs.writeFileSync(folder + "/asked-" + role, "");
   setTimeout(() => {
     fs.writeFileSync(folder + "/tidied-" + role, "");
     process.exit(0);
-  }, 800);
+  }, mode === "tidy" ? 800 : 6_500);
 });
 const ready = () => fs.writeFileSync(folder + "/" + role + "." + process.pid, "");
 const starts = () => fs.readdirSync(folder).filter((n) => n.startsWith("parent.")).length;
@@ -45,6 +45,9 @@ if (mode === "report") {
   ready();
   console.error("no luck");
   process.exitCode = mode === "fail" || starts() === 1 ? 3 : 0;
+} else if (mode === "finish") {
+  ready();
+  setTimeout(() => { fs.writeFileSync(folder + "/done", ""); process.exit(0); }, 2_500);
 } else {
   if (role === "parent") {
     const child = spawn(process.execPath, [__filename, "child", folder, mode], { stdio: "inherit" });
@@ -75,12 +78,16 @@ process.kill = (pid, signal) => {
 };
 const near = spawn(process.execPath, ["-e", "for(const s of ['SIGINT','SIGTERM','SIGHUP','SIGQUIT'])process.on(s,()=>{});setTimeout(()=>{},10000)"], { stdio: "ignore" });
 if (spec.exitAfter) setTimeout(() => process.exit(7), spec.exitAfter);
+const events = [];
+for (const { options } of spec.runs)
+  if (options.neverForce) Object.assign(options.neverForce, {
+    onFirstPress: () => events.push("first press"), onStillWorking: () => events.push("still working") });
 Promise.all(spec.runs.map((r) => startProgramAsync(r.file, r.argv, r.options, r.env || {})))
   // Asked while this driver runs: on Windows its own children end with it.
   .then((results) => setTimeout(() => {
     const nearLives = near.exitCode === null && near.signalCode === null;
     near.kill("SIGKILL");
-    console.log(JSON.stringify({ results, nearLives, groups, left: process.listenerCount("SIGINT") }));
+    console.log(JSON.stringify({ results, nearLives, groups, events, left: process.listenerCount("SIGINT") }));
   }, 200));
 `;
 
@@ -162,8 +169,8 @@ function run(mode: string, options: object = {}, more: { env?: object; path?: st
   let out = "";
   driver.stdout.on("data", (chunk) => (out += chunk));
   const done = new Promise<number | null>((settle) => driver.on("close", settle)).then((code) => {
-    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; nearLives: boolean; left: number; groups: Array<[number, unknown, string]> }) : null;
-    return { code, nearLives: parsed?.nearLives, results: parsed?.results ?? [], left: parsed?.left, groups: parsed?.groups ?? [] };
+    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; nearLives: boolean; left: number; groups: Array<[number, unknown, string]>; events: string[] }) : null;
+    return { code, nearLives: parsed?.nearLives, results: parsed?.results ?? [], left: parsed?.left, groups: parsed?.groups ?? [], events: parsed?.events };
   });
   return { folder: made[0] as string, folders: made, driver, done };
 }
@@ -295,6 +302,58 @@ posixTest("no input, no Git questions, the folder given, and the cleaned PATH", 
   expect(seen.path).not.toContain(project);
   expect(existsSync(join(project, "bin"))).toBe(true);
 });
+
+const pause = (ms: number) => new Promise((later) => setTimeout(later, ms));
+const unforced = (more: object = {}) => ({ timeoutMs: undefined, graceMs: undefined, neverForce: {}, ...more });
+
+posixTest("never forced: one press asks once and waits past any grace time", async () => {
+  const slow = run("slow-tidy", unforced());
+  await until(() => records(slow.folder).length === 2, "not ready");
+  slow.driver.kill("SIGINT");
+  const { results, events } = await slow.done;
+  expect(results[0]).toMatchObject({ outcome: "stopped", ending: "asked", status: 0 });
+  expect(events).toEqual(["first press"]);
+  expect(readdirSync(slow.folder).filter((name) => name.startsWith("tidied-")).length).toBe(2);
+}, 30_000);
+
+posixTest("never forced: only a second press, given later, forces", async () => {
+  const hung = run("stubborn", unforced());
+  await until(() => records(hung.folder).length === 2, "not ready");
+  hung.driver.kill("SIGINT");
+  await pause(50);
+  hung.driver.kill("SIGINT");
+  await pause(1_300);
+  expect(records(hung.folder).every(({ pid }) => alive(pid))).toBe(true);
+  hung.driver.kill("SIGINT");
+  expect((await hung.done).results[0]).toMatchObject({ outcome: "stopped", ending: "forced" });
+  await allGone(hung.folder, 2);
+}, 30_000);
+
+posixTest("never forced: a closed terminal sends nothing, and the program finishes", async () => {
+  const closed = run("finish", unforced({ neverForce: { stillWorkingMs: 1_800 } }));
+  await until(() => records(closed.folder).length === 1, "not ready");
+  closed.driver.kill("SIGHUP");
+  await pause(1_300);
+  closed.driver.kill("SIGHUP");
+  const { results, events, groups } = await closed.done;
+  expect(results[0]).toMatchObject({ outcome: "stopped", signal: "SIGHUP", ending: "own", status: 0 });
+  expect(groups.filter(([, signal]) => signal !== 0)).toEqual([]);
+  expect(events).toEqual([]);
+  expect(existsSync(join(closed.folder, "done"))).toBe(true);
+}, 30_000);
+
+posixTest("never forced: says once that it is still working, and no result is asked for twice", async () => {
+  const long = run("finish", unforced({ neverForce: { stillWorkingMs: 300 } }));
+  const { results, events } = await long.done;
+  expect(results[0]).toMatchObject({ outcome: "done", ending: "own", tries: 1 });
+  expect(events).toEqual(["still working"]);
+}, 30_000);
+
+posixTest("never forced: Core's own exit leaves the program running", async () => {
+  const cut = run("finish", unforced(), { exitAfter: 1_000 });
+  expect((await cut.done).code).toBe(7);
+  await until(() => existsSync(join(cut.folder, "done")), "did not finish");
+}, 30_000);
 
 test("taskkill is started only by its full path", () => {
   expect(windowsTreeKill(42, "D:\\Win")).toEqual({
