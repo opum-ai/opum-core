@@ -63,11 +63,7 @@ interface Marketplaces {
 }
 
 const ignore = (): void => {};
-/**
- * The terminal may be closed at any moment. Node asks for process.stderr when it
- * closes any stream, and macOS waits forever to open it once the terminal is
- * gone, so it is opened now. A write to a gone terminal must not end setup.
- */
+/** The terminal may be closed at any moment, and a write to a gone one must not end setup. */
 function outlastTerminal(): void {
   for (const stream of [process.stdout, process.stderr]) {
     if (!stream.listeners("error").includes(ignore)) stream.on("error", ignore);
