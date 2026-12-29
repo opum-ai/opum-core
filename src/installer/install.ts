@@ -80,6 +80,8 @@ export interface InstallerDeps {
     version?: string,
     timeoutMs?: number,
     // null: the lookup failed. undefined: it answered with something unreadable.
+    // `notNetwork` gets the manager's message where the network is not why.
+    notNetwork?: (said: string) => void,
   ): VersionInfo | null | undefined;
   /** Decides how a printed command is spelled; this machine's when left out. */
   readonly platform?: NodeJS.Platform | undefined;
@@ -611,11 +613,11 @@ export function limitedLookups(deps: InstallerDeps): {
     dead: () => dead,
     deps: {
       ...deps,
-      versionInfo: (manager, packageName, version) => {
+      versionInfo: (manager, packageName, version, _timeoutMs, notNetwork) => {
         let info: VersionInfo | null | undefined = null;
         if (left > 0 && !dead) {
           const began = Date.now();
-          info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left));
+          info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left), notNetwork);
           left -= Date.now() - began;
         }
         dead ||= info === null;
@@ -633,15 +635,30 @@ const NPM_LOOKUP_RETRY = [
   "--fetch-retry-maxtimeout=500",
 ];
 
+/**
+ * Timeout, refused, DNS or a 5xx, in npm's words or bun's, or our own limit.
+ * Anything else, such as a 404 or a refused login, is not the connection.
+ */
+function isNetworkFailure(result: ManagerRunResult): boolean {
+  return (
+    result.error?.includes("ETIMEDOUT") === true ||
+    /\bcode (E5\d\d|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EPIPE|EIDLETIMEOUT|ERR_SOCKET_TIMEOUT)\b|\bnetwork timeout at:|^(ConnectionRefused|ConnectionClosed|ConnectionReset|DNSResolveFailed|FailedToOpenSocket|Timeout)\b|^5\d\d /m.test(
+      result.stderr,
+    )
+  );
+}
+
+function productName(module: KnownModule): string {
+  return pluginModuleName(module) ?? `Opum ${module.id.charAt(0).toUpperCase()}${module.id.slice(1)}`;
+}
+
 /** The products an install failed for, and how to try again (plan 2.5). */
 function updateFailed(
   members: readonly KnownModule[],
   manager: UsableManager,
   said: boolean,
 ): string {
-  const names = members.map(
-    (module) => pluginModuleName(module) ?? `Opum ${module.id.charAt(0).toUpperCase()}${module.id.slice(1)}`,
-  );
+  const names = members.map(productName);
   const above = said ? " (its message is above)" : "";
   return `opum: ${names.join(" and ")}: ${manager} ended with an error${above}. To try again:\n    opum update\n`;
 }
@@ -746,12 +763,14 @@ function updatePairs(
   // No limit of ours and no forced end: npm stopped in the middle leaves the
   // products broken, and npm giving up by itself keeps the old version.
   const limits = manager === "npm" ? NPM_INSTALL_LIMITS : [];
-  for (const { members, target } of plan) {
+  for (const [index, { members, target }] of plan.entries()) {
     const specs = members.map((module) => `${module.packageName}@${target}`);
     const result = deps.run(manager, [...installArgs(manager, specs), ...limits]);
     const code = report(result, io);
     if (code !== 0) {
       io.stderr.write(updateFailed(members, manager, result.stderr !== ""));
+      for (const module of plan.slice(index + 1).flatMap((later) => later.members))
+        io.stderr.write(`${productName(module)} was not tried, because the update before it failed.\n`);
       return code;
     }
   }
@@ -796,13 +815,17 @@ function pairTarget(
   // being silently dropped, so the pair is never moved on a partial reading.
   const infos: { module: KnownModule; info: VersionInfo }[] = [];
   for (const module of fullPair) {
-    const info = deps.versionInfo(manager, module.packageName);
+    let said: string | undefined;
+    const info = deps.versionInfo(manager, module.packageName, undefined, undefined, (text) => {
+      said = text;
+    });
     if (info == null) {
+      if (said !== undefined) io.stderr.write(said);
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
       );
-      // Not after an answer that was merely unreadable.
-      if (info === null) io.stderr.write("Check your connection, then run opum update again.\n");
+      // Not after an answer that was merely unreadable, or a refusal such as a 404.
+      if (info === null && said === undefined) io.stderr.write("Check your connection, then run opum update again.\n");
       return { ok: false, exitCode: 1 };
     }
     if (!isExactVersion(info.version))
@@ -955,7 +978,7 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
     platform: env.platform,
-    versionInfo: (manager, packageName, version, timeoutMs) => {
+    versionInfo: (manager, packageName, version, timeoutMs, notNetwork) => {
       // The lookup must not read a registry from the cwd (opum-doc review of
       // #10): npm and bun take `-g`; pnpm rejects `-g`, so it gets an explicit
       // registry. runManager additionally pins the cwd to packageRoot.
@@ -982,7 +1005,10 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
         executable === null
           ? runManager(manager, args, env)
           : runExecutable(executable, args, env, timeoutMs);
-      if (result.status !== 0) return null;
+      if (result.status !== 0) {
+        if (!isNetworkFailure(result)) notNetwork?.(result.stderr);
+        return null;
+      }
       // Strip exactly one trailing newline (LF or CRLF). Any other whitespace
       // or text survives and makes parseVersionInfo refuse, never accept.
       return parseVersionInfo(trimTrailingNewline(result.stdout)) ?? undefined;
