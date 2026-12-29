@@ -77,6 +77,7 @@ function machine(options: Machine = {}) {
     node: `exec "${node}" --require "${fixtures}/fake-node.js" "$@"`,
     npm: npmStub(fx, join(fx, "npm-global")),
     git: "exit 0",
+    mktemp: 'exec /usr/bin/mktemp "$@"',
     ...options.stubs?.(fx),
   };
   for (const [name, body] of Object.entries(stubs))
@@ -86,7 +87,7 @@ function machine(options: Machine = {}) {
   options.setup?.(fx);
   // Two paths a test can't fake through PATH are pointed into the temporary folder.
   const text = script.replaceAll("/etc/os-release", `${fx}/os-release`).replaceAll("/usr/bin/git", `${fx}/bin/git`);
-  const env = { PATH: `${fx}/bin`, HOME: `${fx}/home`, ZDOTDIR: `${fx}/home`, STUB_LOG: `${fx}/log`, ...options.env?.(fx) };
+  const env = { PATH: `${fx}/bin`, HOME: `${fx}/home`, ZDOTDIR: `${fx}/home`, STUB_LOG: `${fx}/log`, TMPDIR: fx, ...options.env?.(fx) };
   return { fx, env, text, log: () => readFileSync(join(fx, "log"), "utf8").split("\n").filter(Boolean) };
 }
 type Fixture = ReturnType<typeof machine>;
@@ -371,7 +372,8 @@ describe.skipIf(!posixHost)("install.sh installs and starts setup", () => {
         bun: `echo "bun $* | cwd=$PWD" >> "$STUB_LOG"
 case "$1" in
   --version) echo 1.3.14 ;;
-  pm) echo 1.0.3 ;;
+  pm) [ -f package.json ] || { echo 'error: No package.json was found' >&2; exit 1; }
+    echo 1.0.3 ;;
   add) /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
     /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs" ;;
 esac`,
@@ -380,6 +382,7 @@ esac`,
     const run = install(m);
     expect(run.out).toBe(`Using Bun 1.3.14 at ${m.fx}/bin/bun\nIts global folder is ${m.fx}/home/.bun/install/global/node_modules\nInstalling Opum Core 1.0.3 ...\n`);
     expect(calls(m)).toEqual(["bun add -g --ignore-scripts @opum-ai/core@1.0.3 | cwd=/", "core setup --yes | tty=false"]);
+    expect(m.log().find((line) => line.startsWith("bun pm "))).toStartWith(`bun pm view @opum-ai/core version | cwd=${m.fx}/opum.`);
   });
 
   test("--dry-run without Core shows the script's own steps and changes nothing", () => {
@@ -465,7 +468,14 @@ describe.skipIf(!posixHost)("install.sh in a terminal", () => {
     expect(calls(m).slice(-2)).toEqual(["core setup | tty=true", "answers yes,no"]);
   });
 
-  test.each(Object.entries(SHELLS))("Ctrl-C: %s waits for setup's last words and returns 130", (_name, shell) => {
+  test.each(Object.entries(SHELLS))("Ctrl-C while setup works: %s waits too and returns 130", (_name, shell) => {
+    const m = machine({ env: () => ({ STUB_WORK: "1" }) });
+    const run = onTerminal(m, shell, ["working=\\x03"]);
+    expect(run.out).toContain("Stopped.");
+    expect(run.code, run.out).toBe(130);
+  });
+
+  test.each(Object.entries(SHELLS))("Ctrl-C at a question: %s waits for setup's last words and returns 130", (_name, shell) => {
     const m = machine({ env: () => ({ STUB_ASK: "1" }) });
     const run = onTerminal(m, shell, ["first? =\\x03"]);
     expect(run.out).toContain("Stopped.");

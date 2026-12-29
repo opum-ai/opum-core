@@ -18,4 +18,15 @@ if (process.env.STUB_ASK) {
     });
   });
 }
-process.exitCode = Number(process.env.STUB_EXIT ?? 0);
+// With STUB_WORK it is busy, as during an install: Ctrl-C reaches it and the shell as a signal.
+if (process.env.STUB_WORK) {
+  const work = setTimeout(() => {}, 20_000);
+  process.on("SIGINT", () => {
+    setTimeout(() => {
+      process.stdout.write("Stopped.\n");
+      clearTimeout(work);
+      process.exitCode = 130;
+    }, 500);
+  });
+  process.stdout.write("working\n");
+} else process.exitCode = Number(process.env.STUB_EXIT ?? 0);

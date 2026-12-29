@@ -274,7 +274,10 @@ opum_install() {
     if [ "$opum_tool" = npm ]; then
       opum_want=$(cd / && "$opum_bin" view @opum-ai/core version </dev/null) || opum_fail
     else
-      opum_want=$(cd / && "$opum_bin" pm view @opum-ai/core version </dev/null) || opum_fail
+      # Bun asks a registry only from a folder with a package.json: an empty one of our own.
+      opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || opum_fail
+      printf '{}\n' >"$opum_dir/package.json" || opum_fail
+      opum_want=$(cd "$opum_dir" && "$opum_bin" pm view @opum-ai/core version </dev/null) || opum_fail
     fi
     opum_full_version "$opum_want" || opum_fail
   fi
