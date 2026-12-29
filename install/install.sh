@@ -485,7 +485,8 @@ opum_install() {
   # above it or in /; else the nearest folder with .git below home, else this folder.
   # A folder that has been deleted can give an empty, an old or a relative name, and so can
   # one below a folder this user may not search. Only a deleted one is refused: the folder
-  # nearest to it that still exists can then be searched. Without a full name, none is used.
+  # nearest to it that still exists can then be searched. Without a full name, none is used,
+  # and Node.js, further down, says which of the two it is.
   opum_start=$(pwd -P 2>/dev/null)
   opum_absolute "$opum_start" || opum_start=${PWD-}
   opum_absolute "$opum_start" || opum_start=''
@@ -661,6 +662,12 @@ opum_install() {
       esac
     fi
     opum_stop text_node "$opum_has" "$opum_command" "$opum_packaged"
+  fi
+
+  # Started without a name for the folder: Node.js is told whether it is gone.
+  if [ -z "$opum_start" ]; then
+    "$opum_node" -e 'try{process.cwd()}catch(e){if(e.code==="ENOENT")process.exit(3)}' </dev/null 2>/dev/null
+    if [ "$?" -eq 3 ]; then opum_stop text_gone_folder; fi
   fi
 
   # npm, or Bun when only Bun is there. The same file is used for every call.
