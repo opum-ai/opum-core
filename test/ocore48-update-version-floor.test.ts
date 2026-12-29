@@ -116,7 +116,7 @@ test("a pair target below 1.0.0 is refused with exit 6 before any install, and 1
   expect(good.runs).toEqual([
     {
       manager: "npm",
-      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.4.2`, `${TASKS}@1.4.2`],
+      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.4.2`, `${TASKS}@1.4.2`, "--fetch-timeout=120000", "--fetch-retries=1"],
     },
   ]);
   expect(ok.state.err).toBe("");
@@ -221,7 +221,7 @@ test("update passes the detected manager to the same version seam for npm and bu
         manager,
         args:
           manager === "npm"
-            ? ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.5.0`, `${TASKS}@1.5.0`]
+            ? ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.5.0`, `${TASKS}@1.5.0`, "--fetch-timeout=120000", "--fetch-retries=1"]
             : ["add", "-g", "--ignore-scripts", `${CONTEXT}@1.5.0`, `${TASKS}@1.5.0`],
       },
     ]);
@@ -267,8 +267,8 @@ test("a later pair's refusal runs no install for an earlier, valid pair (OCORE-5
   });
   expect(updateAll(ok, good, TWO_PAIRS)).toBe(0);
   expect(good.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${ALPHA}@1.5.0`, `${BETA}@1.5.0`] },
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${GAMMA}@1.5.0`, `${DELTA}@1.5.0`] },
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${ALPHA}@1.5.0`, `${BETA}@1.5.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${GAMMA}@1.5.0`, `${DELTA}@1.5.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
   ]);
 });
 

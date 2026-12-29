@@ -171,7 +171,7 @@ test("opum update moves an installed tracker alone to its own latest and never w
   });
   expect(main(["update"], alone, fakeLauncher(), aloneDeps)).toBe(0);
   expect(aloneDeps.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@2.0.0`] },
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@2.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
   ]);
 
   // With all three installed, Context and Tasks move in one invocation and
@@ -189,9 +189,9 @@ test("opum update moves an installed tracker alone to its own latest and never w
   expect(allDeps.runs).toEqual([
     {
       manager: "npm",
-      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@2.0.0`, `${TASKS}@2.0.0`],
+      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@2.0.0`, `${TASKS}@2.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"],
     },
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@3.0.0`] },
+    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@3.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
   ]);
 });
 
