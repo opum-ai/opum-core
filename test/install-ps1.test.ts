@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 
@@ -80,12 +80,17 @@ interface World {
   installed?: string;
   /** The folder of an opum command owned by another tool, such as pnpm. */
   owner?: string;
+  /** Folders below the made-up home: npm's prefix, where the script starts, and one with .git. */
+  at?: string;
+  start?: string;
+  repo?: string;
   /** npm's folder refuses new files. */
   readOnly?: boolean;
 }
 
-function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, readOnly }: World) {
-  const base = mkdtempSync(join(tmpdir(), "opum ps1 "));
+function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, readOnly, at = "prefix", start = "", repo }: World) {
+  // By its real name, as the script compares the start folder with npm's folder by name.
+  const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum ps1 "));
   made.push(base);
   const bin = join(base, "stand ins");
   const other = join(base, owner ?? "none");
@@ -101,7 +106,10 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   };
   for (const tool of tools) add(bin, tool);
   if (owner) add(other, "opum");
-  const prefix = join(base, "prefix");
+  const prefix = join(base, at);
+  const cwd = join(base, start);
+  mkdirSync(cwd, { recursive: true });
+  if (repo) mkdirSync(join(base, repo, ".git"), { recursive: true });
   if (readOnly) {
     mkdirSync(prefix);
     // S-1-1-0 is everyone; WD and AD are "add a file" and "add a folder".
@@ -121,6 +129,7 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   return {
     base,
     prefix,
+    cwd,
     env: {
       ...system,
       PATH: [owner ? other : "", bin].filter(Boolean).join(windows ? ";" : ":"),
@@ -134,9 +143,9 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   };
 }
 
-function shell(exe: string, command: string, env: Record<string, string>) {
+function shell(exe: string, command: string, env: Record<string, string>, cwd = env.HOME) {
   return new Promise<{ code: number | null; out: string }>((resolve, reject) => {
-    const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", command], { env, cwd: env.HOME, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", command], { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stderr.resume();
@@ -154,7 +163,7 @@ async function run(exe: string, options: string, setup: World = {}) {
   const tree = () => (existsSync(made.prefix) ? readdirSync(made.prefix, { recursive: true }).map(String).sort() : []);
   const before = tree();
   const command = `$was = (Get-Location).Path; $threw = $false; try { ${RUN} ${options} } catch { $threw = $true }; Write-Output "@@ code=$global:LASTEXITCODE threw=$threw moved=$((Get-Location).Path -ne $was)"`;
-  const result = await shell(exe, command, made.env);
+  const result = await shell(exe, command, made.env, made.cwd);
   const [said = "", end = ""] = result.out.split("@@ ");
   const calls: { tool: string; args: string[]; cwd?: string }[] = existsSync(made.env.STUB_LOG!)
     ? readFileSync(made.env.STUB_LOG!, "utf8").trim().split("\n").map((line) => JSON.parse(line))
@@ -176,6 +185,8 @@ const REOPEN = "Then open a new terminal and run the Opum command again.";
 const NO_NODE = "Opum needs Node.js 22 or newer, and this computer has no Node.js.";
 const BAD_VERSION = (v: string) => `OPUM_VERSION must be a full version from 1.0.3 on, such as 1.0.3. It is "${v}".`;
 
+const inProject = (prefix: string) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\nnpm's global folder lies inside the project folder you are in:\n  ${join(prefix, "node_modules")}\nRun the command again from another folder, for example your home folder.`;
+
 /** Each stop of the plan, section 2.2: what is printed, before "Nothing was changed." */
 const stops: [string, string, World, (prefix: string) => string][] = [
   ["a version that is a word", "--yes", { env: { OPUM_VERSION: "latest" } }, () => BAD_VERSION("latest")],
@@ -190,12 +201,15 @@ const stops: [string, string, World, (prefix: string) => string][] = [
   ["another processor", "--yes", { env: { STUB_ARCH: "ia32" } }, () => "Opum runs on x64 and arm64 processors. This Node.js is built for ia32."],
   ["no terminal and no --yes", "--products tasks", {}, () => "There is no terminal here to ask questions. To install Opum without questions, run:\n  & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes\nThis installs Core, Tasks and Context, and Tracker if Bun is there."],
   ["a folder npm cannot write to", "--yes", { readOnly: true }, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\nnpm can't write to its global folder:\n  ${join(prefix, "node_modules")}\nGive npm a folder of your own:\n  mkdir "$HOME\\npm-global"\n  npm.cmd config set prefix "$HOME\\npm-global"\n  $env:Path = "$HOME\\npm-global;$env:Path"\nAdd that folder to Path in the Windows settings too, so that it stays.\nOr install Node.js with a version manager such as nvm or fnm.\nThen run the Opum command again.`],
+  ["a start in a repository that holds npm's folder", "--yes", { at: "project/npm", start: "project/sub", repo: "project" }, (prefix) => inProject(prefix)],
+  ["a start in a folder that holds npm's folder", "--yes", { at: "plain/npm", start: "plain" }, (prefix) => inProject(prefix)],
   ["a pnpm Core without setup", "--yes", { owner: "pnpm" }, () => "Opum Core 1.0.2 is here already, installed with pnpm. Update it with the same tool:\n  pnpm add -g @opum-ai/core@1.0.3\nThen run:\n  opum setup"],
 ];
 
 /** Every other case: the options and the world it runs in. */
 const cases: Record<string, [string, World]> = {
   fresh: ["--yes --products tasks,context", {}],
+  fromHome: ["--yes", { at: "AppData/Roaming/npm" }],
   already: ["--yes", { installed: "1.0.3" }],
   replacing: ["--yes", { installed: "1.0.2" }],
   pinned: ["--yes", { env: { OPUM_VERSION: "1.0.4" } }],
@@ -330,6 +344,10 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       // npm starts at the root of the drive, where no project's settings lie.
       const npm = r.calls.filter((c) => c.tool === "npm").map((c) => c.cwd);
       expect(new Set(npm)).toEqual(new Set([parse(dirname(r.prefix)).root]));
+    });
+
+    test("installs from a start in home, with npm's folder in AppData/Roaming/npm below it", () => {
+      expect([got.fromHome!.end, got.fromHome!.installs, got.fromHome!.setups]).toEqual([OK, ["npm install -g --ignore-scripts @opum-ai/core@1.0.3"], ["setup --yes"]]);
     });
 
     test("leaves a current Core, replaces an older one and takes OPUM_VERSION", () => {

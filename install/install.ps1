@@ -31,6 +31,7 @@ function Install-Opum {
         Already = 'Opum Core {0} is already installed.'
         Failed = "{0} could not install Opum Core. The message above says why.`nTo try again, run the same command."
         DryRun = "Nothing is changed. The script would run:`n  {0}@opum-ai/core@{1}`n  opum setup`nAfter Core is installed, opum setup --dry-run shows the rest."
+        InProject = "{0}'s global folder lies inside the project folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         NotInstalled = 'Opum was not installed.'
     }
 
@@ -56,6 +57,24 @@ function Install-Opum {
     function Get-Advice([string]$wingetId, [string]$page) {
         if (Find-Program 'winget') { $text.Winget -f $wingetId } else { $text.Page -f $page }
         $text.Reopen
+    }
+
+    # Core's rule for the project folder: the nearest folder with .git below home,
+    # or else the start folder. A start in home, above it or in the root of a
+    # drive has none. Names are compared, without regard to case.
+    function Test-InProject([string]$folder, [string]$start) {
+        function Get-Ended([string]$path) { [IO.Path]::GetFullPath($path).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar }
+        function Test-Contain([string]$outer, [string]$inner) { (Get-Ended $inner).StartsWith((Get-Ended $outer), [StringComparison]::OrdinalIgnoreCase) }
+        $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+        if ((Test-Contain $start $userHome) -or (Get-Ended $start) -eq (Get-Ended ([IO.Path]::GetPathRoot($start)))) { return $false }
+        $project = $start
+        for ($at = $start; $at; $at = Split-Path -Parent $at) {
+            if (Test-Path -LiteralPath (Join-Path $at '.git')) {
+                if (-not (Test-Contain $at $userHome)) { $project = $at }
+                break
+            }
+        }
+        Test-Contain $project $folder
     }
 
     $wanted = $env:OPUM_VERSION
@@ -94,6 +113,7 @@ function Install-Opum {
 
     # npm and Bun start from the root of the drive, so that no project's
     # settings are read. The finally block gives the person's folder back.
+    $start = (Get-Location -PSProvider FileSystem).ProviderPath
     Push-Location -LiteralPath ([IO.Path]::GetPathRoot($HOME))
     try {
         if ($bun -and (-not $npm -or $owner -eq 'bun')) {
@@ -142,6 +162,7 @@ function Install-Opum {
                 return Complete-Install 0
             }
             Write-Host ($text.Using -f $name, $version, $manager, $root)
+            if ($root -and (Test-InProject $root $start)) { return Show-Stop ($text.InProject -f $name, $root) }
             if ($installed -eq $wanted) {
                 Write-Host ($text.Already -f $wanted)
             } else {
