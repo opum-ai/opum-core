@@ -21,6 +21,7 @@ import {
   type InstallerDeps,
 } from "./installer/install.js";
 import { KNOWN_MODULES } from "./modules/known-modules.js";
+import { NOT_FROM_MAIN } from "./setup/texts.js";
 
 /**
  * The streams the CLI writes through. Injecting them keeps the command
@@ -173,6 +174,10 @@ export function main(
     }
     case "update":
       return updateAll(io, installer);
+    case "setup":
+      // Setup waits for answers and downloads, and this function answers at once (plan 3.2).
+      io.stderr.write(NOT_FROM_MAIN);
+      return 2;
     case "remove":
       io.stderr.write(
         "opum: 'remove' is not implemented in this build yet (post-1.0.0)\n",

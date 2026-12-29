@@ -349,7 +349,7 @@ describe.skipIf(!posix)("in a terminal", () => {
         { expect: "There is no number 9. Please try again." },
         { expect: LAST },
         { send: "yaml\r" },
-        { expect: "There is no skill yaml. Please try again." },
+        { expect: 'There is no skill "yaml". Please try again.' },
         { expect: LAST },
         { send: "1, test-skills\r" },
       ],
