@@ -115,3 +115,31 @@ test("breaking changes no word: the lines joined again are the text", () => {
   }
   expect(t.wrap(t.bunQuestion("1.2.0"))).toEndWith("\nnow? [Y/n] ");
 });
+
+test("a command in a sentence keeps one piece, wherever the 80th column falls", () => {
+  // A front of short words at every length 1..90 puts the break at every place around the command.
+  for (let n = 1; n <= 90; n++) {
+    const front = n % 2 === 0 ? `${"a ".repeat((n - 2) / 2)}ab` : `${"a ".repeat((n - 1) / 2)}a`;
+    for (const tail of [" run: opum setup --yes", " then run opum setup --yes again and look at it"]) {
+      const wrapped = t.wrap(`${front}${tail}`);
+      expect(wrapped.split("\n").some((line) => line.includes("opum setup --yes"))).toBe(true);
+    }
+  }
+});
+
+test("no line that wrap breaks ends in the word opum", () => {
+  for (const [name, text] of everyText()) {
+    const unwrapped = text.split("\n").map((line) => line.trimEnd());
+    for (const line of t.wrap(text).split("\n")) {
+      const words = line.trimEnd().split(" ");
+      if (words[words.length - 1] === "opum") expect(unwrapped).toContain(line.trimEnd());
+    }
+  }
+});
+
+test("NO_AGENT reads with opum setup whole on its line", () => {
+  const [first = "", second = ""] = t.wrap(t.NO_AGENT).split("\n");
+  const whole =
+    (first.endsWith("Codex,") && second === "run: opum setup") || (first.endsWith("run:") && second === "opum setup");
+  expect(whole).toBe(true);
+});

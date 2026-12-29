@@ -47,6 +47,22 @@ function fold(line: string, width: number): readonly string[] {
   const words = line.trimEnd().split(" ");
   const path = words.findIndex((word) => PATH_START.test(word));
   if (path >= 0) words.splice(path, words.length - path, words.slice(path).join(" "));
+  // A command stays on one line so that it can be copied: after "run:", or opum with the word before it through its last -- flag.
+  const run = words.indexOf("run:");
+  if (run >= 0 && run + 1 < words.length) words.splice(run + 1, words.length - run - 1, words.slice(run + 1).join(" "));
+  else {
+    const opum = words.indexOf("opum");
+    if (opum > 0) {
+      let last = opum;
+      for (let at = words.length - 1; at > opum; at--) {
+        if (words[at]?.startsWith("--") === true) {
+          last = at;
+          break;
+        }
+      }
+      words.splice(opum - 1, last - opum + 2, words.slice(opum - 1, last + 1).join(" "));
+    }
+  }
   const out: string[] = [];
   let at = words[0] as string;
   for (const word of words.slice(1)) {
