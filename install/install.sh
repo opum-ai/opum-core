@@ -97,6 +97,11 @@ opum_install() {
   text_bad_version() {
     opum_say "OPUM_VERSION must be a full version from 1.0.3 on, such as 1.0.3. It is \"$1\"."
   }
+  # $1 the version the registry offers, $2 the oldest version with opum setup.
+  text_registry_old() {
+    opum_say "npm's registry offers Opum Core $1, and this script needs $2 or newer." \
+      'If you use a registry of your own, it may not have the new version yet.'
+  }
   # $1 the tool, $2 the version here, $3 the command that updates it.
   text_other_tool() {
     opum_say "Opum Core $2 is here already, installed with $1. Update it with the same tool:" \
@@ -279,6 +284,16 @@ opum_install() {
     rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null
     [ "$opum_code" -le 128 ]
   }
+  # True when `setup --help` of the command $1 ends with 0, within 15 seconds:
+  # setup starts, its files load, and nothing changes. Healthy means this too.
+  opum_ask_setup() {
+    if [ ! -x "$1" ]; then return 1; fi
+    opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || return 1
+    opum_within 15 / "$1" setup --help
+    opum_code=$?
+    rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null
+    [ "$opum_code" -eq 0 ]
+  }
   # The command that installs Core again with the tool that owns it.
   opum_owner_command() {
     case $opum_owner in
@@ -352,6 +367,24 @@ opum_install() {
       *.*.*) return 0 ;;
       *) return 1 ;;
     esac
+  }
+  # True when the version $1 is older than $2, number by number. Both are full versions.
+  opum_version_less() {
+    opum_less_one=$1
+    opum_less_two=$2
+    opum_less_a=${opum_less_one%%.*}
+    opum_less_b=${opum_less_two%%.*}
+    if [ "$opum_less_a" -lt "$opum_less_b" ]; then return 0; fi
+    if [ "$opum_less_a" -gt "$opum_less_b" ]; then return 1; fi
+    opum_less_one=${opum_less_one#*.}
+    opum_less_two=${opum_less_two#*.}
+    opum_less_a=${opum_less_one%%.*}
+    opum_less_b=${opum_less_two%%.*}
+    if [ "$opum_less_a" -lt "$opum_less_b" ]; then return 0; fi
+    if [ "$opum_less_a" -gt "$opum_less_b" ]; then return 1; fi
+    opum_less_a=${opum_less_one#*.}
+    opum_less_b=${opum_less_two#*.}
+    [ "$opum_less_a" -lt "$opum_less_b" ]
   }
   # True when npm can create files in $1, or in the folder that will hold it.
   # Sets opum_dir to $1, or to the nearest folder above it that can be seen to exist.
@@ -752,8 +785,9 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     if [ -n "$opum_project" ] && opum_inside "$(opum_real "$opum_root")" "$opum_project"; then
       opum_stop text_inside_project "$opum_name's" "$opum_root"
     fi
-    # Core is there when its package and entry file are and its command answers. A stopped
-    # install can leave that half done, and the same install brings it back.
+    # Core is there when its package and entry file are and its command answers. Healthy
+    # means that setup starts too, so its files load. A stopped install can leave that
+    # half done, and the same install brings it back.
     opum_entry=$opum_root/@opum-ai/core/bin/opum.cjs
     opum_have=''
     opum_force=''
@@ -761,8 +795,9 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     if [ -f "$opum_root/@opum-ai/core/package.json" ]; then
       if [ -f "$opum_entry" ]; then
         opum_find_command
-        opum_ask_version "$opum_command_file"
-        opum_have=$opum_answer
+        if opum_ask_version "$opum_command_file" && opum_ask_setup "$opum_command_file"; then
+          opum_have=$opum_answer
+        fi
       fi
       # Bun only brings a missing file back when told to.
       if [ -z "$opum_have" ] && [ "$opum_tool" = bun ]; then opum_force=1; fi
@@ -773,7 +808,15 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
         "Its global folder is $opum_root"
     fi
     opum_lookup
-    if [ "$opum_have" != "$opum_want" ] && [ "$opum_tool" = npm ]; then
+    # The registry's answer below the oldest Core with setup only stands when an
+    # installed, healthy Core is newer: there is nothing to install here otherwise.
+    if opum_version_less "$opum_want" 1.0.3 && { [ -z "$opum_have" ] || opum_version_less "$opum_have" "$opum_want"; }; then
+      opum_stop text_registry_old "$opum_want" 1.0.3
+    fi
+    # An installed, healthy Core that is at least the wanted one stays, as the same does.
+    opum_keep=''
+    if [ -n "$opum_have" ] && ! opum_version_less "$opum_have" "$opum_want"; then opum_keep=1; fi
+    if [ -z "$opum_keep" ] && [ "$opum_tool" = npm ]; then
       opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || opum_stop text_no_folder npm 'npm prefix -g'
       opum_absolute "$opum_prefix" || opum_unusable "$opum_prefix"
       if ! opum_writable "$opum_root" || ! opum_writable "$opum_prefix/bin"; then
@@ -782,9 +825,9 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     fi
     opum_add=install
     if [ "$opum_tool" = bun ]; then opum_add=add; fi
-    if [ "$opum_have" = "$opum_want" ] || [ -z "$opum_dry" ]; then opum_need_terminal; fi
-    if [ "$opum_have" = "$opum_want" ]; then
-      opum_say "Opum Core $opum_want is already installed."
+    if [ -n "$opum_keep" ] || [ -z "$opum_dry" ]; then opum_need_terminal; fi
+    if [ -n "$opum_keep" ]; then
+      opum_say "Opum Core $opum_have is already installed."
     elif [ -n "$opum_dry" ]; then
       text_dry_run "$opum_tool $opum_add -g ${opum_force:+--force }--ignore-scripts @opum-ai/core@$opum_want"
       exit 0
@@ -800,7 +843,9 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       trap 'opum_stopped=1' INT
       # npm gives up after two minutes of silence and one retry, and then undoes its work.
       if [ "$opum_tool" = npm ]; then
-        (cd / && "$opum_bin" install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
+        # npm never installs with force, whatever its settings say: a foreign command
+        # in the folder stays byte for byte.
+        (cd / && npm_config_force=false "$opum_bin" install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       else
         (cd / && "$opum_bin" add -g ${opum_force:+--force} --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       fi
@@ -811,14 +856,14 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       fi
       if [ "$opum_code" -ne 0 ]; then opum_fail; fi
     fi
-    # npm or Bun reporting success is not enough: the command has to answer. Volta keeps
-    # what npm installs elsewhere, in its own folder.
-    if [ "$opum_have" = "$opum_want" ]; then
+    # npm or Bun reporting success is not enough: the command has to answer, and setup
+    # has to start. Volta keeps what npm installs elsewhere, in its own folder.
+    if [ -n "$opum_keep" ]; then
       set -- "$opum_node" "$opum_entry" setup "$@"
     else
       opum_find_command
       opum_ask_version "$opum_command_file"
-      if [ "$opum_answer" = "$opum_want" ] && [ -f "$opum_entry" ]; then
+      if [ "$opum_answer" = "$opum_want" ] && [ -f "$opum_entry" ] && opum_ask_setup "$opum_command_file"; then
         set -- "$opum_node" "$opum_entry" setup "$@"
       else
         opum_volta=${VOLTA_HOME:-${HOME-}/.volta}/bin/opum

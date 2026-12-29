@@ -58,7 +58,7 @@ const [tool, ...args] = process.argv.slice(2), env = process.env;
 const core = 'require("node:fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ tool: "setup", args: process.argv.slice(2), env: { path: process.env.PATH || process.env.Path, cwd: process.env.NoDefaultCurrentDirectoryInExePath } }) + "\\\\n"); process.exit(Number(process.env.STUB_SETUP_EXIT || 0));';
 const log = (entry) => fs.appendFileSync(env.STUB_LOG, JSON.stringify(entry) + "\\n");
 const out = (text) => process.stdout.write(text + "\\n");
-log({ tool, args, cwd: process.cwd(), path: process.env.PATH || process.env.Path });
+log({ tool, args, cwd: process.cwd(), path: process.env.PATH || process.env.Path, ...(tool === "npm" ? { force: process.env.npm_config_force } : {}) });
 if (tool === "node") {
   if (args[0] === "--version") out("v" + (env.STUB_NODE_VERSION || "22.1.0"));
   else if (args[0] === "-p") { if (env.STUB_NO_ARCH) process.exit(1); out(env.STUB_ARCH || "x64"); }
@@ -79,6 +79,11 @@ if (tool === "node") {
     if (env.STUB_VIEW_HANGS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); out(env.STUB_LATEST || "1.0.3"); process.exitCode = Number(env.STUB_VIEW_EXIT || 0); }
   else if (env.STUB_INSTALL_FAILS) process.exit(Number(env.STUB_INSTALL_FAILS));
   else {
+    const foreign = tool === "npm" && env.STUB_FOREIGN ? path.join(env.STUB_PREFIX, "opum.cmd") : null;
+    if (foreign && fs.existsSync(foreign)) {
+      if (process.env.npm_config_force !== "false") fs.unlinkSync(foreign);
+      else { process.stderr.write("npm error EEXIST: file already exists\\n"); process.exit(1); }
+    }
     const at = path.join(root, "@opum-ai", "core");
     fs.mkdirSync(path.join(at, "bin"), { recursive: true });
     fs.writeFileSync(path.join(at, "package.json"), JSON.stringify({ version: args.at(-1).split("@").at(-1) }));
@@ -96,6 +101,7 @@ if (tool === "node") {
 } else if (tool.startsWith("command-")) {
   const folder = tool === "command-bun" ? path.join(env.BUN_INSTALL_GLOBAL_DIR || path.join(env.STUB_PREFIX, "install", "global"), "node_modules") : path.join(env.STUB_PREFIX, "node_modules");
   if (env.STUB_COMMAND === "fail") process.exit(1);
+  if ((tool === "command-nosetup" || env.STUB_COMMAND === "nosetup") && args[1] === "--help") process.exit(6);
   if (env.STUB_COMMAND !== "silent") out(tool === "command-rubbish" ? "<html>" : JSON.parse(fs.readFileSync(path.join(folder, "@opum-ai", "core", "package.json"), "utf8")).version);
   if (tool === "command-exit1") process.exitCode = 1;
   if (tool === "command-holds") {
@@ -164,7 +170,7 @@ interface World {
   /** The installed Core has lost its command file. */
   broken?: boolean;
   /** Its opum command: not there, one that exits 1, or one that never ends. */
-  command?: "missing" | "fails" | "hangs" | "exit1" | "rubbish" | "holds";
+  command?: "missing" | "fails" | "hangs" | "exit1" | "rubbish" | "holds" | "nosetup";
   /** An opum in Volta's own folder, which is not on PATH. */
   volta?: boolean;
   /** npm's folder refuses new files; "commands": only the folder the commands go to. */
@@ -300,7 +306,7 @@ async function run(exe: string, options: string, setup: World = {}, first = "", 
   const result = await shell(exe, own ? `& { $LASTEXITCODE = 0; ${command} }` : command, made.env, made.cwd);
   const [said = "", rest = ""] = result.out.split("@@ ");
   const [, end = "", why = ""] = /^(code=\S* threw=\S+ moved=\S+) ?([^]*)$/.exec(rest.trim()) ?? [];
-  const calls: { tool: string; args: string[]; cwd?: string; env?: { path: string; cwd?: string }; path?: string }[] = existsSync(made.env.STUB_LOG!)
+  const calls: { tool: string; args: string[]; cwd?: string; env?: { path: string; cwd?: string }; path?: string; force?: string }[] = existsSync(made.env.STUB_LOG!)
     ? readFileSync(made.env.STUB_LOG!, "utf8").trim().split("\n").map((line) => JSON.parse(line))
     : [];
   return {
@@ -352,6 +358,7 @@ const stops: [string, string, World, (prefix: string) => string][] = [
   ["a start in a repository that holds npm's folder", "--yes", { at: "project/npm", start: "project/sub", repo: "project" }, (prefix) => inProject(prefix)],
   ["a start in a folder that holds npm's folder", "--yes", { at: "plain/npm", start: "plain" }, (prefix) => inProject(prefix)],
   ["a pnpm Core without setup", "--yes", { tools: ["node", "git", "npm", "pnpm"], owner: "pnpm" }, () => `Opum Core 1.0.2 is here already, installed with pnpm. Update it with the same tool:\n  ${typedName("pnpm")} add -g @opum-ai/core@1.0.3\nThen run:\n  ${typedName("opum")} setup`],
+  ["a registry answer below 1.0.3", "--yes", { env: { STUB_LATEST: "1.0.2" } }, (prefix) => `Using npm 11.0.0 at @NPM@\nIts global folder is ${join(prefix, "node_modules")}\nnpm's registry offers Opum Core 1.0.2, and this script needs 1.0.3 or newer.\nIf you use a registry of your own, it may not have the new version yet.`],
 ];
 
 /** Every other case: the options and the world it runs in. */
@@ -394,6 +401,10 @@ const cases: Record<string, [string, World]> = {
   cmdVariable: ["--yes --products '%PATH%'", { tools: ["node", "git", "npm", "pnpm"], owner: "pnpm", env: { STUB_OPUM_HAS_SETUP: "1" } }],
   bunOnly: ["--yes", { tools: ["node", "git", "bun"] }],
   pnpmWithSetup: ["--yes", { tools: ["node", "git", "npm", "pnpm"], owner: "pnpm", env: { STUB_OPUM_HAS_SETUP: "1" } }],
+  setupBroken: ["--yes", { installed: "1.0.3", command: "nosetup" }],
+  stillBroken: ["--yes", { env: { STUB_COMMAND: "nosetup" } }],
+  newerThanAnswer: ["--yes", { installed: "1.0.4" }],
+  newerThanOldAnswer: ["--yes", { installed: "1.0.3", env: { STUB_LATEST: "1.0.2" } }],
 };
 
 type Result = Awaited<ReturnType<typeof run>>;
@@ -820,6 +831,47 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       expect(got.replacing!.said).toEndWith("\nReplacing Opum Core 1.0.2 with 1.0.3 ...");
       expect(got.pinned!.installs).toEqual(["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.4"]);
       expect(got.pinned!.calls.filter((c) => c.args[0] === "view")).toEqual([]);
+    });
+
+    test("keeps a healthy Core that is newer than the registry's answer", () => {
+      expect(got.newerThanAnswer!.said).toEndWith("\nOpum Core 1.0.4 is already installed.");
+      expect([got.newerThanAnswer!.end, got.newerThanAnswer!.installs, got.newerThanAnswer!.setups]).toEqual([OK, [], ["setup --yes"]]);
+      expect(got.newerThanOldAnswer!.said).toEndWith("\nOpum Core 1.0.3 is already installed.");
+      expect([got.newerThanOldAnswer!.end, got.newerThanOldAnswer!.installs, got.newerThanOldAnswer!.setups]).toEqual([OK, [], ["setup --yes"]]);
+    });
+
+    test("a Core whose setup doesn't start is installed again, and one that stays broken is named", () => {
+      expect([got.setupBroken!.end, got.setupBroken!.installs, got.setupBroken!.setups]).toEqual([OK, ["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3"], ["setup --yes"]]);
+      expect(got.setupBroken!.said).toContain("Installing Opum Core 1.0.3 ...");
+      expect(got.stillBroken!.said).toContain(`The command of Opum Core does not answer:\n  ${join(got.stillBroken!.prefix, "opum.cmd")}\nInstall Core again with:\n  npm.cmd install -g --ignore-scripts @opum-ai/core@1.0.3\nThen run this script again.`);
+      expect([got.stillBroken!.end, got.stillBroken!.setups]).toEqual([STOPPED, []]);
+    });
+
+    test("npm never overwrites a foreign opum, whatever its settings say", async () => {
+      const first = "$null = [IO.Directory]::CreateDirectory($env:STUB_PREFIX); $foreign = Join-Path $env:STUB_PREFIX 'opum.cmd'; [IO.File]::WriteAllText($foreign, 'foreign command');";
+      const r = await run(exe, "--yes", { env: { STUB_FOREIGN: "1" } }, first);
+      expect({ said: r.said, end: r.end, why: r.why }).toMatchObject({ said: expect.stringContaining("npm could not install Opum Core. The message above says why.") });
+      expect([r.end, r.installs, r.setups]).toEqual([STOPPED, ["npm install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3"], []]);
+      expect(readFileSync(join(r.prefix, "opum.cmd"), "utf8")).toBe("foreign command");
+      expect(r.calls.find((c) => c.tool === "npm" && c.args[0] === "install")!.force).toBe("false");
+    });
+
+    test("a file with the write test's old name stays", async () => {
+      const first = "$null = [IO.Directory]::CreateDirectory($env:STUB_PREFIX); $kept = Join-Path $env:STUB_PREFIX (\".opum-write-test-\" + $PID); [IO.File]::WriteAllText($kept, 'stays');";
+      const r = await run(exe, "--yes", {}, first);
+      expect([r.end, r.installs.length, r.setups]).toEqual([OK, 1, ["setup --yes"]]);
+      const kept = readdirSync(r.prefix).filter((name) => name.startsWith(".opum-write-test-"));
+      expect(kept).toHaveLength(1);
+      expect(readFileSync(join(r.prefix, kept[0]!), "utf8")).toBe("stays");
+    });
+
+    test("a Bun folder that was there before is never used or removed", async () => {
+      const first = "function Get-Random { 42 }; $pre = Join-Path $env:TEMP (\"opum-\" + $PID + \"-42\"); [IO.Directory]::CreateDirectory($pre); [IO.File]::WriteAllText((Join-Path $pre 'keep'), 'keep');";
+      const r = await run(exe, "--yes", { tools: ["node", "git", "bun"] }, first);
+      expect([r.end, r.installs.length, r.setups]).toEqual([OK, 1, ["setup --yes"]]);
+      const kept = readdirSync(join(dirname(r.prefix), "tmp")).filter((name) => name.endsWith("-42"));
+      expect(kept).toHaveLength(1);
+      expect(readFileSync(join(dirname(r.prefix), "tmp", kept[0]!, "keep"), "utf8")).toBe("keep");
     });
 
     test("--dry-run installs nothing", () => {
