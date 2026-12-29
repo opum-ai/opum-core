@@ -44,6 +44,13 @@ try {
       [void](Wait-Screen ([regex]::Escape('R=[false,true,["opum-output-styles","test-skills"]] close=closed')) 30 'results')
       Test-StillOpen '0'
     }
+    # The question is open and nothing was typed before it: one ordinary Enter takes the default, yes.
+    Step 'Enter at an open question' {
+      Start-Keys 'one'
+      if (Wait-Screen $q1 60 'question') { Start-Sleep -Seconds 1; Note-Screen 'before Enter'; Assert-Screen 'R=(true|false)' $false 'still open before Enter'; Set-Front; [Win]::Enter() }
+      [void](Wait-Screen 'R=true close=closed' 20 'one ordinary Enter answers yes')
+      Test-StillOpen '0'
+    }
     Step 'Ctrl-C at a question' {
       Start-Keys 'one'
       if (Wait-Screen $q1 60 'question') { Send-CtrlC }

@@ -202,10 +202,26 @@ function Stall-Scenario([string]$shell, [string]$name) {
     Note-Screen 'finished with a stopped download'
     Note-Disk 'finished with a stopped download'
     Note-Truth 'finished with a stopped download'
-    $exit = [regex]::Match("$(Read-Screen)", 'EXIT=(\d+)\.')
-    Assert-That ($exit.Success -and ((Test-Starts 'tasks') -or $exit.Groups[1].Value -ne '0')) "$name exit 0 only with a Tasks that starts (exit '$($exit.Groups[1].Value)')"
+    $screen = "$(Read-Screen)"
+    $exit = [regex]::Match($screen, 'EXIT=(\d+)\.')
+    $code = $exit.Groups[1].Value
+    # npm ends with 0 here. Setup must not call that success when the product does not start, and must say so.
+    Assert-That (-not (Test-Starts 'tasks')) "$name the stopped download left a Tasks that does not start"
+    Assert-That ($exit.Success -and $code -ne '0') "$name exit code is not 0 (got '$code')"
+    Assert-That (-not ($screen -match 'Installed:[^\r\n]*Tasks')) "$name Tasks is not listed as installed"
+    Assert-That ($screen -match '(?s)Installing Opum Tasks.*(Not installed|may not start|To repair|did not install)') "$name setup says that Tasks is not there"
     Close-Window
+    # The download works again: the same command must now put it right.
     Set-Hold ''
+    Open-Window $shell "$name-again"
+    $script:Asked = @()
+    Send-Command 'opum setup'
+    [void](Answer-Questions 'EXIT=\d+\.' 300)
+    Note-Screen 'run again'
+    Note-Disk 'after run again'
+    Note-Truth 'after run again'
+    Assert-Repaired $name
+    Close-Window
   } catch { $script:Fails++; Write-Result "FAIL $name $($_.Exception.Message)" }
 }
 
