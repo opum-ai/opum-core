@@ -28,7 +28,8 @@ const sink = { stdout: { write }, stderr: { write } };
 const deps = {
   platform: spec.platform,
   detect: () => ({ ok: true, manager: spec.manager }),
-  installedVersion: (_manager, name) => (name === "@opum-ai/core" ? null : "1.0.0"),
+  installedVersion: (_manager, name) => (name === "@opum-ai/core" || (spec.gone ?? []).includes(name) ? null : "1.0.0"),
+  globalRoot: () => spec.root ?? null,
   versionInfo: () => ({ version: "1.0.2", deprecated: false }),
   prepare: (_manager, args, watch) => () => {
     appendFileSync(__dirname + "/started", args.join(" ") + "\\n");
@@ -82,6 +83,15 @@ function update(mode: string, presses: number, more: object = {}) {
   const started = readFileSync(join(base, "started"), "utf8").trim().split("\n");
   return { ...(JSON.parse(done.stdout) as { code: number; out: string; finished: boolean }), started };
 }
+
+test("a product whose folder is there and empty is installed again; one without a folder isn't", () => {
+  const root = join(base, "global");
+  mkdirSync(join(root, "@opum-ai", "context"), { recursive: true });
+  const gone = ["@opum-ai/context", "@opum-ai/tracker"];
+  expect(update("tidy", 0, { root, gone }).started.join("\n")).toContain("@opum-ai/context@1.0.2");
+  expect(update("tidy", 0, { root, gone }).started.join("\n")).not.toContain("tracker");
+  expect(update("tidy", 0, { gone }).started.join("\n")).not.toContain("tracker");
+}, 40_000);
 
 const WAIT = "Waiting for npm to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n";
 const NOT_TRIED = "Opum Tracker was not tried, because the update before it failed.\n";
