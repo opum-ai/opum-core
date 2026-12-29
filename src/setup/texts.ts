@@ -35,6 +35,47 @@ function series(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
+// ---- the width of everything setup says --------------------------------------
+
+const WIDTH = 80;
+/** A path inside a sentence: from here to the end of its line nothing is broken. */
+const PATH_START = /^(\/|~\/|[A-Za-z]:\\)/;
+
+/** One line broken at blanks, never inside a word; a longer word keeps a line of its own. */
+function fold(line: string, width: number): readonly string[] {
+  const end = line.length - line.trimEnd().length;
+  const words = line.trimEnd().split(" ");
+  const path = words.findIndex((word) => PATH_START.test(word));
+  if (path >= 0) words.splice(path, words.length - path, words.slice(path).join(" "));
+  // A command stays on one line so that it can be copied: all after "run:", or opum with the word behind it and its -- options.
+  const run = words.indexOf("run:");
+  if (run >= 0 && run + 1 < words.length) words.splice(run + 1, words.length - run - 1, words.slice(run + 1).join(" "));
+  else
+    for (let at = 0; at < words.length - 1; at++) {
+      if (words[at] !== "opum") continue;
+      let last = at + 1;
+      while (words[last + 1]?.startsWith("--") === true) last++;
+      words.splice(at, last - at + 1, words.slice(at, last + 1).join(" "));
+    }
+  const out: string[] = [];
+  let at = words[0] as string;
+  for (const word of words.slice(1)) {
+    if (at.length + 1 + word.length <= width) at += ` ${word}`;
+    else {
+      out.push(at);
+      at = word;
+    }
+  }
+  return [...out, at + " ".repeat(end)];
+}
+
+/** Every text setup prints goes through this. An indented line is one to copy, and stays whole. */
+export const wrap = (text: string): string =>
+  text
+    .split("\n")
+    .map((line) => (line.startsWith(" ") || line.trimEnd().length <= WIDTH ? line : fold(line, WIDTH).join("\n")))
+    .join("\n");
+
 // ---- 2.2, the stops setup makes itself --------------------------------------
 
 function stop(...text: readonly string[]): string {
@@ -149,20 +190,24 @@ export function skillList(skills: readonly SkillLine[]): string {
   const rows = skills.flatMap((skill, index) => {
     // The names stand in a column of 22, with at least one space after a longer one.
     const name = skill.name.length < 22 ? skill.name.padEnd(22) : `${skill.name} `;
-    const first = `  ${index + 1}  ${name}${skill.text}${skill.installed ? "  installed" : ""}`;
+    // What doesn't fit goes on below, in the column where it began.
+    const column = 27;
+    const hanging = (head: string, words: string): string[] =>
+      fold(words, WIDTH - column).map((part, at) => `${at === 0 ? head : " ".repeat(column)}${part}`);
+    const first = hanging(`  ${index + 1}  ${name}`, `${skill.text}${skill.installed ? "  installed" : ""}`);
     const remarks = [
       ...(skill.only === null ? [] : [`${AGENT_NAMES[skill.only]} only`]),
       ...(skill.needs === null ? [] : [`Needs ${skill.needs}`]),
       ...skill.notes,
     ];
-    return remarks.length === 0 ? [first] : [first, `${" ".repeat(27)}${remarks.join(". ")}`];
+    return remarks.length === 0 ? first : [...first, ...hanging(" ".repeat(column), remarks.join(". "))];
   });
   return `\n${lines("Which skills do you want for your agents?", ...rows)}Numbers with commas, "all", or Enter for none: `;
 }
 
 export const noSuchNumber = (entry: string): string => `There is no number ${entry}. Please try again.\n`;
 /** What was typed, fit to be printed back: without control characters, and not long. */
-export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("");
+export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "")].slice(0, 40).join("");
 const typed = (entry: string): string => `"${cleaned(entry)}"`;
 export const noSuchName = (entry: string): string => `There is no skill ${typed(entry)}. Please try again.\n`;
 export const NO_SKILLS_YET = "There are no extra skills to choose from yet.\n";
@@ -200,6 +245,8 @@ export const marketplacesUnread = (agent: AgentId): string =>
 // ---- the last screen --------------------------------------------------------
 
 export const DONE = "\nDone.\n";
+/** An older Bun comes first on PATH: nothing failed, and yet Tracker doesn't start. */
+export const DONE_WITHOUT_TRACKER = "\nDone, but Opum Tracker can't start yet.\n";
 export const NOTHING_TO_CHANGE = "\nDone. Nothing had to be changed.\n";
 export const INCOMPLETE = "\nDone, but not everything was installed.\n";
 
