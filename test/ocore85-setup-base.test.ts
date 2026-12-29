@@ -6,7 +6,6 @@ import { createAgents } from "../src/setup/agents.js";
 import { runChecks } from "../src/setup/checks.js";
 import { parseOptions } from "../src/setup/options.js";
 import { makePlan } from "../src/setup/plan.js";
-import { openQuestions } from "../src/setup/questions.js";
 import { runSetup } from "../src/setup/run.js";
 import { createSkillReader } from "../src/setup/skills.js";
 import * as t from "../src/setup/texts.js";
@@ -181,7 +180,7 @@ test("2.9 to 2.11, --dry-run, help and wrong options", () => {
 test("the parts not built yet throw, and the opum command reaches none of src/setup", async () => {
   const nothing = undefined as never;
   const now = [
-    () => parseOptions([]), () => makePlan(nothing, nothing, nothing), () => openQuestions(nothing, nothing),
+    () => parseOptions([]), () => makePlan(nothing, nothing, nothing),
     () => createAgents(nothing), () => createSkillReader(nothing),
   ];
   for (const call of now) expect(call).toThrow("is not built yet");
