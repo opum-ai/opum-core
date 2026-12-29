@@ -909,5 +909,5 @@ test("a plugin that failed in an agent older than the marketplace asks for says 
   expect(old.out).toContain("Codex ended with an error");
   const both = await setup(["--yes"], world({ claude: "2.1.358", codex: "999.0.0" }));
   expect(both.out).not.toContain("it needs Claude Code");
-  expect(both.out).toContain(`it needs Codex 999.0.0 or newer; you have ${CODEX.version}. Update it with: codex update`);
+  expect(both.out).toContain(`it needs Codex 999.0.0 or newer; you have ${CODEX.version}. To update, if you installed Codex with npm: npm install -g @openai/codex@latest`);
 });
