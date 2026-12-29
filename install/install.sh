@@ -10,6 +10,9 @@
 # shellcheck disable=SC2317,SC2329
 {
 opum_install() {
+  # `| sh -e`, -u or -C would end the script halfway or keep it from writing its own files.
+  set +euC
+
   # --- texts ---
   opum_say() {
     printf '%s\n' "$@"
@@ -136,6 +139,10 @@ opum_install() {
     opum_say 'The command of Opum Core does not answer:' "  $1" 'Install Core again with:' "  $2" \
       'Then run this script again.'
   }
+  # $1 what HOME holds.
+  text_bad_home() {
+    opum_say "HOME must be the full path of your home folder. It is \"$1\"."
+  }
   text_other_folder() {
     opum_say 'Run the command again from another folder, for example your home folder.'
   }
@@ -173,7 +180,12 @@ opum_install() {
 
   # npm or Bun failed while installing: something may have changed.
   opum_fail() {
-    text_failed "$opum_name" >&2
+    # npm told to say nothing has left no message to point at.
+    if [ "$opum_tool" = npm ] && [ "$(cd / && "$opum_bin" config get loglevel </dev/null 2>/dev/null)" = silent ]; then
+      text_failed_silently "$opum_name" >&2
+    else
+      text_failed "$opum_name" >&2
+    fi
     exit 1
   }
   # True for a full version such as 1.0.3.
@@ -331,7 +343,10 @@ opum_install() {
     while [ -n "$opum_above" ]; do
       # shellcheck disable=SC3013
       if [ "$opum_above" -ef "$2" ]; then return 0; fi
-      opum_above=${opum_above%/*}
+      case $opum_above in
+        */*) opum_above=${opum_above%/*} ;;
+        *) break ;;
+      esac
     done
     # shellcheck disable=SC3013
     [ / -ef "$2" ]
@@ -415,6 +430,7 @@ opum_install() {
   # above it or in /; else the nearest folder with .git below home, else this folder.
   opum_start=$(pwd -P)
   opum_home=$(opum_real "${HOME:-/}")
+  opum_absolute "$opum_home" || opum_stop text_bad_home "$HOME"
   opum_project=''
   if [ "$opum_start" != / ] && ! opum_inside "$opum_home" "$opum_start"; then
     opum_project=$opum_start

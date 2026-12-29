@@ -971,6 +971,68 @@ esac`,
     expect(m.log().filter((line) => line.startsWith("read:"))).toEqual([]);
   });
 
+  // `curl ... | sh -e` and the like: options of the person's shell change nothing.
+  describe.each(Object.entries(SHELLS))("in %s", (_name, shell) => {
+    test.each([["-e"], ["-u"], ["-C"]])("started with %s it goes on as without", async (option) => {
+      const run = await install(machine(), ["--yes"], [...shell, option]);
+      expect(run.code, run.out + run.err).toBe(0);
+      expect(run.err).toBe("");
+    });
+  });
+
+  test("with pipefail set from outside it goes on as without", async () => {
+    const run = await install(machine(), ["--yes"], ["/bin/bash", "-o", "pipefail"]);
+    expect([run.code, run.err]).toEqual([0, ""]);
+  });
+
+  // Bun's lookup is asked again when it fails, and writes its answer to the same file.
+  test("with -C a lookup by Bun that fails once is asked again", async () => {
+    const m = machine({
+      without: ["npm"],
+      stubs: (fx) => ({
+        bun: `${bunBin(fx)}
+case "$1" in
+  --version) echo 1.3.14 ;;
+  pm) echo x >> "${fx}/tries"
+    n=0; while read -r line; do n=$((n+1)); done < "${fx}/tries"
+    [ "$n" -gt 1 ] || { echo "ConnectionRefused" >&2; exit 1; }
+    echo 1.0.3 ;;
+  add) /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
+    /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
+    ${bunCommand(fx)} ;;
+esac`,
+      }),
+    });
+    const run = await install(m, ["--yes"], [...FIRST, "-C"]);
+    expect(run.code, run.err).toBe(0);
+  });
+
+  test.each(["nowhere", "~", "a/b"])("HOME set to %s ends with a sentence", async (home) => {
+    const m = machine({ env: () => ({ HOME: home }) });
+    const run = await install(m);
+    expect(run.err).toBe(`HOME must be the full path of your home folder. It is "${home}".\n\nNothing was changed.\n`);
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+  }, 20_000);
+
+  test("an npm set to say nothing isn't pointed at for a message", async () => {
+    const m = machine({
+      stubs: (fx) => ({
+        npm: `case "$1 $2" in
+  "root -g") echo "${fx}/npm-global/lib/node_modules" ;;
+  "prefix -g") echo "${fx}/npm-global" ;;
+  "view @opum-ai/core") echo 1.0.3 ;;
+  "config get") echo silent ;;
+  "install -g") exit 1 ;;
+  *) echo 10.9.9 ;;
+esac`,
+      }),
+    });
+    const run = await install(m);
+    expect(run.err).toBe("npm could not install Opum Core.\nTo try again, run the same command.\n");
+    expect(run.code).toBe(1);
+  });
+
   test("npm's lookup has a limit and one quick retry", async () => {
     const m = machine();
     await install(m);
