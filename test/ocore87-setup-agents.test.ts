@@ -68,23 +68,57 @@ test("reads where the marketplace named opum comes from", async () => {
   expect(await read("claude", "no json")).toBeNull();
 });
 
-test("the marketplace action adds a missing one and updates one that is there", async () => {
+const LIST = "plugin list --json";
+const DOWNLOAD = { timeoutMs: 180_000, retry: true };
+const THERE = JSON.stringify([CLAUDE_OURS[0]]);
+
+test("the marketplace action adds a missing one", async () => {
   for (const id of ["claude", "codex"] as const) {
-    const missing = stand({ [`${id} ${MARKETS}`]: "[]" });
-    expect(await missing.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
-    expect(missing.calls).toEqual([`${id} ${MARKETS}`, `${id} ${ADD}`]);
-    expect(missing.limits[`${id} ${ADD}`]).toEqual({ timeoutMs: 180_000, retry: true });
-
-    const there = stand({ [`${id} ${MARKETS}`]: JSON.stringify([CLAUDE_OURS[0]]) });
-    expect(await there.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
-    expect(there.calls).toEqual([`${id} ${MARKETS}`, `${id} ${UPDATE[id]}`]);
-    expect(there.agents.command(id, marketplace)).toBe(`${id} ${UPDATE[id]}`);
-    expect(missing.agents.command(id, marketplace)).toBe(`${id} ${ADD}`);
-
-    const unread = stand({}, { [`${id} ${MARKETS}`]: "failed", [`${id} ${ADD}`]: "failed" });
-    expect(await unread.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
-    expect(unread.calls).toEqual([`${id} ${MARKETS}`, `${id} ${ADD}`, `${id} ${UPDATE[id]}`]);
+    const s = stand({ [`${id} ${MARKETS}`]: "[]" });
+    expect(await s.agents.run(found(id), marketplace, none)).toEqual({ kind: "done" });
+    expect(s.calls).toEqual([`${id} ${MARKETS}`, `${id} ${ADD}`]);
+    expect(s.limits[`${id} ${ADD}`]).toEqual(DOWNLOAD);
+    expect(s.agents.command(id, marketplace)).toBe(`${id} ${ADD}`);
   }
+});
+
+test("it updates one that is there, with one short try", async () => {
+  for (const id of ["claude", "codex"] as const) {
+    const s = stand({ [`${id} ${MARKETS}`]: THERE });
+    expect(await s.agents.run(found(id), marketplace, none)).toEqual({ kind: "done", alsoUpdated: false });
+    expect(s.calls).toEqual([`${id} ${MARKETS}`, `${id} ${LIST}`, `${id} ${UPDATE[id]}`, `${id} ${LIST}`]);
+    expect(s.limits[`${id} ${UPDATE[id]}`]).toEqual({ timeoutMs: 60_000 });
+    expect(s.agents.command(id, marketplace)).toBe(`${id} ${UPDATE[id]}`);
+  }
+});
+
+test("says so only when an installed opum plugin changed its version", async () => {
+  const listed = (...plugins: Array<[string, string]>) =>
+    JSON.stringify({ installed: plugins.map(([pluginId, version]) => ({ pluginId, version })) });
+  const update = async (before: string, after: string, fails: Record<string, AsyncStartResult["outcome"]> = {}) => {
+    let lists = 0;
+    const start: Start = async (command, args) => {
+      const call = args.join(" ");
+      if (call === MARKETS) return answer("done", THERE);
+      if (call === LIST) return answer("done", lists++ === 0 ? before : after);
+      return answer(fails[command] ?? "done");
+    };
+    return createAgents({ packageRoot: "/", start }).run(found("codex"), marketplace, none);
+  };
+  const old = listed(["a@opum", "1"], ["b@other", "1"]);
+  expect(await update(old, listed(["a@opum", "2"], ["b@other", "1"]))).toEqual({ kind: "done", alsoUpdated: true });
+  for (const after of [old, listed(["a@opum", "1"], ["b@other", "2"]), listed(["a@opum", "1"], ["c@opum", "1"]), listed(), "no json"])
+    expect(await update(old, after)).toEqual({ kind: "done", alsoUpdated: false });
+  expect(await update("no json", old)).toEqual({ kind: "done", alsoUpdated: false });
+  expect(await update(old, old, { codex: "failed" })).toEqual({ kind: "failed", tries: 2 });
+  expect(await update(old, old, { codex: "timed-out" })).toEqual({ kind: "timed-out", tries: 2 });
+});
+
+test("with an unreadable list it adds, then updates", async () => {
+  const s = stand({}, { [`claude ${MARKETS}`]: "failed", [`claude ${ADD}`]: "failed" });
+  expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "done", alsoUpdated: false });
+  expect(s.calls).toEqual([`claude ${MARKETS}`, `claude ${ADD}`, `claude ${LIST}`, `claude ${UPDATE.claude}`, `claude ${LIST}`]);
+  expect(s.agents.command("claude", marketplace)).toBe(`claude ${UPDATE.claude}`);
 });
 
 test("installs a plugin with a limit and a second try, and says how it ended", async () => {

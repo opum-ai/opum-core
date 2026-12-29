@@ -3,6 +3,9 @@
  * second try. Both agents keep their own copy of the marketplace, and `add`
  * doesn't refresh one that is there, so the "marketplace" action adds it or
  * updates it; a marketplace named `opum` from another place is left alone.
+ * Codex also updates installed plugins then, so the lists are compared.
+ * Neither agent can stop at a question: they get no terminal, and Claude Code
+ * runs ssh in batch mode.
  * Nothing here writes to the terminal.
  */
 import { isAbsolute } from "node:path";
@@ -16,6 +19,7 @@ export const AGENT_IDS: readonly AgentId[] = ["claude", "codex"];
 const MARKETPLACE = "opum-ai/opum-marketplace";
 /** One try of a command that may download. */
 const LIMIT_MS = 180_000;
+/** A list, and a marketplace update, which has one try: setup goes on without it. */
 const LIST_LIMIT_MS = 60_000;
 const VERSION_LIMIT_MS = 15_000;
 const SLOW_MS = 15_000;
@@ -126,28 +130,53 @@ export function createAgents(options: ProgramOptions): Agents {
     return where;
   };
 
+  /** The installed plugins of `opum` with their versions; null when unreadable. */
+  const installed = async (agent: AgentId, path: string): Promise<Map<string, unknown> | null> => {
+    const list = entries(await call(path, ["plugin", "list", "--json"], { timeoutMs: LIST_LIMIT_MS }), "installed");
+    if (list === null) return null;
+    const plugins = new Map<string, unknown>();
+    for (const entry of list) {
+      const id = agent === "claude" ? entry["id"] : entry["pluginId"];
+      // A plugin of one project is not installed for the user.
+      if (entry["scope"] === "project" || entry["scope"] === "local") continue;
+      if (typeof id === "string" && id.endsWith("@opum")) plugins.set(id.slice(0, -"@opum".length), entry["version"]);
+    }
+    return plugins;
+  };
+
   const command = (agent: AgentId, action: AgentAction): string => {
     const args =
       action.kind === "plugin" ? installArgs(agent, action.name) : seen.get(agent) === "added" ? UPDATE[agent] : ADD;
     return [agent, ...args].join(" ");
   };
 
-  const act = async (agent: AgentFound, action: AgentAction): Promise<ActionResult> => {
-    const limits = { timeoutMs: LIMIT_MS, retry: true };
-    let args: readonly string[];
-    if (action.kind === "plugin") {
-      if (seen.get(agent.id) === "elsewhere") return { kind: "elsewhere" };
-      args = installArgs(agent.id, action.name);
-    } else {
-      const where = await marketplace(agent.id, agent.path);
-      if (where === "elsewhere") return { kind: "elsewhere" };
-      // With an unreadable list it may be there or not: add it, then update.
-      if (where === null) await call(agent.path, ADD, limits);
-      args = where === "missing" ? ADD : UPDATE[agent.id];
+  const outcome = (result: AsyncStartResult): ActionResult =>
+    result.outcome === "done"
+      ? { kind: "done" }
+      : { kind: result.outcome === "timed-out" ? "timed-out" : "failed", tries: result.tries };
+  const download = { timeoutMs: LIMIT_MS, retry: true };
+
+  const install = async (agent: AgentFound, name: string): Promise<ActionResult> =>
+    seen.get(agent.id) === "elsewhere"
+      ? { kind: "elsewhere" }
+      : outcome(await call(agent.path, installArgs(agent.id, name), download));
+
+  /** Add the marketplace, or update the copy that is there. */
+  const refresh = async (agent: AgentFound): Promise<ActionResult> => {
+    let where = await marketplace(agent.id, agent.path);
+    if (where === "elsewhere") return { kind: "elsewhere" };
+    if (where === "missing") return outcome(await call(agent.path, ADD, download));
+    // With an unreadable list it may be there or not: add it, then update.
+    if (where === null) {
+      await call(agent.path, ADD, download);
+      seen.set(agent.id, "added");
     }
-    const result = await call(agent.path, args, limits);
-    if (result.outcome === "done") return { kind: "done" };
-    return { kind: result.outcome === "timed-out" ? "timed-out" : "failed", tries: result.tries };
+    const before = await installed(agent.id, agent.path);
+    const updated = outcome(await call(agent.path, UPDATE[agent.id], { timeoutMs: LIST_LIMIT_MS }));
+    if (updated.kind !== "done") return updated;
+    const after = await installed(agent.id, agent.path);
+    const changed = [...(before ?? [])].some(([name, version]) => after?.has(name) && after.get(name) !== version);
+    return { kind: "done", alsoUpdated: changed };
   };
 
   return {
@@ -166,16 +195,9 @@ export function createAgents(options: ProgramOptions): Agents {
 
     async state(agent) {
       const where = await marketplace(agent.id, agent.path);
-      const list = entries(await call(agent.path, ["plugin", "list", "--json"], { timeoutMs: LIST_LIMIT_MS }), "installed");
+      const plugins = await installed(agent.id, agent.path);
       if (where === null) return null;
-      const plugins: string[] = [];
-      for (const entry of list ?? []) {
-        const id = agent.id === "claude" ? entry["id"] : entry["pluginId"];
-        // A plugin of one project is not installed for the user.
-        if (entry["scope"] === "project" || entry["scope"] === "local") continue;
-        if (typeof id === "string" && id.endsWith("@opum")) plugins.push(id.slice(0, -"@opum".length));
-      }
-      return { marketplace: where, plugins };
+      return { marketplace: where, plugins: [...(plugins?.keys() ?? [])] };
     },
 
     command,
@@ -183,7 +205,7 @@ export function createAgents(options: ProgramOptions): Agents {
     async run(agent, action, slow) {
       const timer = setTimeout(slow, options.slowAfterMs ?? SLOW_MS);
       try {
-        return await act(agent, action);
+        return await (action.kind === "plugin" ? install(agent, action.name) : refresh(agent));
       } catch (error) {
         if (error instanceof SetupStopped) return { kind: "stopped" };
         throw error;

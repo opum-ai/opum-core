@@ -173,7 +173,11 @@ export type AgentAction =
   | { readonly kind: "plugin"; readonly name: string };
 
 export type ActionResult =
-  | { readonly kind: "done" }
+  /**
+   * `alsoUpdated`: the marketplace action changed the version of a plugin of
+   * `opum` that was installed before (Codex does, Claude Code does not).
+   */
+  | { readonly kind: "done"; readonly alsoUpdated?: boolean }
   | { readonly kind: "failed"; readonly tries: number }
   | { readonly kind: "timed-out"; readonly tries: number }
   /** A marketplace named `opum` points elsewhere and is left alone. */
