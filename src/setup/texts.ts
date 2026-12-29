@@ -35,6 +35,47 @@ function series(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
+// ---- the width of everything setup says --------------------------------------
+
+const WIDTH = 80;
+/** A path inside a sentence: from here to the end of its line nothing is broken. */
+const PATH_START = /^(\/|~\/|[A-Za-z]:\\)/;
+
+/** One line broken at blanks, never inside a word; a longer word keeps a line of its own. */
+function fold(line: string, width: number): readonly string[] {
+  const end = line.length - line.trimEnd().length;
+  const words = line.trimEnd().split(" ");
+  const path = words.findIndex((word) => PATH_START.test(word));
+  if (path >= 0) words.splice(path, words.length - path, words.slice(path).join(" "));
+  // A command stays on one line so that it can be copied: all after "run:", or opum with the word behind it and its -- options.
+  const run = words.indexOf("run:");
+  if (run >= 0 && run + 1 < words.length) words.splice(run + 1, words.length - run - 1, words.slice(run + 1).join(" "));
+  else
+    for (let at = 0; at < words.length - 1; at++) {
+      if (words[at] !== "opum") continue;
+      let last = at + 1;
+      while (words[last + 1]?.startsWith("--") === true) last++;
+      words.splice(at, last - at + 1, words.slice(at, last + 1).join(" "));
+    }
+  const out: string[] = [];
+  let at = words[0] as string;
+  for (const word of words.slice(1)) {
+    if (at.length + 1 + word.length <= width) at += ` ${word}`;
+    else {
+      out.push(at);
+      at = word;
+    }
+  }
+  return [...out, at + " ".repeat(end)];
+}
+
+/** Every text setup prints goes through this. An indented line is one to copy, and stays whole. */
+export const wrap = (text: string): string =>
+  text
+    .split("\n")
+    .map((line) => (line.startsWith(" ") || line.trimEnd().length <= WIDTH ? line : fold(line, WIDTH).join("\n")))
+    .join("\n");
+
 // ---- 2.2, the stops setup makes itself --------------------------------------
 
 function stop(...text: readonly string[]): string {
@@ -97,11 +138,13 @@ export const projectFolder = (folder: string): string => stop(globalFolderInProj
 // ---- 2.3 and 2.7, the normal run --------------------------------------------
 
 export const TITLE = "Opum setup\n\n";
+/** Before the first thing that can take a while. */
+export const CHECKING = "Checking this computer ...\n";
 
 const fact = (label: string, value: string): string => `${label.padEnd(10)}${value}\n`;
 
 export const checked = (os: string, arch: string, node: string, manager: string, managerVersion: string, git: string): string =>
-  fact("Checked", `${os} ${arch}, Node ${node}, ${manager} ${managerVersion}, Git ${git}`);
+  fact("Checked", `${os} ${arch}, Node ${node}, ${manager}${managerVersion === "" ? "" : ` ${managerVersion}`}, Git ${git}`);
 
 export function found(agents: readonly { readonly id: AgentId; readonly version: string | null }[]): string {
   if (agents.length === 0) return fact("Found", "no coding agent (looked for the commands claude and codex)");
@@ -147,19 +190,26 @@ export function skillList(skills: readonly SkillLine[]): string {
   const rows = skills.flatMap((skill, index) => {
     // The names stand in a column of 22, with at least one space after a longer one.
     const name = skill.name.length < 22 ? skill.name.padEnd(22) : `${skill.name} `;
-    const first = `  ${index + 1}  ${name}${skill.text}${skill.installed ? "  installed" : ""}`;
+    // What doesn't fit goes on below, in the column where it began.
+    const column = 27;
+    const hanging = (head: string, words: string): string[] =>
+      fold(words, WIDTH - column).map((part, at) => `${at === 0 ? head : " ".repeat(column)}${part}`);
+    const first = hanging(`  ${index + 1}  ${name}`, `${skill.text}${skill.installed ? "  installed" : ""}`);
     const remarks = [
       ...(skill.only === null ? [] : [`${AGENT_NAMES[skill.only]} only`]),
       ...(skill.needs === null ? [] : [`Needs ${skill.needs}`]),
       ...skill.notes,
     ];
-    return remarks.length === 0 ? [first] : [first, `${" ".repeat(27)}${remarks.join(". ")}`];
+    return remarks.length === 0 ? first : [...first, ...hanging(" ".repeat(column), remarks.join(". "))];
   });
   return `\n${lines("Which skills do you want for your agents?", ...rows)}Numbers with commas, "all", or Enter for none: `;
 }
 
 export const noSuchNumber = (entry: string): string => `There is no number ${entry}. Please try again.\n`;
-export const noSuchName = (entry: string): string => `There is no skill ${entry}. Please try again.\n`;
+/** What was typed, fit to be printed back: without control characters, and not long. */
+export const cleaned = (entry: string): string => [...entry.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "")].slice(0, 40).join("");
+const typed = (entry: string): string => `"${cleaned(entry)}"`;
+export const noSuchName = (entry: string): string => `There is no skill ${typed(entry)}. Please try again.\n`;
 export const NO_SKILLS_YET = "There are no extra skills to choose from yet.\n";
 export const NO_SKILLS_FOR_CODEX = "There are no extra skills for Codex yet.\n";
 
@@ -170,9 +220,33 @@ export const agentStep = (agent: AgentId, plugin: string): string => progress(`$
 export const STILL_DOWNLOADING = "(still downloading) ";
 export const DONE_STEP = "done\n";
 
+/** A marketplace that is there is brought up to date before plugins are installed from it. */
+export const refreshing = (agent: AgentId): string => `Updating the Opum marketplace in ${AGENT_NAMES[agent]} ...\n`;
+export const alsoUpdated = (agent: AgentId): string => `${AGENT_NAMES[agent]} also updated your installed Opum plugins.\n`;
+/** `installed`: the plugins this run installed, which Claude Code updates one by one. */
+export function refreshFailed(agent: AgentId, installed: readonly string[]): string {
+  const commands =
+    agent === "codex"
+      ? ["codex plugin marketplace upgrade opum"]
+      : ["claude plugin marketplace update opum", ...installed.map((name) => `claude plugin update ${name}@opum`)];
+  return lines(
+    `${AGENT_NAMES[agent]} couldn't update the Opum marketplace, so older versions may have been installed. To update later, run:`,
+    ...commands.map((command) => `  ${command}`),
+  );
+}
+/** `wanted`: something chosen for this agent would have come from it. */
+export const pointsElsewhere = (agent: AgentId, wanted: boolean): string =>
+  `The marketplace named opum in ${AGENT_NAMES[agent]} points to another source, so setup left it alone${
+    wanted ? " and installed no Opum plugins there" : ""
+  }.\n`;
+export const marketplacesUnread = (agent: AgentId): string =>
+  `Setup couldn't read the list of marketplaces in ${AGENT_NAMES[agent]}, so it changed nothing there. An old version can be the reason: update ${AGENT_NAMES[agent]}, then run opum setup again.\n`;
+
 // ---- the last screen --------------------------------------------------------
 
 export const DONE = "\nDone.\n";
+/** An older Bun comes first on PATH: nothing failed, and yet Tracker doesn't start. */
+export const DONE_WITHOUT_TRACKER = "\nDone, but Opum Tracker can't start yet.\n";
 export const NOTHING_TO_CHANGE = "\nDone. Nothing had to be changed.\n";
 export const INCOMPLETE = "\nDone, but not everything was installed.\n";
 
@@ -209,16 +283,29 @@ export const NO_AGENT = lines(
 
 // ---- 2.4, checks and warnings -----------------------------------------------
 
-const bunCommands = (platform: NodeJS.Platform): readonly string[] => [
+const bunCommands = (platform: NodeJS.Platform, add: string): readonly string[] => [
   `  ${npmCommand(platform)} ${BUN_INSTALL_ARGS.join(" ")}`,
-  "  opum add tracker",
+  `  ${add}`,
 ];
+/** Bun is too old or missing, and there is no npm to install it with. */
+export const BUN_WITHOUT_NPM = lines(
+  `Opum Tracker was left out, because it needs Bun ${BUN_MINIMUM} or newer. Update Bun, then run:`,
+  "  opum add tracker",
+);
+export const marketplaceElsewhere = "a marketplace named opum that points somewhere else is there, and setup leaves it alone";
+/** The Bun just installed comes after an older one on PATH, which Tracker would get. */
+export const olderBunFirst = (installed: string, found: string, path: string): string =>
+  lines(
+    `Bun ${installed} was installed, but this computer still finds Bun ${found} first: ${path}`,
+    "Tracker needs the newer one. Remove the old one or move it behind the new one in PATH.",
+    "Then open a new terminal and run: opum tracker",
+  );
 /** A person said no to Bun. */
 export const bunRefused = (platform: NodeJS.Platform): string =>
-  lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform));
+  lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform, "opum add tracker"));
 /** `--yes` adds no other runtime. */
-export const bunLeftOut = (platform: NodeJS.Platform): string =>
-  lines("Tracker was left out, because it needs Bun.", ...bunCommands(platform));
+export const bunLeftOut = (platform: NodeJS.Platform, add = "opum add tracker"): string =>
+  lines("Tracker was left out, because it needs Bun.", ...bunCommands(platform, add));
 
 /** `command` is the tool's global install, `packages` are exact specs. */
 export const otherTool = (tool: OtherTool, command: string, packages: readonly string[]): string =>
@@ -238,6 +325,15 @@ export function earlierCommands(found: readonly EarlierCommand[], platform: Node
     "Then commit the result.",
   );
 }
+
+/** Said at the end when PATH finds another opum before this one. */
+export const otherOpumFirst = (core: string, path: string, folder: string): string =>
+  lines(
+    `Opum Core ${core} is installed, but this computer still finds another opum first:`,
+    `  ${path}`,
+    "Remove the old one or move its folder behind this one in PATH:",
+    `  ${folder}`,
+  );
 
 export const notOnPath = (folder: string, platform: NodeJS.Platform): string =>
   platform === "win32"
@@ -270,9 +366,17 @@ export const newerCore = (latest: string, current: string, manager: "npm" | "bun
 
 export const NOT_INSTALLED = "Not installed:\n";
 
-/** One thing that is missing, why, and the command that tries again. */
-export const notInstalled = (what: string, why: string, command: string): string =>
-  lines(`  ${what}: ${why}. To try again:`, `    ${command}`);
+/** One thing that is missing, why, and the command that tries again, where one helps.
+ * A reason that ends with a command of its own (it has a line break) keeps it. */
+export const notInstalled = (what: string, why: string, command?: string): string =>
+  command === undefined
+    ? lines(`  ${what}: ${why}.`)
+    : why.includes("\n")
+      ? lines(`  ${what}: ${why}`, "  Then try again:", `    ${command}`)
+      : lines(`  ${what}: ${why}. To try again:`, `    ${command}`);
+
+export const mayNotStart = (name: string, repair: string): string =>
+  lines(`  ${name}: may not start now. To repair it, run:`, `    ${repair}`);
 
 export const pluginIn = (plugin: string, agent: AgentId): string => `${plugin} in ${AGENT_NAMES[agent]}`;
 
@@ -280,9 +384,17 @@ const times = (tries: number): string => (tries === 2 ? "tried twice" : `tried $
 export const noAnswer = (minutes: number, tries: number): string => `no answer after ${minutes} minutes, ${times(tries)}`;
 export const agentFailed = (agent: AgentId, tries: number): string => `${AGENT_NAMES[agent]} ended with an error, ${times(tries)}`;
 export const managerFailed = (manager: "npm" | "bun"): string => `${manager} ended with an error (its message is above)`;
+/** The reason ends with the command to update, which `notInstalled` keeps on its own line. */
+export const agentTooOld = (agent: AgentId, needs: string, have: string): string =>
+  agent === "claude"
+    ? `it needs ${AGENT_NAMES.claude} ${needs} or newer; you have ${have}. To update:\n    claude update`
+    : `it needs ${AGENT_NAMES.codex} ${needs} or newer; you have ${have}. To update, if you installed Codex with npm:\n    npm install -g @openai/codex@latest`;
 export const versionRefused = "no version could be installed (the message is above)";
-export const marketplaceElsewhere = "a marketplace named opum that points somewhere else is there, and setup leaves it alone";
 export const skillsUnread = "setup couldn't read the list of skills";
+export const needsBun = "it needs Bun";
+export const noAgentForIt = "no coding agent was found or chosen for it";
+const TOOL_NAMES: Readonly<Record<OtherTool, string>> = { pnpm: "pnpm", yarn: "Yarn", volta: "Volta" };
+export const cantInstallWith = (tool: OtherTool): string => `setup can't install with ${TOOL_NAMES[tool]}`;
 
 // ---- 2.6, Ctrl-C ------------------------------------------------------------
 
@@ -292,12 +404,25 @@ export const stoppedAtQuestion = (coreVersion: string): string =>
 export const stoppedWhileInstalling = (done: readonly string[], underWay: string | null): string =>
   `Stopped.\n${installedSoFar(done)}${underWay === null ? "" : `Stopped in the middle of: ${underWay}.\n`}To go on, run: opum setup\n`;
 
+/** At the first Ctrl-C during an install, which is not ended by force. */
+export const waitingFor = (manager: "npm" | "bun", platform: NodeJS.Platform): string =>
+  `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. ${
+    // Closing the window ends npm with it there, and can leave the product broken.
+    platform === "win32" ? "Keep this window open. " : ""
+  }Press Ctrl-C again to stop at once.\n`;
+
+/** After a stop that left an install incomplete. */
+export const stoppedBroken = (done: readonly string[], name: string, repair: string): string =>
+  `Stopped.\n${installedSoFar(done)}${lines(`${name} may not start now. To repair it, run:`, `  ${repair}`)}To go on, run: opum setup\n`;
+
 // ---- 2.9, --dry-run ----------------------------------------------------------
+
+export const DRY_RUN_TITLE = "Opum setup --dry-run: nothing is changed.\n\n";
 
 export function dryRun(commands: readonly string[], right: readonly string[]): string {
   const run = commands.length === 0 ? [] : ["Setup would run:", ...commands.map((command) => `  ${command}`)];
   const kept = right.length === 0 ? [] : ["Already right:", ...right.map((item) => `  ${item}`)];
-  return lines("Opum setup --dry-run: nothing is changed.", "", ...run, ...kept);
+  return lines(...run, ...kept);
 }
 
 // ---- 2.10 and 2.11, options -------------------------------------------------
@@ -321,13 +446,13 @@ export const HELP = lines(
 );
 
 const wrong = (text: string): string => `opum: ${text}\n`;
-export const unknownOption = (option: string): string => wrong(`unknown option ${option}. Run opum setup --help.`);
+export const unknownOption = (option: string): string => wrong(`unknown option ${typed(option)}. Run opum setup --help.`);
 export const missingList = (option: string): string => wrong(`${option} needs a list. Run opum setup --help.`);
 export const unknownProduct = (name: string): string =>
-  wrong(`--products knows tasks, context, tracker and none, not ${JSON.stringify(name)}.`);
-export const unknownAgent = (name: string): string => wrong(`--agents knows claude and codex, not ${JSON.stringify(name)}.`);
+  wrong(`--products knows tasks, context, tracker and none, not ${typed(name)}.`);
+export const unknownAgent = (name: string): string => wrong(`--agents knows claude and codex, not ${typed(name)}.`);
 export const unknownSkill = (name: string, known: readonly string[]): string =>
-  wrong(`--skills doesn't know ${JSON.stringify(name)}. Known: ${known.join(", ")}.`);
+  wrong(`--skills doesn't know ${typed(name)}. Known: ${known.join(", ")}.`);
 export const skillHeld = (name: string): string =>
   wrong(`${name} isn't offered yet. It is waiting for a version with the new command names.`);
 export const skillForOneAgent = (name: string, only: AgentId, used: AgentId): string =>

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import { openQuestions, parsePick, parseYesNo } from "../src/setup/questions.js";
-import { PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js";
+import { wrap, PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js";
 
 /**
  * The questions of `opum setup`. Core runs under Node, so the compiled module
@@ -40,6 +40,15 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
       process.stdout.write("STOPPED\\n"); process.exitCode = 130; break;
     }
     if (step.wait) { say("WAITING"); await new Promise((later) => setTimeout(later, step.wait)); continue; }
+    if (step.npm) {
+      // As setup runs npm: a start that is never forced, except on a second press.
+      const { startProgramAsync } = require("./launcher/start-program.js");
+      const result = await startProgramAsync(process.execPath, step.npm,
+        { cwd: __dirname, show: true, neverForce: { onFirstPress: () => say("WAITING_FOR_NPM") } }, {});
+      say("NPM " + result.outcome + " " + result.ending);
+      if (result.outcome === "stopped") { process.exitCode = 130; break; }
+      continue;
+    }
     if (step.child) {
       const { startProgramAsync } = require("./launcher/start-program.js");
       const result = await startProgramAsync(process.execPath, step.child, { cwd: __dirname, timeoutMs: 30000, graceMs: 300 }, {});
@@ -63,6 +72,19 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
 const STAND_IN = `
 require("node:fs").writeFileSync(process.argv[2], String(process.pid));
 setTimeout(() => {}, 60000);
+`;
+
+/** A stand-in for npm: asked to end, \`tidy\` finishes its work and ends, \`stubborn\` goes on. */
+const NPM = `
+const fs = require("node:fs");
+const [mode, file] = process.argv.slice(2);
+let asked = 0;
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
+  console.log("NPM_ASKED " + ++asked);
+  if (mode === "tidy" && asked === 1) setTimeout(() => { console.log("NPM_TIDIED"); process.exit(1); }, 1500);
+});
+fs.writeFileSync(file, String(process.pid));
+setInterval(() => {}, 1000);
 `;
 
 /**
@@ -149,6 +171,7 @@ beforeAll(() => {
   if (built.status !== 0) throw new Error(built.stdout + built.stderr);
   writeFileSync(join(base, "harness.js"), HARNESS);
   writeFileSync(join(base, "stand-in.js"), STAND_IN);
+  writeFileSync(join(base, "npm.js"), NPM);
   writeFileSync(join(base, "terminal.py"), TERMINAL);
 });
 
@@ -326,7 +349,7 @@ describe.skipIf(!posix)("in a terminal", () => {
         { expect: "There is no number 9. Please try again." },
         { expect: LAST },
         { send: "yaml\r" },
-        { expect: "There is no skill yaml. Please try again." },
+        { expect: 'There is no skill "yaml". Please try again.' },
         { expect: LAST },
         { send: "1, test-skills\r" },
       ],
@@ -418,6 +441,39 @@ describe.skipIf(!posix)("in a terminal", () => {
       );
       ended(seen, 0);
       expect(results(seen.text)).toEqual([value]);
+    });
+  }
+
+  test("a line begun before the first question doesn't come back at the second", () => {
+    const seen = terminal(
+      [{ wait: 700 }, { ask: "One?" }, { ask: "Two?" }],
+      [{ expect: "WAITING" }, { send: "n" }, { expect: "One?" }, { sleep: 0.3 }, { send: "\r" }, { expect: "Two?" }, { send: "\r" }],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "true"]);
+  });
+
+  for (const [what, separator] of [["line", "\u2028"], ["paragraph", "\u2029"]] as const) {
+    test(`a pasted ${what} separator is no Enter: not on an open question`, () => {
+      for (const paste of [`y${separator}\r`, `${separator}\r`]) {
+        const seen = terminal(
+          [{ ask: TASKS }],
+          [{ expect: ASKS }, { send: paste }, { expect: "Please answer y or n." }, { expect: ASKS }, { send: "n\r" }],
+        );
+        ended(seen, 0);
+        expect(results(seen.text)).toEqual(["false"]);
+      }
+    });
+
+    test(`a pasted ${what} separator is no Enter: not before the question`, () => {
+      for (const paste of [`y${separator}`, separator]) {
+        const seen = terminal(
+          [{ wait: 700 }, { ask: TASKS }],
+          [{ expect: "WAITING" }, { send: paste }, { expect: ASKS }, { sleep: 0.3 }, { send: "n\r" }],
+        );
+        ended(seen, 0);
+        expect(results(seen.text)).toEqual(["false"]);
+      }
     });
   }
 
@@ -567,6 +623,38 @@ describe.skipIf(!posix)("in a terminal", () => {
     expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
   });
 
+  /** The question is answered and the reader closed; then npm runs, and Ctrl-C is pressed. */
+  const handOver = (mode: "tidy" | "stubborn", presses: Step[]) => {
+    const pidFile = join(base, `npm-${mode}.pid`);
+    const seen = terminal(
+      [{ ask: TASKS }, { close: true }, { npm: [join(base, "npm.js"), mode, pidFile] }],
+      [{ expect: ASKS }, { send: "y\r" }, { file: pidFile }, ...presses],
+    );
+    expect(() => process.kill(Number(readFileSync(pidFile, "utf8")), 0)).toThrow();
+    return seen;
+  };
+
+  test("after close(), one Ctrl-C asks npm once and waits for it", () => {
+    const seen = handOver("tidy", [{ send: "\x03" }, { expect: "WAITING_FOR_NPM" }]);
+    ended(seen, 130);
+    expect(seen.text).toContain("NPM_ASKED 1");
+    expect(seen.text).not.toContain("NPM_ASKED 2");
+    expect(seen.text).toContain("NPM_TIDIED");
+    expect(seen.text).toContain("NPM stopped asked");
+  });
+
+  test("after close(), a second Ctrl-C ends an npm that goes on", () => {
+    const seen = handOver("stubborn", [
+      { send: "\x03" },
+      { expect: "NPM_ASKED 1" },
+      // Later than the second within which the same press arrives twice under `npm exec`.
+      { sleep: 1.5 },
+      { send: "\x03" },
+    ]);
+    ended(seen, 130);
+    expect(seen.text).toContain("NPM stopped forced");
+  });
+
   test("after close(), Ctrl-C ends setup as usual", () => {
     const seen = terminal(
       [{ ask: TASKS }, { close: true }, { wait: 6000 }],
@@ -591,6 +679,9 @@ describe.skipIf(!posix)("in a terminal", () => {
     const seen = terminal([{ ask: long }], [{ expect: "[Y/n]" }, { send: "x\x7fn\r" }], { columns: 24 });
     ended(seen, 0);
     expect(results(seen.text)).toEqual(["false"]);
-    expect(seen.text).toContain(long.trimEnd());
+    // Broken at 80 columns, the answer behind the question's last line.
+    const [head, tail] = wrap(long).trimEnd().split("\n");
+    expect(seen.text).toContain(head as string);
+    expect(seen.text).toContain(tail as string);
   });
 });

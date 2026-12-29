@@ -183,3 +183,30 @@ test("no skill of the marketplace is named in src/", () => {
   });
   expect(named).toEqual([]);
 });
+
+test("the oldest version of an agent is digits and dots only, or nothing", () => {
+  const oldest = (minVersions: unknown) => read(good, ALL, ALL, { minVersions }).oldest;
+  expect(oldest({ claude: "2.1.288", codex: "0.138.0", cursor: "1.0.0" })).toEqual({ claude: "2.1.288", codex: "0.138.0" });
+  for (const value of [undefined, "2.1.288", { claude: ">=2.1.0" }, { claude: "2.1" }, { claude: 2 }, { claude: `1.0.${"1".repeat(17)}` }])
+    expect(oldest(value)).toEqual({});
+});
+
+test("the same Core with newer marketplace data offers other skills, agents, texts and needs", () => {
+  const before = read(good).skills;
+  const after = read(
+    {
+      "two-agents": { text: "Finds more bugs", needs: "Python 3.12", agents: ["codex"], notes: { codex: "Two skills" } },
+      "new-skill": { text: "New", agents: ["claude"] },
+    },
+    [...ALL, "new-skill"],
+  ).skills;
+  const shown = (skills: typeof before) => skills.map(({ name, text, needs, agents, notes }) => [name, text, needs, agents, notes]);
+  expect(shown(before)).toEqual([
+    ["opum-output-styles", "A style", null, ["claude"], {}],
+    ["two-agents", "Find bugs", "Python 3", ["claude", "codex"], { codex: "One skill" }],
+  ]);
+  expect(shown(after)).toEqual([
+    ["new-skill", "New", null, ["claude"], {}],
+    ["two-agents", "Finds more bugs", "Python 3.12", ["codex"], { codex: "Two skills" }],
+  ]);
+});

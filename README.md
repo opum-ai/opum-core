@@ -14,6 +14,17 @@ the tasks of one repository.
 
 ```sh
 npm i -g @opum-ai/core
+opum setup
+```
+
+`opum setup` checks the computer, asks before it installs, installs the products
+and, if Claude Code or Codex is there, their plugins and the skills you choose.
+You can run it again at any time. `--yes` doesn't ask, `--dry-run` shows the
+steps and changes nothing, and `opum setup --help` lists the options.
+
+To install a single product instead:
+
+```sh
 opum add tasks
 opum add context
 ```

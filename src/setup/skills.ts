@@ -122,7 +122,12 @@ export function readSkillList(files: MarketplaceFiles): SkillList {
     const notes = isObject(entry) ? notesOf(entry) : null;
     if (notes !== null) productNotes[module.id as ProductId] = notes;
   }
-  return { kind: "read", skills, productNotes, withoutDetails: noDetails };
+  const oldest: Partial<Record<AgentId, string>> = {};
+  for (const agent of AGENT_IDS) {
+    const least = own(own(data, "minVersions"), agent);
+    if (isText(least, 20) && /^\d+\.\d+\.\d+$/.test(least)) oldest[agent] = least;
+  }
+  return { kind: "read", skills, productNotes, withoutDetails: noDetails, oldest };
 }
 
 /** A plain file of a sensible size, or null. */

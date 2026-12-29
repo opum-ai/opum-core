@@ -18,9 +18,12 @@ import {
   listInstalled,
   realInstallerDeps,
   updateAll,
+  updateAllWaiting,
   type InstallerDeps,
+  type WaitingDeps,
 } from "./installer/install.js";
 import { KNOWN_MODULES } from "./modules/known-modules.js";
+import { NOT_FROM_MAIN } from "./setup/texts.js";
 
 /**
  * The streams the CLI writes through. Injecting them keeps the command
@@ -62,6 +65,7 @@ const USAGE = `Usage: opum <command> [options]
        opum <name> [args...]
 
 Commands:
+  setup            Install products, agent plugins and skills
   list             List installed modules
   add <module>     Install a module
   update           Move each installed pair to its latest version
@@ -127,9 +131,34 @@ export function rethrowSignal(
  * (this file compiles to `dist/cli.js`), which detection matches against each
  * package manager's global prefix (DEC-330 D3 A).
  */
-const defaultInstallerDeps: InstallerDeps = realInstallerDeps({
+const defaultInstallerDeps: InstallerDeps & WaitingDeps = realInstallerDeps({
   packageRoot: join(__dirname, ".."),
 });
+
+/** The `opum update` of the command: it waits for npm after Ctrl-C, so it answers later (OCORE-92). */
+export async function runUpdate(
+  io: CliIo = { stdout: process.stdout, stderr: process.stderr },
+  deps: LauncherDeps = defaultDeps,
+  installer: InstallerDeps & WaitingDeps = defaultInstallerDeps,
+): Promise<number> {
+  if (folderIsGone(io, deps)) return 1;
+  return updateAllWaiting(io, installer);
+}
+
+function folderIsGone(io: CliIo, deps: LauncherDeps): boolean {
+  if (!deps.folderGone?.()) return false;
+  io.stderr.write("opum: The current folder no longer exists. Change to another folder and try again.\n");
+  return true;
+}
+
+/** `opum setup` can't run in a folder that is gone, its help can. Says why when it returns true. */
+export function setupFolderGone(
+  args: readonly string[],
+  io: CliIo = { stdout: process.stdout, stderr: process.stderr },
+  deps: LauncherDeps = defaultDeps,
+): boolean {
+  return !args.includes("--help") && folderIsGone(io, deps);
+}
 
 /**
  * Runs one `opum` invocation and returns its exit code. Reserved subcommands
@@ -144,12 +173,7 @@ export function main(
   installer: InstallerDeps = defaultInstallerDeps,
 ): number {
   const [command, ...rest] = argv;
-  if (!/^(--help|-h|--version|-v)$/.test(command ?? "") && deps.folderGone?.()) {
-    io.stderr.write(
-      "opum: The current folder no longer exists. Change to another folder and try again.\n",
-    );
-    return 1;
-  }
+  if (!/^(--help|-h|--version|-v)$/.test(command ?? "") && folderIsGone(io, deps)) return 1;
   switch (command) {
     case undefined:
       return listModules(io, deps);
@@ -173,6 +197,10 @@ export function main(
     }
     case "update":
       return updateAll(io, installer);
+    case "setup":
+      // Setup waits for answers and downloads, and this function answers at once (plan 3.2).
+      io.stderr.write(NOT_FROM_MAIN);
+      return 2;
     case "remove":
       io.stderr.write(
         "opum: 'remove' is not implemented in this build yet (post-1.0.0)\n",
