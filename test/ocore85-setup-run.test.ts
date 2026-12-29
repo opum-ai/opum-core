@@ -65,7 +65,7 @@ interface World {
   /** Whether `opum` is on PATH; absent means yes. */
   opumOnPath?: boolean;
   /** The manager's global root the installer reports; absent means the usual stand-in. */
-  globalRoot?: string;
+  globalRoot?: string | null;
   wholeVersion?: Probe["wholeVersion"];
   linked?: boolean;
   /** Packages that npm reports installed and whose command then doesn't answer. */
@@ -91,7 +91,7 @@ async function setup(argv: string[], world: World = {}) {
   };
   const installer: InstallerDeps = {
     detect: () => world.manager ?? { ok: true, manager: "npm" },
-    globalRoot: () => world.globalRoot ?? "/g/lib/node_modules",
+    globalRoot: () => (world.globalRoot === undefined ? "/g/lib/node_modules" : world.globalRoot),
     run: () => {
       throw new Error("setup starts its installs itself");
     },
@@ -231,6 +231,8 @@ test("S13: each option is read, and each wrong value is refused with exit 2", as
   expect([other.code, other.err]).toEqual([2, t.skillForOneAgent("one-agent", "claude", "codex")]);
   const help = await setup(["--help"]);
   expect([help.code, help.out]).toEqual([0, t.HELP]);
+  const short = await setup(["-h"]);
+  expect([short.code, short.out]).toEqual([0, t.HELP]);
 });
 
 test("S6: without a terminal and without --yes, nothing changes and the --yes command is shown", async () => {
@@ -892,8 +894,53 @@ test("the platform program is missing after npm ends with 0: the first run alrea
   }
 });
 
+// OCORE-95: an install the manager calls done is "Installed" only when the
+// version that is all there is the step's, and the global folder can be read.
+test("another version after a done install is never Installed, and its plugins aren't asked for", async () => {
+  const run = await setup(["--yes"], { whole: { [PACKAGES.tasks]: "1.0.0" }, agents: [CLAUDE] });
+  expect([run.code, run.installs]).toEqual([6, BOTH]);
+  expect(run.actions).toEqual(["claude marketplace", "claude opum-context"]);
+  expect(run.out).toContain(screen(
+    "Not installed:",
+    "  Opum Tasks: is still 1.0.0, not 1.0.2. To repair it, run:",
+    "    npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+  ));
+  expect(run.out).not.toContain("Installed: Tasks");
+  expect(run.out).toContain("Installed: Context.\n");
+});
+
+test("a global folder that can't be read any more: may not start, never Installed", async () => {
+  const run = await setup(["--yes"], { globalRoot: null });
+  expect([run.code, run.installs]).toEqual([6, BOTH]);
+  expect(run.out).toContain(screen(
+    "Not installed:",
+    "  Opum Tasks: may not start now. To repair it, run:",
+    "    npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+  ));
+  expect(run.out).not.toContain("Installed: Tasks");
+});
+
+// OCORE-95: after a failed add of the marketplace the list still shows none of
+// ours: no plugin is asked for, and each is named with the add command first.
+test("no marketplace after a failed add: no plugin is asked for, each is named", async () => {
+  for (const noMarket of [{ kind: "no-marketplace" as const, timedOut: false, tries: 2 }, { kind: "no-marketplace" as const, timedOut: true, tries: 2 }]) {
+    const run = await setup(["--yes"], { agents: [CLAUDE], actions: { marketplace: noMarket } });
+    expect([run.code, run.installs, run.actions]).toEqual([6, BOTH, ["claude marketplace"]]);
+    const why = noMarket.timedOut ? t.noAnswer(3, 2) : t.agentFailed("claude", 2);
+    expect(run.out).toContain(screen(
+      "Not installed:",
+      `  opum-tasks in Claude Code: ${why}. To try again:`,
+      "    claude add marketplace",
+      "    claude add opum-tasks",
+      `  opum-context in Claude Code: ${why}. To try again:`,
+      "    claude add marketplace",
+      "    claude add opum-context",
+    ));
+  }
+});
+
 test("another opum first in PATH is named; this Core by any way is not", async () => {
-  const other = t.otherOpumFirst("1.0.3", "/old/bin/bun", "/g/bin");
+  const other = t.wrap(t.otherOpumFirst("1.0.3", "/old/bin/bun", "/g/bin"));
   for (const opum of ["0.9.0", null]) expect((await setup(["--yes"], { opum })).out).toContain(other);
   expect((await setup(["--yes"], {})).out).not.toContain("another opum");
 });

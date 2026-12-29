@@ -68,6 +68,7 @@ const MADE: Record<string, readonly string[]> = {
   stoppedAtQuestion: [t.stoppedAtQuestion("1.0.3")],
   stoppedBroken: [t.stoppedBroken([], "Opum Context", "")],
   stoppedWhileInstalling: [t.stoppedWhileInstalling([], "opum-context in Claude Code")],
+  stillAt: [t.stillAt("Opum Context", "1.0.0", "1.0.2", "npm install -g @opum-ai/context@1.0.2")],
   unknownAgent: [t.unknownAgent("x")],
   unknownOption: [t.unknownOption("x")],
   unknownProduct: [t.unknownProduct("x")],

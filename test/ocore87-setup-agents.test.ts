@@ -92,6 +92,31 @@ test("it updates one that is there, with one short try", async () => {
   }
 });
 
+// OCORE-95: after a failed or timed-out add the list is read again; only a
+// marketplace that now shows ours lets the plugin steps go on.
+test("a failed add is checked against a second list: ours goes on, none stops", async () => {
+  const run = async (second: string, fails: AsyncStartResult["outcome"]) => {
+    const calls: string[] = [];
+    let lists = 0;
+    const start: Start = async (command, args) => {
+      const call = [command, ...args].join(" ");
+      calls.push(call);
+      if (call === `claude ${MARKETS}`) return answer("done", lists++ === 0 ? "[]" : second);
+      if (call === `claude ${ADD}`) return answer(fails);
+      return answer("done");
+    };
+    const result = await createAgents({ packageRoot: "/", start }).run(found("claude"), marketplace, none);
+    return { result, calls };
+  };
+  expect(await run(THERE, "failed")).toEqual({ result: { kind: "done" }, calls: [`claude ${MARKETS}`, `claude ${ADD}`, `claude ${MARKETS}`] });
+  expect(await run("[]", "failed")).toEqual({ result: { kind: "no-marketplace", timedOut: false, tries: 2 }, calls: [`claude ${MARKETS}`, `claude ${ADD}`, `claude ${MARKETS}`] });
+  expect(await run("[]", "timed-out")).toEqual({ result: { kind: "no-marketplace", timedOut: true, tries: 2 }, calls: [`claude ${MARKETS}`, `claude ${ADD}`, `claude ${MARKETS}`] });
+  // A failed UPDATE of a marketplace that is ours stays as it was.
+  const s = stand({ [`claude ${MARKETS}`]: THERE, [`claude ${LIST}`]: "[]" }, { [`claude ${UPDATE.claude}`]: "failed" });
+  expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "failed", tries: 2 });
+  expect(s.calls).toEqual([`claude ${MARKETS}`, `claude ${LIST}`, `claude ${UPDATE.claude}`]);
+});
+
 test("says so only when an installed opum plugin changed its version", async () => {
   const listed = (...plugins: Array<[string, string]>) =>
     JSON.stringify({ installed: plugins.map(([pluginId, version]) => ({ pluginId, version })) });

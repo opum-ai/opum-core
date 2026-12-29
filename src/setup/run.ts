@@ -16,7 +16,7 @@ import {
 import { isNewerVersion } from "../installer/install.js";
 import { opumCmdInManagerFolder, watchOpum } from "../installer/powershell.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
-import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
+import { installEnv, managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
 import { LaunchRefusedError, planLaunch } from "../launcher/presence.js";
 import { startProgramAsync, type AsyncStartResult } from "../launcher/start-program.js";
@@ -294,14 +294,23 @@ async function installProducts(
       }
       return null;
     }
-    // npm and Bun can say they worked and leave a command that doesn't answer.
-    const root = result.outcome === "done" && step.kind === "product" ? deps.installer.globalRoot(tool) : null;
-    if (step.kind === "product" && root !== null && deps.probe.wholeVersion(tool, root, packageName(step.id)) === null) {
-      say("\n");
-      chosen.missing.push(texts.mayNotStart(name, repair));
-      without.add(PRODUCT_PLUGINS[step.id] ?? "");
+    // npm and Bun can say they worked and leave another version, none, or a
+    // command that doesn't answer (OCORE-95): none of that is ever "Installed".
+    if (step.kind === "product" && result.outcome === "done") {
+      const root = deps.installer.globalRoot(tool);
+      const whole = root === null ? null : deps.probe.wholeVersion(tool, root, packageName(step.id));
+      if (whole === null || whole !== step.version) {
+        say("\n");
+        chosen.missing.push(
+          whole === null ? texts.mayNotStart(name, repair) : texts.stillAt(name, whole, step.version, repair),
+        );
+        without.add(PRODUCT_PLUGINS[step.id] ?? "");
+      } else {
+        say(`${step.version}\n`);
+        done.push(short);
+      }
     } else if (result.outcome === "done") {
-      say(step.kind === "product" ? `${step.version}\n` : texts.DONE_STEP);
+      say(texts.DONE_STEP);
       done.push(short);
       if (step.kind === "bun") olderBun = olderBunThan(deps);
     } else {
@@ -423,6 +432,19 @@ async function installPlugins(
         if (result.kind === "elsewhere") return pointsAway(steps.slice(at));
         if (action.kind === "marketplace") {
           if (result.kind === "done" && result.alsoUpdated) marketplaces.updated.add(id);
+          if (result.kind === "no-marketplace") {
+            // The add didn't take and the list still shows no marketplace of
+            // ours: no plugin is asked for, and each is not installed, with
+            // the add command first (OCORE-95).
+            const why = result.timedOut ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries);
+            const add = `${again}\n    `;
+            for (const later of steps.slice(at + 1))
+              if (later.action.kind === "plugin")
+                chosen.missing.push(
+                  texts.notInstalled(texts.pluginIn(later.action.name, id), why, `${add}${deps.agents.command(id, later.action)}`),
+                );
+            return;
+          }
           unrefreshed = result.kind === "failed" || result.kind === "timed-out";
           if (unrefreshed && !refresh) addFirst = `${again}\n    `;
           continue;
@@ -747,7 +769,7 @@ export function realSetupDeps(packageRoot: string, lookup: Partial<ManagerEnv> =
         const planned = planLaunch(file, manager === "npm" ? [...args, ...NPM_INSTALL_LIMITS] : args, env);
         const windowsVerbatimArguments = planned.windowsVerbatimArguments ?? false;
         // Core's own folder, so that a project's .npmrc can't redirect it.
-        return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, neverForce: watch, windowsVerbatimArguments }, env);
+        return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, neverForce: watch, windowsVerbatimArguments }, installEnv(manager, env));
       } catch (error) {
         if (!(error instanceof LaunchRefusedError)) throw error;
         const { message } = error;

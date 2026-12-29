@@ -214,6 +214,11 @@ export type ActionResult =
   | { readonly kind: "elsewhere" }
   /** The agent's marketplaces can't be listed, so nothing was done in it. */
   | { readonly kind: "unreadable" }
+  /**
+   * The add of the marketplace failed or timed out, and the list read again
+   * shows no marketplace of ours: setup asks for no plugin of this agent.
+   */
+  | { readonly kind: "no-marketplace"; readonly timedOut: boolean; readonly tries: number }
   | Stopped;
 
 export interface AgentState {

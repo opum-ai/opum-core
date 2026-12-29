@@ -118,8 +118,10 @@ export const npmNotWritable = (folder: string, platform: NodeJS.Platform): strin
     `  ${folder}`,
     "Give npm a folder of your own:",
     ...ownFolder(platform),
+    "This moves the folder for all of npm's global packages.",
     "Or install Node.js with a version manager such as nvm or fnm.",
-    "Then run the Opum command again.",
+    "Then install Opum Core there, and run the Opum command again:",
+    `  ${npmCommand(platform)} install -g @opum-ai/core`,
   );
 
 export const SUDO = stop(
@@ -339,14 +341,25 @@ export const otherOpumFirst = (core: string, path: string, folder: string): stri
   lines(
     `Opum Core ${core} is installed, but this computer still finds another opum first:`,
     `  ${path}`,
-    "Remove the old one or move its folder behind this one in PATH:",
+    "If that is an old Opum, remove it. If it is another program, put this folder before its folder in PATH:",
     `  ${folder}`,
   );
+
+/**
+ * `export PATH="<folder>:$PATH"`, or the single-quoted form when the folder's
+ * name contains one of `$`, a backtick, `"` or `\`; each `'` in the folder is
+ * then written as `'\''`.
+ */
+function pathExport(folder: string): string {
+  return /[$`"\\]/.test(folder)
+    ? `'${folder.replace(/'/g, "'\\''")}':"$PATH"`
+    : `"${folder}:$PATH"`;
+}
 
 export const notOnPath = (folder: string, platform: NodeJS.Platform): string =>
   platform === "win32"
     ? `Add this folder to Path in the Windows settings: ${folder}\n`
-    : lines("The command opum isn't on your PATH yet. Add this line to your shell's profile:", `  export PATH="${folder}:$PATH"`);
+    : lines("The command opum isn't on your PATH yet. Add this line to your shell's profile:", `  export PATH=${pathExport(folder)}`);
 
 export const SKILLS_UNREADABLE = lines(
   "Setup can't read the list of skills from github.com right now, so it doesn't ask about skills.",
@@ -385,6 +398,10 @@ export const notInstalled = (what: string, why: string, command?: string): strin
 
 export const mayNotStart = (name: string, repair: string): string =>
   lines(`  ${name}: may not start now. To repair it, run:`, `    ${repair}`);
+
+/** The install said it worked and left another version: never "Installed". */
+export const stillAt = (name: string, found: string, wanted: string, repair: string): string =>
+  lines(`  ${name}: is still ${found}, not ${wanted}. To repair it, run:`, `    ${repair}`);
 
 export const pluginIn = (plugin: string, agent: AgentId): string => `${plugin} in ${AGENT_NAMES[agent]}`;
 

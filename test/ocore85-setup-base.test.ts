@@ -202,8 +202,9 @@ test("the other texts of section 2, word for word", () => {
       stop(
         "npm can't write to its global folder:", "  /usr/local/lib/node_modules", "Give npm a folder of your own:",
         "  mkdir -p ~/.npm-global", "  npm config set prefix ~/.npm-global", '  export PATH="$HOME/.npm-global/bin:$PATH"',
-        "Add the last line to your shell's profile too, so that it stays.", "Or install Node.js with a version manager such as nvm or fnm.",
-        "Then run the Opum command again.",
+        "Add the last line to your shell's profile too, so that it stays.", "This moves the folder for all of npm's global packages.",
+        "Or install Node.js with a version manager such as nvm or fnm.", "Then install Opum Core there, and run the Opum command again:",
+        "  npm install -g @opum-ai/core",
       ),
     ],
     [
@@ -211,8 +212,9 @@ test("the other texts of section 2, word for word", () => {
       stop(
         "npm can't write to its global folder:", "  C:\\n", "Give npm a folder of your own:", '  mkdir "$HOME\\npm-global"',
         '  npm.cmd config set prefix "$HOME\\npm-global"', '  $env:Path = "$HOME\\npm-global;$env:Path"',
-        "Add that folder to Path in the Windows settings too, so that it stays.", "Or install Node.js with a version manager such as nvm or fnm.",
-        "Then run the Opum command again.",
+        "Add that folder to Path in the Windows settings too, so that it stays.", "This moves the folder for all of npm's global packages.",
+        "Or install Node.js with a version manager such as nvm or fnm.", "Then install Opum Core there, and run the Opum command again:",
+        "  npm.cmd install -g @opum-ai/core",
       ),
     ],
     [

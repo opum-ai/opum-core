@@ -25,15 +25,22 @@ const up = __dirname + "/up";
 let out = "";
 const write = (text) => (out += text);
 const sink = { stdout: { write }, stderr: { write } };
+let installedRan = false;
 const deps = {
   platform: spec.platform,
   detect: () => ({ ok: true, manager: spec.manager }),
-  installedVersion: (_manager, name) => (name === "@opum-ai/core" || (spec.gone ?? []).includes(name) ? null : "1.0.0"),
+  installedVersion: (_manager, name) => {
+    if (name === "@opum-ai/core" || (spec.gone ?? []).includes(name)) return null;
+    if (installedRan && (spec.vanish ?? []).includes(name)) return null;
+    return spec.installed ?? "1.0.0";
+  },
   globalRoot: () => spec.root ?? null,
   versionInfo: () => ({ version: "1.0.2", deprecated: false }),
-  prepare: (_manager, args, watch) => () => {
+  prepare: (_manager, args, watch) => async () => {
     appendFileSync(__dirname + "/started", args.join(" ") + "\\n");
-    return startProgramAsync(process.execPath, [__dirname + "/install.js", spec.mode], { cwd: __dirname, neverForce: watch }, {});
+    const result = await startProgramAsync(process.execPath, [__dirname + "/install.js", spec.mode], { cwd: __dirname, neverForce: watch }, {});
+    installedRan = true;
+    return result;
   },
   answers: () => spec.whole,
 };
@@ -128,7 +135,7 @@ test("a manager that ends with an error and leaves a command silent: the repair 
 }, 90_000);
 
 test("without a press both pairs are installed, and a failure reads as before", () => {
-  const ok = update("ok", 0);
+  const ok = update("ok", 0, { installed: "1.0.2" });
   expect([ok.code, ok.out]).toEqual([0, ""]);
   expect(ok.started.map((line) => line.endsWith("--fetch-timeout=120000 --fetch-retries=1"))).toEqual([true, true]);
   const failed = update("fail", 0);
@@ -137,12 +144,30 @@ test("without a press both pairs are installed, and a failure reads as before", 
 }, 90_000);
 
 test("npm ends with 0 and a command doesn't answer: the product is named, nothing more starts", () => {
-  const got = update("ok", 0, { whole: false });
+  const got = update("ok", 0, { whole: false, installed: "1.0.2" });
   expect([got.code, got.started.length]).toEqual([1, 1]);
   const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
   const broken = (name: string) => `${name} may not start now. To repair it, run:\n${repair}`;
   expect(got.out).toBe(`${NOT_TRIED}${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
-  expect(update("ok", 0, { whole: false, manager: "bun" }).out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
+  expect(update("ok", 0, { whole: false, installed: "1.0.2", manager: "bun" }).out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
+}, 90_000);
+
+// OCORE-95: after an install npm calls done, the installed version must be the
+// one update asked for; another one, or none, stops the update with exit 1.
+test("npm ends with 0 and the installed version is another one: named, exit 1, nothing more starts", () => {
+  const got = update("ok", 0, { installed: "1.0.0" });
+  expect([got.code, got.started.length]).toEqual([1, 1]);
+  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const still = (name: string) => `${name} is still 1.0.0, not 1.0.2. To repair it, run:\n${repair}`;
+  expect(got.out).toBe(`${NOT_TRIED}${still("Opum Context")}${still("Opum Tasks")}${GO_ON}`);
+}, 90_000);
+
+test("npm ends with 0 and no version is there any more: the same, with 'missing'", () => {
+  const got = update("ok", 0, { installed: "1.0.2", vanish: ["@opum-ai/context", "@opum-ai/tasks"] });
+  expect([got.code, got.started.length]).toEqual([1, 1]);
+  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const still = (name: string) => `${name} is still missing, not 1.0.2. To repair it, run:\n${repair}`;
+  expect(got.out).toBe(`${NOT_TRIED}${still("Opum Context")}${still("Opum Tasks")}${GO_ON}`);
 }, 90_000);
 
 // The real npm and a local registry, on every system: a product whose launcher

@@ -45,6 +45,12 @@ export interface LookupEnv extends PresenceEnv {
   readonly home?: string | undefined;
   /** The folder of the running package. */
   readonly selfRoot?: string | undefined;
+  /**
+   * Extra environment variables for the started program, over what it
+   * inherits (an install's `npm_config_force=false`, for example). Never
+   * PATH: the child gets only the allowed folders.
+   */
+  readonly extraEnv?: Readonly<NodeJS.ProcessEnv> | undefined;
 }
 
 /** The program to start or, when no hit may start, the folder of the first hit. */
@@ -269,7 +275,7 @@ export function childEnvironment(
   ownModule: boolean,
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const result: NodeJS.ProcessEnv = { ...base };
+  const result: NodeJS.ProcessEnv = { ...base, ...env.extraEnv };
   const names = Object.keys(base).filter(
     (key) => (WINDOWS ? key.toUpperCase() : key) === "PATH",
   );

@@ -32,6 +32,7 @@ import { KNOWN_MODULES, type KnownModule } from "../modules/known-modules.js";
 import {
   detectManager,
   globalRoot,
+  installEnv,
   managerExecutable,
   PARTNER_VERSION_TIMEOUT_MS,
   runExecutable,
@@ -634,7 +635,10 @@ export interface WaitingDeps {
 /**
  * `updateAll` for the `opum` command (OCORE-92): the first Ctrl-C during an
  * install waits for the manager to finish, the second ends it, and both end
- * with 130. Nothing new starts after the first.
+ * with 130. Nothing new starts after the first. After an install the manager
+ * calls done, each product of the pair must be there at the version update
+ * asked for, and its commands must answer it (OCORE-95); otherwise the update
+ * stops with exit 1, naming the repair, and no later pair is tried.
  */
 export async function updateAllWaiting(
   io: InstallerIo,
@@ -665,7 +669,13 @@ export async function updateAllWaiting(
       io.stderr.write(repairs(manager, platform, pair, deps));
       return finish(failed);
     }
-    // npm and Bun can say they worked and leave a command that doesn't start.
+    // npm and Bun can say they worked and leave another version, or none (OCORE-95).
+    const still = wrongVersions(manager, platform, pair, deps);
+    if (still !== "") {
+      io.stderr.write(notTried(plan.slice(index + 1)) + still + GO_ON);
+      return finish(1);
+    }
+    // And they can say they worked and leave a command that doesn't start.
     const broken = repairs(manager, platform, pair, deps);
     if (broken !== "") {
       io.stderr.write(notTried(plan.slice(index + 1)) + broken + GO_ON);
@@ -673,6 +683,32 @@ export async function updateAllWaiting(
     }
   }
   return finish(0);
+}
+
+/**
+ * Each product whose installed version is not the one the install asked for
+ * (OCORE-95), with the same repair command {@link repairs} names. The found
+ * version is what the manifest file on disk has; `missing` when it has none.
+ */
+function wrongVersions(
+  manager: UsableManager,
+  platform: NodeJS.Platform,
+  pair: PlannedPair,
+  deps: InstallerDeps,
+): string {
+  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  const args = installArgs(manager, specsOf(pair));
+  // Bun restores a lost file of an installed version only when forced.
+  if (manager === "bun") args.splice(2, 0, "--force");
+  const command = `${manager === "bun" ? "bun" : npm} ${args.join(" ")}`;
+  return pair.members
+    .map((module) => ({ module, found: deps.installedVersion(manager, module.packageName) }))
+    .filter(({ found }) => found !== pair.target)
+    .map(
+      ({ module, found }) =>
+        `${productName(module)} is still ${found ?? "missing"}, not ${pair.target}. To repair it, run:\n  ${command}\n`,
+    )
+    .join("");
 }
 
 const GO_ON = "To go on, run: opum update\n";
@@ -1096,7 +1132,8 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
   return {
     detect: () => detectManager(env),
     globalRoot: (manager) => globalRoot(manager, env),
-    run: (manager, args) => runManager(manager, args, env),
+    // npm installs get `npm_config_force=false`, whatever any setting says (OCORE-95).
+    run: (manager, args) => runManager(manager, args, installEnv(manager, env)),
     prepare: (manager, args, watch) => {
       const failed = (error: string): AsyncStartResult => ({ outcome: "failed", status: null, stdout: "", stderr: "", error, ending: "own", tries: 1 });
       const file = managerExecutable(manager, env);
@@ -1105,7 +1142,7 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
         const planned = planLaunch(file, args, env);
         const windowsVerbatimArguments = planned.windowsVerbatimArguments ?? false;
         // Core's own folder, so that a project's .npmrc can't redirect it.
-        return () => startProgramAsync(planned.file, planned.argv, { cwd: env.packageRoot, neverForce: watch, windowsVerbatimArguments }, env);
+        return () => startProgramAsync(planned.file, planned.argv, { cwd: env.packageRoot, neverForce: watch, windowsVerbatimArguments }, installEnv(manager, env));
       } catch (error) {
         const { message } = error as Error;
         return async () => failed(`opum: ${message}`);
