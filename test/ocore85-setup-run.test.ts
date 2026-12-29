@@ -791,8 +791,9 @@ test("a failed product is not named under Next, and a failed marketplace add is 
 });
 
 test("a Ctrl-C during the first lookups ends with the stop words", async () => {
-  const run = await setup(["--yes"], { installed: { [PACKAGES.tasks]: "1.0.0" }, during: (what) => void (what === `look ${PACKAGES.tasks}` && process.emit("SIGINT")) });
-  expect([run.code, run.installs]).toEqual([130, []]);
+  const run = await setup([], { terminal: true, installed: { [PACKAGES.tasks]: "1.0.0" }, during: (what) => void (what === `look ${PACKAGES.tasks}` && process.emit("SIGINT")) });
+  // No question comes after it.
+  expect([run.code, run.installs, run.asked]).toEqual([130, [], []]);
   expect(run.out).toEndWith(t.stoppedAtQuestion("1.0.3"));
   expect(process.listenerCount("SIGINT")).toBe(0);
 });
