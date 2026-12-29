@@ -227,6 +227,8 @@ test("a product not tried after a failed install is named", () => {
 test.skipIf(process.platform === "win32")("only a failure of the network is one", () => {
   for (const [said, network] of [
     ["npm error code ECONNREFUSED", true],
+    // As npm writes it with `color=always`.
+    ["npm \u001b[31merror\u001b[39m \u001b[94mcode\u001b[39m ECONNREFUSED", true],
     ["npm error code ENOTFOUND", true],
     ["npm error code E500", true],
     ["npm error code E503", true],
@@ -295,7 +297,7 @@ test("the manager's message is shown without control characters, and cut", () =>
     );
     return err.slice(0, err.indexOf("opum: could not read"));
   };
-  expect(shown("a\u001b[2J\u001b]0;title\u0007b\r\n\u009bc\u202e\n")).toBe("a[2J]0;titleb\nc\n");
+  expect(shown("\u001b[31mred\u001b[39m\tx\u0007\r\n\u202ey\n")).toBe("red x\ny\n");
   expect(shown("x".repeat(300_000))).toBe(`${"x".repeat(2_000)}\n`);
 });
 

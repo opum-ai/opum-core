@@ -26,11 +26,11 @@ export type Picked =
   | { readonly wrongNumber: string }
   | { readonly wrongName: string };
 
-/** What was typed, fit to be printed back: no control characters, and not long. */
 /** Someone else's text for the terminal: no control characters but line breaks, at most `most` long. */
 export const printable = (text: string, most: number): string =>
-  [...text.replace(/(?!\n)[\p{Cc}\p{Cf}]/gu, "")].slice(0, most).join("");
+  [...text.replaceAll("\t", " ").replace(/(?!\n)[\p{Cc}\p{Cf}]/gu, "")].slice(0, most).join("");
 
+/** What was typed, fit to be printed back: no control characters, and not long. */
 const shown = (word: string): string => printable(word, 40);
 
 /** Numbers or names with commas or spaces, or `all`. What is installed isn't chosen again. */

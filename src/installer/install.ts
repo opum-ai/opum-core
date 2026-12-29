@@ -14,6 +14,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
 import {
@@ -634,7 +635,8 @@ function isNetworkFailure(result: ManagerRunResult): boolean {
   return (
     result.error?.includes("ETIMEDOUT") === true ||
     /\bcode (E5\d\d|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EPIPE|EIDLETIMEOUT|ERR_SOCKET_TIMEOUT)\b|\bnetwork timeout at:|^(ConnectionRefused|ConnectionClosed|ConnectionReset|DNSResolveFailed|FailedToOpenSocket|Timeout)\b|^5\d\d /m.test(
-      result.stderr,
+      // `color=always` in an .npmrc puts codes between `code` and the code.
+      stripVTControlCharacters(result.stderr),
     )
   );
 }
@@ -812,7 +814,7 @@ function pairTarget(
     });
     if (info == null) {
       // It can carry what a registry sent.
-      const message = printable(said ?? "", MOST_MESSAGE);
+      const message = printable(stripVTControlCharacters(said ?? ""), MOST_MESSAGE);
       if (message !== "") io.stderr.write(message.endsWith("\n") ? message : `${message}\n`);
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
