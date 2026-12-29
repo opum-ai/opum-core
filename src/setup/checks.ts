@@ -2,11 +2,11 @@
  * What setup looks at before it changes anything (plan 2.2 and 2.4): the checks
  * that stop it, and the facts the rest works from. Nothing here writes.
  */
-import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { packageVersion } from "../cli.js";
-import { answeringVersion, bunSuffices, commandFolder } from "../installer/commands-answer.js";
+import { answeringVersion, bunSuffices, commandFolder, commandFolderWhere } from "../installer/commands-answer.js";
 export { bunSuffices };
 import { isBelowInstallFloor, isExactVersion, isNewerVersion, managerRefusalText, type InstallerDeps } from "../installer/install.js";
 import { runExecutable, type ManagerEnv, type UsableManager } from "../installer/package-manager.js";
@@ -52,6 +52,25 @@ function nodeHelp(probe: Probe, platform: NodeJS.Platform): texts.Help {
   if (platform === "darwin" && probe.onPath("brew")) return { command: "brew install node" };
   if (platform === "win32" && probe.onPath("winget")) return { command: "winget install OpenJS.NodeJS.LTS" };
   return { page: texts.DOWNLOAD_NODE };
+}
+
+/**
+ * Whether two folders are one: compared as folders, not as texts. The real path
+ * where each can be read, without a slash at the end; on Windows, without
+ * regard to capital letters. A folder that can't be read counts as it is.
+ */
+function sameFolder(a: string, b: string, platform: NodeJS.Platform): boolean {
+  const real = (folder: string): string => {
+    let at = folder;
+    try {
+      at = realpathSync(folder);
+    } catch {
+      // Not readable: the path as given still counts.
+    }
+    return at.replace(/[\\/]+$/, "");
+  };
+  const [left, right] = [real(a), real(b)];
+  return platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 /**
@@ -109,8 +128,10 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
       return latest === null ? { id, kind: "installed", version } : { id, kind: "outdated", version, latest };
     }
     const there = installer.detectPresence(id);
-    // A command left in the manager's own folder without its package is no other installation.
-    const leftover = there !== null && usable !== null && root !== null && dirname(there.path) === commandFolder(usable, root, platform);
+    // A command left in the manager's own folder without its package is no other
+    // installation. The folders are compared as folders, not as texts (OCORE-95).
+    const folder = usable === null || root === null ? null : (deps.probe.commandFolder?.(usable, root) ?? commandFolder(usable, root, platform));
+    const leftover = there !== null && folder !== null && sameFolder(dirname(there.path), folder, platform);
     return there !== null && !there.legacy && !leftover ? { id, kind: "elsewhere", path: there.path } : { id, kind: "missing" };
   });
 
@@ -238,5 +259,6 @@ export function realProbe(env: ManagerEnv): Probe {
     coreVersion: () => packageVersion(),
     where: (command) => findExecutable(command, env),
     present: (root, name) => existsSync(join(root, ...name.split("/"))),
+    commandFolder: (manager, root) => commandFolderWhere(manager, root, env),
   };
 }

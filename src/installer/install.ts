@@ -45,7 +45,7 @@ import {
 } from "./package-manager.js";
 import { startProgramAsync, type AsyncStartResult, type NeverForce } from "../launcher/start-program.js";
 import { printable } from "../setup/questions.js";
-import { waitingFor } from "../setup/texts.js";
+import { BUN_FORCE, waitingFor } from "../setup/texts.js";
 
 /**
  * The ruled defaults (DEC-330 (a2), opum-ai/opum-doc#2272): Q3 pair-locked add,
@@ -701,14 +701,15 @@ function wrongVersions(
   // Bun restores a lost file of an installed version only when forced.
   if (manager === "bun") args.splice(2, 0, "--force");
   const command = `${manager === "bun" ? "bun" : npm} ${args.join(" ")}`;
-  return pair.members
+  const wrong = pair.members
     .map((module) => ({ module, found: deps.installedVersion(manager, module.packageName) }))
     .filter(({ found }) => found !== pair.target)
     .map(
       ({ module, found }) =>
         `${productName(module)} is still ${found ?? "missing"}, not ${pair.target}. To repair it, run:\n  ${command}\n`,
-    )
-    .join("");
+    );
+  // OCORE-95: with Bun, the sentence about its `--force` comes before the repair.
+  return wrong.length === 0 ? "" : (manager === "bun" ? BUN_FORCE : "") + wrong.join("");
 }
 
 const GO_ON = "To go on, run: opum update\n";
@@ -722,10 +723,11 @@ function repairs(manager: UsableManager, platform: NodeJS.Platform, pair: Planne
   // Bun restores a lost file of an installed version only when forced.
   if (manager === "bun") args.splice(2, 0, "--force");
   const command = `${manager === "bun" ? "bun" : npm} ${args.join(" ")}`;
-  return pair.members
+  const broken = pair.members
     .filter((module) => !deps.answers(manager, module.packageName))
-    .map((module) => `${productName(module)} may not start now. To repair it, run:\n  ${command}\n`)
-    .join("");
+    .map((module) => `${productName(module)} may not start now. To repair it, run:\n  ${command}\n`);
+  // OCORE-95: with Bun, the sentence about its `--force` comes before the repair.
+  return broken.length === 0 ? "" : (manager === "bun" ? BUN_FORCE : "") + broken.join("");
 }
 
 const CORE_PACKAGE = "@opum-ai/core";

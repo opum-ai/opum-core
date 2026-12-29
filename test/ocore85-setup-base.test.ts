@@ -18,6 +18,8 @@ test("2.3, the normal run", () => {
       t.checked("macOS", "arm64", "24.4.0", "npm", "11.21.3", "2.51.0") +
       t.found([{ id: "claude", version: "2.1.358" }, { id: "codex", version: "0.180.0" }]) +
       t.core("1.0.3") +
+      t.wrap(t.agentsLine(["claude", "codex"], ["claude", "codex"])) +
+      "\n" +
       t.PRODUCT_QUESTIONS.tasks + "\n" +
       t.bunQuestion(null) + t.skillList(skills) + "\n\n" +
       t.installing("Opum Tasks") + "1.0.2\n" +
@@ -36,6 +38,9 @@ test("2.3, the normal run", () => {
     "Checked   macOS arm64, Node 24.4.0, npm 11.21.3, Git 2.51.0",
     "Found     Claude Code 2.1.358, Codex 0.180.0",
     "Core      1.0.3",
+    "",
+    "Setup also adds the plugins to Claude Code and Codex. To choose, stop here and",
+    "run opum setup --agents claude (or codex), or opum setup --no-agents.",
     "",
     "Install Opum Tasks, a task tracker in your repository? [Y/n] ",
     "Tracker needs Bun 1.3.14 or newer. Install Bun from npm now? [Y/n] ",

@@ -125,6 +125,12 @@ export interface Probe {
   where(command: "bun" | "opum"): string | null;
   /** The package's folder is there, whole or not. */
   present(root: string, name: string): boolean;
+  /**
+   * Where the manager's global commands lie, as the installer finds it (Bun is
+   * asked); null when it can't be told. The real probe knows; a stand-in that
+   * leaves it out gets the usual place by the shape of the root.
+   */
+  commandFolder?(manager: UsableManager, root: string): string | null;
   /** The folder is a link, as `npm link` makes it. */
   linked?(folder: string): boolean;
   /**

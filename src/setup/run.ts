@@ -31,8 +31,10 @@ import type {
   AgentId,
   Facts,
   OtherTool,
+  PickItem,
   Plan,
   ProductId,
+  Questions,
   SetupDeps,
   SetupIo,
   SetupOptions,
@@ -62,6 +64,8 @@ interface Marketplaces {
   readonly elsewhere: Set<AgentId>;
   /** The list of marketplaces couldn't be read, and something was chosen for the agent. */
   readonly unread: Set<AgentId>;
+  /** The agent is too old for the marketplace: what to say instead of `marketplacesUnread`. */
+  readonly tooOld: Map<AgentId, string>;
   /** Something chosen for the agent isn't there and has no line under `Not installed`. */
   readonly unmet: Set<AgentId>;
 }
@@ -102,6 +106,8 @@ interface Selection {
   bunless: boolean;
   /** Lines under `Not installed`. */
   readonly missing: string[];
+  /** Whether a question was put to the person while the choices were made. */
+  asked: boolean;
 }
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
@@ -189,8 +195,18 @@ async function checkAndInstall(
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
 
-  if (!options.dryRun) say(header(facts, options.agents?.length !== 0));
-  const chosen = await choose(options, ask, facts, agents, list, deps, say);
+  const questions = ask ? deps.openQuestions() : null;
+  if (!options.dryRun) {
+    say(header(facts, options.agents?.length !== 0));
+    // Rule 1 (OCORE-95): right after the header, the line that says what setup
+    // will change in the agents that were neither chosen nor left out.
+    const changed = changeableAgents(facts, agents, options);
+    if (changed.length > 0) {
+      say(texts.agentsLine(changed, agents));
+      say("\n");
+    }
+  }
+  const chosen = await choose(options, facts, agents, list, deps, say, questions);
   if (chosen === null) return stoppedEarly();
 
   // After one unread answer no further product is planned, once its message has been said.
@@ -201,7 +217,7 @@ async function checkAndInstall(
     told = !planned.ok && lookups.dead();
     return planned;
   };
-  const plan = makePlan(facts, { ...chosen, agents }, find);
+  let plan = makePlan(facts, { ...chosen, agents }, find);
   if (plan.outOfStep.length > 0) {
     const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
     io.stderr.write(texts.wrap(outOfStep(members, plan.outOfStep.map(({ version }) => version))));
@@ -219,6 +235,41 @@ async function checkAndInstall(
       if (state?.marketplace === "elsewhere") say(texts.pointsElsewhere(id, unmet));
     }
     return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+  }
+
+  // OCORE-95: before the first change, the Bun `--force` repairs are said, and one
+  // Continue question asks, when no earlier question covered what the plan changes.
+  const forcedSteps = plan.steps.filter(
+    (step): step is Extract<Step, { kind: "product" }> => step.kind === "product" && step.args.includes("--force"),
+  );
+  if (forcedSteps.length > 0) say(texts.BUN_FORCE);
+  if (questions !== null) {
+    // The repair with Bun is asked about also when questions were asked before;
+    // everything else is asked about only when nothing was.
+    if (forcedSteps.length > 0 || (!chosen.asked && planChanges(facts, plan))) {
+      const answer = await questions.confirm(texts.CONTINUE);
+      // Ctrl-C right after the answer is close()'s to report; either way nothing starts.
+      const late = questions.close() === "stopped";
+      if (answer === null || late) return stoppedEarly();
+      if (!answer) {
+        if (forcedSteps.length > 0) {
+          // The repairs with Bun are left out; everything else goes on.
+          for (const step of forcedSteps)
+            chosen.missing.push(
+              texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[step.id]}`, texts.bunRepairLeftOut, `bun ${step.args.join(" ")}`),
+            );
+          const dropped = new Set<Step>(forcedSteps);
+          plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
+          if (plan.steps.length === 0) {
+            say(texts.NOTHING_CHANGED);
+            return exitCodes.success;
+          }
+        } else {
+          say(texts.NOTHING_CHANGED);
+          return exitCodes.success;
+        }
+      }
+    }
   }
 
   const installed = await installProducts(facts, plan, chosen, deps, io, ask, stopped);
@@ -369,6 +420,48 @@ function wantedPlugins(chosen: Selection, agent: AgentId, without: ReadonlySet<s
   ];
 }
 
+/** Rule 1 (OCORE-95): is the product there, or may it still be chosen? */
+function thereOrChosen(options: SetupOptions, facts: Facts, id: ProductId): boolean {
+  const state = facts.products.find((product) => product.id === id);
+  if (state === undefined) return false;
+  if (state.kind !== "missing" && state.kind !== "broken") return true;
+  return options.products === null || options.products.includes(id);
+}
+
+/**
+ * Rule 1 (OCORE-95): the agents setup will change something in, without being
+ * asked. An agent whose marketplace can't be read or points elsewhere is not
+ * among them: setup changes nothing there.
+ */
+function changeableAgents(facts: Facts, agents: readonly AgentId[], options: SetupOptions): readonly AgentId[] {
+  if (options.agents !== null || agents.length === 0) return [];
+  const wanted = new Set(PRODUCT_ORDER.filter((id) => thereOrChosen(options, facts, id)).flatMap((id) => PRODUCT_PLUGINS[id] ?? []));
+  return agents.filter((id) => {
+    const state = facts.states[id] ?? null;
+    if (state?.marketplace === "elsewhere" || state?.marketplace === "unreadable") return false;
+    // The marketplace isn't added yet, or a plugin of a wanted product is missing.
+    if (state?.marketplace !== "added") return true;
+    return [...wanted].some((name) => !state.plugins.includes(name));
+  });
+}
+
+/** Rule 2 (OCORE-95): what the one Continue question is asked for. */
+function planChanges(facts: Facts, plan: Plan): boolean {
+  return plan.steps.some((step) => {
+    if (step.kind === "agent") {
+      if (step.action.kind === "plugin") return true;
+      // A marketplace that is there would only be refreshed, and today's run
+      // refreshes it only when a plugin of the agent is to be installed.
+      if (facts.states[step.agent]?.marketplace === "added")
+        return plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin");
+      return true;
+    }
+    if (step.kind === "product")
+      return facts.products.some((state) => state.id === step.id && state.kind === "broken");
+    return false;
+  });
+}
+
 /** The agents side by side; within one, one step after another. */
 async function installPlugins(
   facts: Facts,
@@ -382,7 +475,7 @@ async function installPlugins(
   signalled: () => Promise<boolean>,
 ): Promise<{ readonly stopped: Halt | null; readonly outcomes: ReadonlyMap<AgentId, readonly string[]>; readonly marketplaces: Marketplaces }> {
   const outcomes = new Map<AgentId, string[]>();
-  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), unmet: new Set() };
+  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), tooOld: new Map(), unmet: new Set() };
   let stopped: Halt | null = null;
   let asked = list === null ? undefined : Promise.resolve<SkillList>(list);
   /** Why an agent failed, when it is older than the marketplace asks for. The list is read now if it wasn't. */
@@ -475,7 +568,17 @@ async function installPlugins(
     if (state.marketplace === "elsewhere") {
       marketplaces.elsewhere.add(id);
       for (const name of absent) chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere));
-    } else if (absent.length > 0) marketplaces.unread.add(id);
+    } else if (absent.length > 0) {
+      // OCORE-95: an agent too old for the marketplace is named by its version.
+      const old = await tooOld(id, facts.agents.find((found) => found.id === id)?.version ?? null);
+      // `tooOld` can read the list of skills: a stop in that time is not lost.
+      if (await signalled()) {
+        stopped ??= { underWay: null };
+        break;
+      }
+      marketplaces.unread.add(id);
+      if (old !== null) marketplaces.tooOld.set(id, old);
+    }
     if (absent.length > 0) marketplaces.unmet.add(id);
   }
   return { stopped, outcomes, marketplaces };
@@ -505,18 +608,35 @@ function header(facts: Facts, looked: boolean): string {
   );
 }
 
-/** The products and skills, from the options or the answers. Null when stopped. */
+/**
+ * The products and skills, from the options or the answers. Null when stopped.
+ * `questions` was opened by the caller, which asks the Continue question later;
+ * the wrapper here also records that a question was put to the person.
+ */
 async function choose(
   options: SetupOptions,
-  ask: boolean,
   facts: Facts,
   agents: readonly AgentId[],
   list: List | null,
   deps: SetupDeps,
   say: (text: string) => void,
+  questions: Questions | null,
 ): Promise<Selection | null> {
-  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [] };
-  const questions = ask ? deps.openQuestions() : null;
+  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [], asked: false };
+  const ask =
+    questions === null
+      ? null
+      : {
+          confirm: async (question: string): Promise<boolean | null> => {
+            chosen.asked = true;
+            return questions.confirm(question);
+          },
+          pick: async (listText: string, items: readonly PickItem[]): Promise<readonly string[] | null> => {
+            chosen.asked = true;
+            return questions.pick(listText, items);
+          },
+          close: () => questions.close(),
+        };
   /** A stop can come after the last answer and before close(). */
   let late = false;
   try {
@@ -526,8 +646,8 @@ async function choose(
       // `--dry-run` lists what is there under "Already right".
       if (!options.dryRun) say(productLine(state));
       let wanted = true;
-      if (state.kind === "missing" && options.products === null && questions !== null) {
-        const answer = await questions.confirm(texts.PRODUCT_QUESTIONS[id]);
+      if (state.kind === "missing" && options.products === null && ask !== null) {
+        const answer = await ask.confirm(texts.PRODUCT_QUESTIONS[id]);
         if (answer === null) return null;
         wanted = answer;
       }
@@ -539,8 +659,8 @@ async function choose(
     if (chosen.products.includes("tracker") && wantsTracker && !bunSuffices(facts.bunVersion)) {
       // Setup installs Bun only with a manager it can use.
       const noNpm = facts.manager.usable && facts.manager.name === "bun" && !deps.probe.onPath("npm");
-      const asked = facts.manager.usable && !noNpm ? questions : null;
-      const answer = asked === null ? false : await asked.confirm(texts.bunQuestion(facts.bunVersion));
+      const bunAsked = facts.manager.usable && !noNpm ? ask : null;
+      const answer = bunAsked === null ? false : await bunAsked.confirm(texts.bunQuestion(facts.bunVersion));
       if (answer === null) return null;
       chosen.installBun = answer;
       if (!answer) {
@@ -553,7 +673,7 @@ async function choose(
           say(texts.BUN_WITHOUT_NPM);
         } else if (options.products !== null)
           chosen.missing.push(texts.notInstalled("Opum Tracker", texts.needsBun, `${texts.npmCommand(platform)} ${texts.BUN_INSTALL_ARGS.join(" ")}\n    opum add tracker`));
-        else say(asked === null ? texts.bunLeftOut(platform) : texts.bunRefused(platform));
+        else say(bunAsked === null ? texts.bunLeftOut(platform) : texts.bunRefused(platform));
       }
     }
 
@@ -571,17 +691,17 @@ async function choose(
         for (const name of names) chosen.missing.push(texts.notInstalled(name, texts.skillsUnread, `opum setup --skills ${name}`));
       }
       if (list !== null && list.kind !== "read") say(unreadable(list, facts));
-    } else if (questions !== null && list !== null) {
+    } else if (ask !== null && list !== null) {
       if (list.kind !== "read") say(unreadable(list, facts));
       else {
-        const picked = await pickSkills(list, facts, agents, questions, say);
+        const picked = await pickSkills(list, facts, agents, ask, say);
         if (picked === null) return null;
         chosen.skills.push(...picked);
       }
     }
   } finally {
     // While the terminal is read, Ctrl-C is not a signal.
-    late = questions?.close() === "stopped";
+    late = ask?.close() === "stopped";
   }
   return late ? null : chosen;
 }
@@ -628,11 +748,14 @@ async function pickSkills(
 function dryRun(facts: Facts, plan: Plan, deps: SetupDeps): string {
   const manager = facts.manager.usable && facts.manager.name === "bun" ? "bun" : texts.npmCommand(facts.system.platform);
   const npm = texts.npmCommand(facts.system.platform);
-  const commands = plan.steps.map((step) =>
-    step.kind === "agent"
-      ? deps.agents.command(step.agent, step.action)
-      : `${step.kind === "bun" ? npm : manager} ${step.args.join(" ")}`,
-  );
+  const commands = plan.steps.map((step) => {
+    const command =
+      step.kind === "agent"
+        ? deps.agents.command(step.agent, step.action)
+        : `${step.kind === "bun" ? npm : manager} ${step.args.join(" ")}`;
+    // Rule 3 (OCORE-95): under a Bun `--force` step the sentence stands there.
+    return step.kind === "product" && step.args.includes("--force") ? `${command}\n${texts.bunForceUnderStep()}` : command;
+  });
   const right = plan.right.map((state) =>
     state.kind === "elsewhere" ? `Opum ${texts.PRODUCT_NAMES[state.id]} at ${state.path}` : `Opum ${texts.PRODUCT_NAMES[state.id]}${"version" in state ? ` ${state.version}` : ""}`,
   );
@@ -720,7 +843,7 @@ function lastScreen(
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
   for (const id of agents) {
-    if (marketplaces.unread.has(id)) text += texts.marketplacesUnread(id);
+    if (marketplaces.unread.has(id)) text += marketplaces.tooOld.get(id) ?? texts.marketplacesUnread(id);
     if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id, marketplaces.unmet.has(id));
     if (marketplaces.stale.has(id)) text += texts.refreshFailed(id, outcomes.get(id) ?? []);
     if (marketplaces.updated.has(id)) text += texts.alsoUpdated(id);

@@ -148,6 +148,22 @@ const fact = (label: string, value: string): string => `${label.padEnd(10)}${val
 export const checked = (os: string, arch: string, node: string, manager: string, managerVersion: string, git: string): string =>
   fact("Checked", `${os} ${arch}, Node ${node}, ${manager}${managerVersion === "" ? "" : ` ${managerVersion}`}, Git ${git}`);
 
+/**
+ * Rule 1 (OCORE-95): said right after the header, when setup will change
+ * something in an agent that was neither chosen nor left out. `changes` are the
+ * agents something can change in; `found` are all the agents that were found,
+ * for the `--agents <other>` of the one-of-two form.
+ */
+export function agentsLine(changes: readonly AgentId[], found: readonly AgentId[]): string {
+  const [first, second] = changes;
+  if (second !== undefined)
+    return `Setup also adds the plugins to ${AGENT_NAMES[first as AgentId]} and ${AGENT_NAMES[second]}. To choose, stop here and run opum setup --agents ${first} (or ${second}), or opum setup --no-agents.\n`;
+  const one = first as AgentId;
+  const other = found.find((id) => id !== one);
+  const leave = other === undefined ? "opum setup --no-agents" : `opum setup --agents ${other}`;
+  return `Setup also adds the plugins to ${AGENT_NAMES[one]}. To leave it out, stop here and run ${leave}.\n`;
+}
+
 export function found(agents: readonly { readonly id: AgentId; readonly version: string | null }[]): string {
   if (agents.length === 0) return fact("Found", "no coding agent (looked for the commands claude and codex)");
   const named = agents.map(({ id, version }) => (version === null ? AGENT_NAMES[id] : `${AGENT_NAMES[id]} ${version}`));
@@ -168,6 +184,11 @@ export const bunQuestion = (have: string | null): string =>
     : `Tracker needs Bun ${BUN_MINIMUM} or newer. You have ${have}. Install a newer Bun from npm now? [Y/n] `;
 
 export const ANSWER_Y_OR_N = "Please answer y or n.\n";
+
+/** Rule 2 (OCORE-95): asked once, right before the first change no one asked for. */
+export const CONTINUE = "Continue? [Y/n] ";
+/** The answer "No" there: nothing at all was changed. */
+export const NOTHING_CHANGED = "\nNothing was changed.\n";
 
 export const alreadyInstalled = (id: ProductId, version: string): string =>
   `Opum ${PRODUCT_NAMES[id]} ${version} is already installed.\n`;
@@ -313,6 +334,15 @@ export const olderBunFirst = (installed: string, found: string, path: string): s
 /** A person said no to Bun. */
 export const bunRefused = (platform: NodeJS.Platform): string =>
   lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform, "opum add tracker"));
+
+/**
+ * Rule 3 (OCORE-95): said before a repair that runs Bun with `--force`, which
+ * installs every global Bun package of the person anew.
+ */
+export const BUN_FORCE =
+  "Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost.\n";
+/** Why a product the person left the Bun repair out for is named at the end. */
+export const bunRepairLeftOut = "you said no to the repair with Bun";
 /** `--yes` adds no other runtime. */
 export const bunLeftOut = (platform: NodeJS.Platform, add = "opum add tracker"): string =>
   lines("Tracker was left out, because it needs Bun.", ...bunCommands(platform, add));
@@ -449,6 +479,10 @@ export function dryRun(commands: readonly string[], right: readonly string[]): s
   const kept = right.length === 0 ? [] : ["Already right:", ...right.map((item) => `  ${item}`)];
   return lines(...run, ...kept);
 }
+
+/** Rule 3 (OCORE-95): under the Bun `--force` step of `--dry-run`, the sentence stands there. */
+export const bunForceUnderStep = (): string =>
+  `  ${fold(BUN_FORCE.trimEnd(), WIDTH - 2).join("\n  ")}`;
 
 // ---- 2.10 and 2.11, options -------------------------------------------------
 
