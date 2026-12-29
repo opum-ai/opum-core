@@ -1,0 +1,25 @@
+name: ctrl-c in install.ps1 (measurement only, never merges)
+
+on:
+  push:
+    branches: [trial/OCORE-84-ctrl-c]
+
+permissions:
+  contents: read
+
+jobs:
+  press:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+      - name: one Ctrl-C during a stalled update
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP\pty" node-pty
+          node trial/win/ctrlc.mjs
