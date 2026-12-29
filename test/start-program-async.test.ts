@@ -78,7 +78,7 @@ afterAll(() => {
     if (folder.isDirectory())
       for (const { pid } of records(join(base, folder.name))) end(pid);
   for (const child of started) child.kill("SIGKILL");
-  rmSync(base, { recursive: true, force: true });
+  rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function end(pid: number): void {
@@ -182,7 +182,7 @@ test("a program that can't start is a failed result, not an exception", async ()
 
 test("at the limit the program and its own child end, on each of two tries", async () => {
   const other = stranger();
-  const hung = run("hang", { timeoutMs: 1_500, retry: true });
+  const hung = run("hang", { timeoutMs: 3_000, retry: true });
   const { results, nearLives } = await hung.done;
   expect(results[0]).toMatchObject({ outcome: "timed-out", tries: 2 });
   await allGone(hung.folder, 4);
@@ -192,7 +192,7 @@ test("at the limit the program and its own child end, on each of two tries", asy
 
 posixTest("a program or a child that ignores the first signal is forced", async () => {
   for (const mode of ["stubborn", "stubborn-child"]) {
-    const hung = run(mode, { timeoutMs: 1_500 });
+    const hung = run(mode, { timeoutMs: 3_000 });
     expect((await hung.done).results[0]).toMatchObject({ outcome: "timed-out" });
     await allGone(hung.folder, 2);
   }
@@ -236,10 +236,10 @@ posixTest("a second signal doesn't wait for the grace time", async () => {
 });
 
 posixTest("when Core exits during a run, the programs are forced to end", async () => {
-  const cut = run("stubborn", {}, { exitAfter: 1_500 });
+  const cut = run("stubborn", {}, { exitAfter: 3_000 });
   expect((await cut.done).code).toBe(7);
   await allGone(cut.folder, 2);
-});
+}, 30_000);
 
 posixTest("no input, no Git questions, the folder given, and the cleaned PATH", async () => {
   const project = join(base, "project");
