@@ -40,7 +40,7 @@ const made: string[] = [];
 afterAll(() => {
   for (const pid of groups) endGroup(pid);
   for (const dir of made) {
-    Bun.spawnSync(["/bin/chmod", "-R", "u+w", dir]);
+    Bun.spawnSync(["/bin/chmod", "-R", "u+rwx", dir]);
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -1032,7 +1032,7 @@ esac`,
 
   // `docker run --user 1234` gives HOME=/.
   describe.each(Object.entries(SHELLS))("in %s", (_name, shell) => {
-    test.each([["/", "/"], ["empty", ""], ["unset", undefined]])("HOME %s installs", async (_label, home) => {
+    test.each([["/", "/"], ["//", "//"], ["empty", ""], ["unset", undefined]])("HOME %s installs", async (_label, home) => {
       const m = machine();
       if (home === undefined) delete (m.env as Record<string, string | undefined>).HOME;
       else m.env.HOME = home;
@@ -1076,6 +1076,17 @@ esac`,
     expect(run.err).toContain("The folder you are in no longer exists.\nRun the command again from another folder, for example your home folder.\n\nNothing was changed.\n");
     expect(run.code).toBe(1);
     expect(installs(m)).toEqual([]);
+  });
+
+  // As after `sudo -u` from inside another person's folder: it is there, and can't be looked at.
+  test.skipIf(process.getuid?.() === 0).each(Object.entries(SHELLS))("in %s, a start folder below one that can't be searched installs", async (_name, shell) => {
+    const m = machine({ cwd: "home/locked/sub", setup: (fx) => mkdirSync(join(fx, "home/locked/sub"), { recursive: true }) });
+    await preflight(m, shell);
+    const run = await spawn(m, ["/bin/sh", "-c", `/bin/chmod 600 .. && exec ${shell.join(" ")} -s -- --yes`], m.text);
+    chmodSync(join(m.fx, "home/locked"), 0o755);
+    expect(run.err).not.toContain("no longer exists");
+    expect(run.code, run.err).toBe(0);
+    expect(installs(m)).toHaveLength(1);
   });
 
   test.each(Object.entries(SHELLS))("in %s, a start folder deleted during the run doesn't hold it", async (_name, shell) => {
