@@ -33,6 +33,8 @@ if ($psZip) {
 Get-ChildItem Env: | Where-Object { $_.Name -like 'npm_config_*' } | ForEach-Object { "ignoring $($_.Name)=$($_.Value)"; Remove-Item "Env:$($_.Name)" }
 $env:Path = "$node;$env:Path"
 $npm = Join-Path $node 'npm.cmd'
+# The zip of Node keeps global packages beside node.exe. Set the usual Windows folder, in this user's .npmrc only.
+& $npm config set prefix (Join-Path $env:APPDATA 'npm')
 $folder = "$(& $npm prefix -g)".Trim()
 "npm=$npm version=$(& $npm --version) global=$folder"
 if ($folder -ne (Join-Path $env:APPDATA 'npm')) { throw "npm's global folder is not this user's AppData\Roaming\npm" }

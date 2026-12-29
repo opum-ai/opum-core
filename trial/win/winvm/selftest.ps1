@@ -20,35 +20,34 @@ rl.question("NQ_A [Y/n] ", (a) => rl.question("NQ_B: ", (b) => { console.log("GO
 '@)
 $slow = Join-Path $Trial 'slow.cjs'
 [IO.File]::WriteAllText($slow, 'process.on("SIGINT", () => { console.log("Stopped during work."); process.exit(130); }); console.log("WORKING"); setTimeout(() => {}, 60000);')
-$n = Join-Path $node 'node.exe'
 try {
   foreach ($shell in @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", $Pwsh)) {
     $s = if ($shell -like '*pwsh*') { 'ps7' } else { 'ps51' }
     try {
       Open-Window $shell "$Set-$s-keys"
+      Set-TestPath '$env:USERPROFILE\node22;$env:APPDATA\npm'
       Send-Line 'Write-Host "REDIR=$([Console]::IsInputRedirected)/$([Console]::IsOutputRedirected) EDITION=$($PSVersionTable.PSVersion.Major)"'
       [void](Wait-Screen 'REDIR=False/False EDITION=\d' 30 'input and output are the window')
-      Send-Line "& '$n' '$ask'"
+      Send-Line "node '$ask'"
       if (Wait-Screen 'NQ_A \[Y/n\]' 60 'first question') { Send-Line '' }
       if (Wait-Screen 'NQ_B:' 30 'second question') { Send-Line ("test-skills Jos" + [char]0xE9) }
       [void](Wait-Screen ("GOT=<><test-skills Jos" + [char]0xE9 + ">") 30 'Enter and typed text arrived, letter intact')
-      Send-Line "& '$n' '$ask'"
+      Send-Line "node '$ask'"
       if (Wait-Screen 'NQ_A \[Y/n\]' 60 'question again') { Send-CtrlC }
       [void](Wait-Screen 'Stopped by key\.' 30 'Ctrl-C at a question')
       Test-StillOpen '130'
-      Send-Line "& '$n' '$slow'"
+      Send-Line "node '$slow'"
       if (Wait-Screen 'WORKING' 60 'work began') { Send-CtrlC }
       [void](Wait-Screen 'Stopped during work\.' 30 'Ctrl-C during work')
       Test-StillOpen '130'
-      Close-Window
       # Control: this one must FAIL, or a PASS above means nothing.
-      Open-Window $shell "$Set-$s-control"
       [void](Wait-Screen 'THIS_TEXT_IS_NEVER_SHOWN' 3 'CONTROL expected to fail')
       Close-Window
       Open-Window $shell "$Set-$s-install"
+      Set-TestPath '$env:USERPROFILE\node22;$env:APPDATA\npm'
       Send-Line "irm http://127.0.0.1:$port/install.ps1 | iex"
-      [void](Wait-Screen ([regex]::Escape("Its global folder is $env:APPDATA\npm\node_modules")) 180 'install.ps1 names the global folder, letters intact')
-      [void](Wait-Screen 'PS [^\n>]*>' 180 'install.ps1 came back to the prompt')
+      [void](Wait-Screen ([regex]::Escape("Its global folder is $env:APPDATA\npm\node_modules")) 90 'install.ps1 names the global folder, letters intact')
+      [void](Wait-Screen 'PS [^\n>]*>' 90 'install.ps1 came back to the prompt')
       Send-Line 'Write-Host "END_RC=$LASTEXITCODE."'
       [void](Wait-Screen 'END_RC=-?\d+\.' 30 'window still open')
       Close-Window

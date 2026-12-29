@@ -9,9 +9,6 @@ Start-Log $out $Set
 Get-ChildItem Env: | Where-Object { $_.Name -like 'npm_config_*' } | ForEach-Object { Write-Result "IGNORED $($_.Name)=$($_.Value)"; Remove-Item "Env:$($_.Name)" }
 $node = Join-Path $env:USERPROFILE 'node22'
 $npmGlobal = Join-Path $env:APPDATA 'npm'
-# Node 22 of this user only; any Node of the machine is taken off this process's Path.
-$rest = $env:Path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'node.exe')) -and $_ -ne $npmGlobal }
-$env:Path = @($node, $npmGlobal) + $rest -join ';'
 $ps51 = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 if (-not $Pwsh) { $Pwsh = Join-Path $env:USERPROFILE 'pwsh\pwsh.exe' }
 
@@ -31,6 +28,7 @@ function Reset-User { & (Join-Path $PSScriptRoot 'reset.ps1') | ForEach-Object {
 
 function Test-Start([string]$shell, [string]$name) {
   Open-Window $shell $name
+  Set-TestPath '$env:USERPROFILE\node22;$env:APPDATA\npm'
   Send-Line $install
   [void](Wait-Screen ([regex]::Escape("Its global folder is $npmGlobal\node_modules")) 120 'names the global folder, letters intact')
   [void](Wait-Screen 'Opum setup' 240 'setup started')
