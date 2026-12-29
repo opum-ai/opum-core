@@ -246,3 +246,35 @@ const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.s
   ]);
   expect(calls.filter(([name]) => name === "git").length).toBe(1);
 });
+
+/**
+ * The real stop: the stand-in program sends Ctrl-C's signal to Core while
+ * startProgramAsync waits for it. Uses the files transpiled by the test above.
+ */
+posixTest("state and the skill reader say stopped when the real starter does", () => {
+  const node = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
+  const bin = join(base, "stopping");
+  mkdirSync(bin);
+  for (const name of ["claude", "git"]) {
+    writeFileSync(join(bin, name), `#!${node}\nprocess.kill(process.ppid, "SIGINT");\nsetInterval(() => {}, 1000);\n`);
+    chmodSync(join(bin, name), 0o755);
+  }
+  writeFileSync(join(base, "stop.js"), `
+const { createAgents } = require("./dist/setup/agents.js");
+const { createSkillReader } = require("./dist/setup/skills.js");
+const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.stringify(join(base, "home"))}, packageRoot: ${JSON.stringify(join(base, "core"))} };
+(async () => {
+  const options = { packageRoot: env.packageRoot, env };
+  const agent = { id: "claude", path: ${JSON.stringify(join(bin, "claude"))}, version: null };
+  const state = await createAgents(options).state(agent);
+  console.log(JSON.stringify({ state, skills: await createSkillReader(options)() }));
+})();
+`);
+  const run = spawnSync(node, [join(base, "stop.js")], {
+    encoding: "utf8",
+    timeout: 30_000,
+    env: { PATH: [bin, dirname(node)].join(delimiter), HOME: join(base, "home"), TMPDIR: base },
+  });
+  expect(run.stderr).toBe("");
+  expect(JSON.parse(run.stdout)).toEqual({ state: { kind: "stopped" }, skills: { kind: "stopped" } });
+});
