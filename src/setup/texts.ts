@@ -326,6 +326,15 @@ export function earlierCommands(found: readonly EarlierCommand[], platform: Node
   );
 }
 
+/** Said at the end when PATH finds another opum before this one. */
+export const otherOpumFirst = (core: string, path: string, folder: string): string =>
+  lines(
+    `Opum Core ${core} is installed, but this computer still finds another opum first:`,
+    `  ${path}`,
+    "Remove the old one or move its folder behind this one in PATH:",
+    `  ${folder}`,
+  );
+
 export const notOnPath = (folder: string, platform: NodeJS.Platform): string =>
   platform === "win32"
     ? `Add this folder to Path in the Windows settings: ${folder}\n`
@@ -365,6 +374,9 @@ export const notInstalled = (what: string, why: string, command?: string): strin
     : why.includes("\n")
       ? lines(`  ${what}: ${why}`, "  Then try again:", `    ${command}`)
       : lines(`  ${what}: ${why}. To try again:`, `    ${command}`);
+
+export const mayNotStart = (name: string, repair: string): string =>
+  lines(`  ${name}: may not start now. To repair it, run:`, `    ${repair}`);
 
 export const pluginIn = (plugin: string, agent: AgentId): string => `${plugin} in ${AGENT_NAMES[agent]}`;
 

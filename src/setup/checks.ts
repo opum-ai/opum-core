@@ -2,10 +2,12 @@
  * What setup looks at before it changes anything (plan 2.2 and 2.4): the checks
  * that stop it, and the facts the rest works from. Nothing here writes.
  */
-import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { packageVersion } from "../cli.js";
+import { answeringVersion, bunSuffices, commandFolder } from "../installer/commands-answer.js";
+export { bunSuffices };
 import { isBelowInstallFloor, isExactVersion, isNewerVersion, managerRefusalText, type InstallerDeps } from "../installer/install.js";
 import { runExecutable, type ManagerEnv, type UsableManager } from "../installer/package-manager.js";
 import { findExecutable } from "../launcher/presence.js";
@@ -52,10 +54,14 @@ function nodeHelp(probe: Probe, platform: NodeJS.Platform): texts.Help {
   return { page: texts.DOWNLOAD_NODE };
 }
 
-/** Where the manager's global commands lie, from its global package folder. */
-export function commandFolder(manager: UsableManager, root: string, platform: NodeJS.Platform): string {
-  if (manager === "bun") return join(dirname(dirname(dirname(root))), "bin");
-  return platform === "win32" ? dirname(root) : join(dirname(dirname(root)), "bin");
+/**
+ * An `opum` that PATH finds first and that isn't this Core. Judged by the version
+ * it answers, so no link, shim or second copy of this version raises it.
+ */
+export function otherOpum(probe: Probe, folder: string): { readonly path: string; readonly folder: string } | null {
+  if (!probe.onPath("opum")) return null;
+  const path = probe.where("opum");
+  return path === null || probe.version("opum") === /\d+\.\d+\.\d+/.exec(probe.coreVersion())?.[0] ? null : { path, folder };
 }
 
 export async function runChecks(deps: CheckDeps, look: { readonly agents: boolean } = { agents: true }): Promise<CheckResult> {
@@ -93,8 +99,11 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     const version = usable === null ? null : installer.installedVersion(usable, packageName(id));
     // Looking at files only: a manifest alone, as a stopped install can leave it, is not installed.
     const name = packageName(id);
-    if (usable !== null && root !== null && (version !== null || probe.present(root, name)) && probe.wholeVersion(usable, root, name) === null)
-      return { id, kind: "broken" };
+    if (usable !== null && root !== null && (version !== null || probe.present(root, name)) && probe.wholeVersion(usable, root, name) === null) {
+      // A developer's `npm link` is left alone, never replaced.
+      const folder = join(root, ...name.split("/"));
+      return probe.linked?.(folder) ? { id, kind: "elsewhere", path: folder } : { id, kind: "broken" };
+    }
     if (usable !== null && version !== null) {
       const latest = lookup(packageName(id), version);
       return latest === null ? { id, kind: "installed", version } : { id, kind: "outdated", version, latest };
@@ -136,13 +145,9 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
       states,
       earlier,
       pathFolder: usable === null || root === null || probe.onPath("opum") ? null : commandFolder(usable, root, platform),
+      otherOpum: usable === null || root === null ? null : otherOpum(probe, commandFolder(usable, root, platform)),
     },
   };
-}
-
-/** Is this Bun new enough for Tracker? */
-export function bunSuffices(version: string | null): boolean {
-  return version !== null && !isNewerVersion(texts.BUN_MINIMUM, version);
 }
 
 function osRelease(): readonly string[] {
@@ -195,29 +200,21 @@ export function realProbe(env: ManagerEnv): Probe {
       }
     },
     wholeVersion: (manager, root, name) => {
+      const version = answeringVersion(manager, root, name, env);
+      if (version === null) return null;
       try {
         const folder = join(root, ...name.split("/"));
         const manifest = JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as {
-          version?: unknown;
           bin?: Record<string, string>;
           optionalDependencies?: Record<string, string>;
         };
-        const commands = Object.entries(manifest.bin ?? {});
-        const bin = commandFolder(manager, root, process.platform);
-        // Windows: npm writes `name.cmd` shims, Bun `name.exe`.
-        // A bin folder moved by Bun's own settings can't be judged.
-        const linked = (command: string): boolean => (manager === "bun" && (!existsSync(bin) || findExecutable(command, env) !== null)) ||
-          (process.platform === "win32" ? [".cmd", ".exe"] : [""]).some((ext) => existsSync(join(bin, command + ext)));
         // The program itself comes in a package of its own for each platform.
         const platform = `${name}-${process.platform}-${process.arch}`;
-        const native = (): boolean => {
-          if (manifest.optionalDependencies?.[platform] === undefined) return true;
-          const at = [join(folder, "node_modules"), root].map((base) => join(base, ...platform.split("/"))).find((dir) => existsSync(join(dir, "package.json")));
-          const suffix = process.platform === "win32" ? ".exe" : "";
-          return at !== undefined && commands.every(([command]) => existsSync(join(at, "bin", command + suffix)));
-        };
-        const whole = commands.length > 0 && commands.every(([command, entry]) => existsSync(join(folder, entry)) && linked(command)) && native();
-        return whole && typeof manifest.version === "string" ? manifest.version : null;
+        if (manifest.optionalDependencies?.[platform] === undefined) return version;
+        const at = [join(folder, "node_modules"), root].map((base) => join(base, ...platform.split("/"))).find((dir) => existsSync(join(dir, "package.json")));
+        const suffix = process.platform === "win32" ? ".exe" : "";
+        const commands = Object.keys(manifest.bin ?? {});
+        return at !== undefined && commands.every((command) => existsSync(join(at, "bin", command + suffix))) ? version : null;
       } catch {
         return null;
       }
@@ -230,6 +227,13 @@ export function realProbe(env: ManagerEnv): Probe {
         return false;
       }
       return allowedFolders({ ...env, path: folder }).length === 0;
+    },
+    linked: (folder) => {
+      try {
+        return lstatSync(folder).isSymbolicLink();
+      } catch {
+        return false;
+      }
     },
     coreVersion: () => packageVersion(),
     where: (command) => findExecutable(command, env),

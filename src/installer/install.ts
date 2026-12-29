@@ -12,16 +12,18 @@
  * from table-validated ids (`@opum-ai/<id>`), a registry- or install-derived
  * version string, and the fixed `--ignore-scripts` flag — never free user text.
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
+import { answeringVersion } from "./commands-answer.js";
 import {
   detectModulePresence,
   findExecutable,
   findModuleCommand,
   listOpumCommandsOnPath,
+  planLaunch,
   RUN_ELSEWHERE,
   type DetectedCommand,
   type ResolvedCommand,
@@ -40,7 +42,9 @@ import {
   type PackageManager,
   type UsableManager,
 } from "./package-manager.js";
+import { startProgramAsync, type AsyncStartResult, type NeverForce } from "../launcher/start-program.js";
 import { printable } from "../setup/questions.js";
+import { waitingFor } from "../setup/texts.js";
 
 /**
  * The ruled defaults (DEC-330 (a2), opum-ai/opum-doc#2272): Q3 pair-locked add,
@@ -578,16 +582,114 @@ export function updateAll(
   deps: InstallerDeps,
   modules: readonly KnownModule[] = KNOWN_MODULES,
 ): number {
+  const begun = beginUpdate(io, deps, modules);
+  if (typeof begun === "number") return begun;
+  const { manager, plan, finish } = begun;
+  for (const [index, pair] of plan.entries()) {
+    const result = deps.run(manager, pairArgs(manager, pair));
+    const code = report(result, io);
+    if (code !== 0) return finish(failedPair(io, manager, plan, index, result.stderr !== "", code));
+  }
+  return finish(0);
+}
+
+interface PlannedPair {
+  readonly members: readonly KnownModule[];
+  readonly target: string;
+}
+
+interface Update {
+  readonly manager: UsableManager;
+  readonly plan: readonly PlannedPair[];
+  /** After the installs: names a newer Core, and gives the exit code back. */
+  readonly finish: (code: number) => number;
+}
+
+/** Everything of `opum update` before its installs: the exit code, or what to install. */
+function beginUpdate(io: InstallerIo, deps: InstallerDeps, modules: readonly KnownModule[]): number | Update {
   const detection = deps.detect();
   if (!detection.ok) {
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
   const lookups = limitedLookups(deps);
-  const code = updatePairs(detection.manager, io, lookups.deps, modules);
-  // A registry that did not answer for a product is not asked about Core too.
-  if (!lookups.unread()) noteNewerCore(detection.manager, io, lookups.deps);
-  return code;
+  const manager = detection.manager;
+  const finish = (code: number): number => {
+    // A registry that did not answer for a product is not asked about Core too.
+    if (!lookups.unread()) noteNewerCore(manager, io, lookups.deps);
+    return code;
+  };
+  const plan = planPairs(manager, io, lookups.deps, modules);
+  return typeof plan === "number" ? finish(plan) : { manager, plan, finish };
+}
+
+/** What `opum update` needs beyond {@link InstallerDeps} to wait for npm after Ctrl-C. */
+export interface WaitingDeps {
+  /** Everything that blocks happens here; the returned start is never ended by force on its own. */
+  prepare(manager: UsableManager, args: readonly string[], watch: NeverForce): () => Promise<AsyncStartResult>;
+  /** The installed package is there: each of its commands answers `--version` with a version. */
+  answers(manager: UsableManager, packageName: string): boolean;
+}
+
+/**
+ * `updateAll` for the `opum` command (OCORE-92): the first Ctrl-C during an
+ * install waits for the manager to finish, the second ends it, and both end
+ * with 130. Nothing new starts after the first.
+ */
+export async function updateAllWaiting(
+  io: InstallerIo,
+  deps: InstallerDeps & WaitingDeps,
+  modules: readonly KnownModule[] = KNOWN_MODULES,
+): Promise<number> {
+  const begun = beginUpdate(io, deps, modules);
+  if (typeof begun === "number") return begun;
+  const { manager, plan, finish } = begun;
+  const platform = deps.platform ?? process.platform;
+  // Planned before anything runs: asking npm where it is blocks.
+  const starts = plan.map((pair) =>
+    deps.prepare(manager, pairArgs(manager, pair), {
+      onFirstPress: () => io.stdout.write(`\n${waitingFor(manager, platform)}`),
+    }),
+  );
+  for (const [index, start] of starts.entries()) {
+    const result = await start();
+    const pair = plan[index]!;
+    if (result.outcome === "stopped") {
+      io.stderr.write("Stopped.\n" + repairs(manager, platform, pair, deps) + GO_ON);
+      return INTERRUPTED;
+    }
+    const code = report({ status: result.status, stdout: result.stdout, stderr: result.stderr + (result.error === undefined ? "" : `${result.error}\n`) }, io);
+    if (code !== 0) {
+      const failed = failedPair(io, manager, plan, index, result.stderr !== "", code);
+      // A failed install can still have taken the old commands away.
+      io.stderr.write(repairs(manager, platform, pair, deps));
+      return finish(failed);
+    }
+    // npm and Bun can say they worked and leave a command that doesn't start.
+    const broken = repairs(manager, platform, pair, deps);
+    if (broken !== "") {
+      io.stderr.write(notTried(plan.slice(index + 1)) + broken + GO_ON);
+      return finish(1);
+    }
+  }
+  return finish(0);
+}
+
+const GO_ON = "To go on, run: opum update\n";
+
+const INTERRUPTED = 130;
+
+/** Each product of the pair that doesn't answer, with the command that repairs it (after setup's `stoppedBroken`). */
+function repairs(manager: UsableManager, platform: NodeJS.Platform, pair: PlannedPair, deps: WaitingDeps): string {
+  const npm = platform === "win32" ? "npm.cmd" : "npm";
+  const args = installArgs(manager, specsOf(pair));
+  // Bun restores a lost file of an installed version only when forced.
+  if (manager === "bun") args.splice(2, 0, "--force");
+  const command = `${manager === "bun" ? "bun" : npm} ${args.join(" ")}`;
+  return pair.members
+    .filter((module) => !deps.answers(manager, module.packageName))
+    .map((module) => `${productName(module)} may not start now. To repair it, run:\n  ${command}\n`)
+    .join("");
 }
 
 const CORE_PACKAGE = "@opum-ai/core";
@@ -725,12 +827,12 @@ export function isNewerVersion(a: string, b: string): boolean {
   return mine.length > theirs.length;
 }
 
-function updatePairs(
+function planPairs(
   manager: UsableManager,
   io: InstallerIo,
   deps: InstallerDeps,
   modules: readonly KnownModule[],
-): number {
+): number | PlannedPair[] {
   const installed = modules.filter(
     (module) => deps.installedVersion(manager, module.packageName) !== null,
   );
@@ -766,21 +868,27 @@ function updatePairs(
     plan.push({ members, target: resolved.target });
   }
 
-  // No limit of ours and no forced end: npm stopped in the middle leaves the
-  // products broken, and npm giving up by itself keeps the old version.
-  const limits = manager === "npm" ? NPM_INSTALL_LIMITS : [];
-  for (const [index, { members, target }] of plan.entries()) {
-    const specs = members.map((module) => `${module.packageName}@${target}`);
-    const result = deps.run(manager, [...installArgs(manager, specs), ...limits]);
-    const code = report(result, io);
-    if (code !== 0) {
-      io.stderr.write(updateFailed(members, manager, result.stderr !== ""));
-      for (const module of plan.slice(index + 1).flatMap((later) => later.members))
-        io.stderr.write(`${productName(module)} was not tried, because the update before it failed.\n`);
-      return code;
-    }
-  }
-  return 0;
+  return plan;
+}
+
+const specsOf = ({ members, target }: PlannedPair): string[] => members.map((module) => `${module.packageName}@${target}`);
+
+// No limit of ours and no forced end: npm stopped in the middle leaves the
+// products broken, and npm giving up by itself keeps the old version.
+const pairArgs = (manager: UsableManager, pair: PlannedPair): string[] => [
+  ...installArgs(manager, specsOf(pair)),
+  ...(manager === "npm" ? NPM_INSTALL_LIMITS : []),
+];
+
+const notTried = (later: readonly PlannedPair[]): string =>
+  later
+    .flatMap((pair) => pair.members)
+    .map((module) => `${productName(module)} was not tried, because the update before it failed.\n`)
+    .join("");
+
+function failedPair(io: InstallerIo, manager: UsableManager, plan: readonly PlannedPair[], index: number, said: boolean, code: number): number {
+  io.stderr.write(updateFailed(plan[index]!.members, manager, said) + notTried(plan.slice(index + 1)));
+  return code;
 }
 
 function groupByPair(modules: readonly KnownModule[]): Map<string, KnownModule[]> {
@@ -979,12 +1087,30 @@ function managerEnv(options: RealInstallerOptions): ManagerEnv {
 }
 
 /** The real installer seam: detection, shell-free invocation, filesystem reads. */
-export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps {
+export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps & WaitingDeps {
   const env = managerEnv(options);
   return {
     detect: () => detectManager(env),
     globalRoot: (manager) => globalRoot(manager, env),
     run: (manager, args) => runManager(manager, args, env),
+    prepare: (manager, args, watch) => {
+      const failed = (error: string): AsyncStartResult => ({ outcome: "failed", status: null, stdout: "", stderr: "", error, ending: "own", tries: 1 });
+      const file = managerExecutable(manager, env);
+      if (file === null) return async () => failed(`opum: '${manager}' is not on PATH`);
+      try {
+        const planned = planLaunch(file, args, env);
+        const windowsVerbatimArguments = planned.windowsVerbatimArguments ?? false;
+        // Core's own folder, so that a project's .npmrc can't redirect it.
+        return () => startProgramAsync(planned.file, planned.argv, { cwd: env.packageRoot, neverForce: watch, windowsVerbatimArguments }, env);
+      } catch (error) {
+        const { message } = error as Error;
+        return async () => failed(`opum: ${message}`);
+      }
+    },
+    answers: (manager, packageName) => {
+      const root = globalRoot(manager, env);
+      return root !== null && answeringVersion(manager, root, packageName, env) !== null;
+    },
     platform: env.platform,
     versionInfo: (manager, packageName, version, timeoutMs, notNetwork) => {
       // The lookup must not read a registry from the cwd (opum-doc review of

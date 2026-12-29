@@ -276,7 +276,13 @@ async function installProducts(
       }
       return null;
     }
-    if (result.outcome === "done") {
+    // npm and Bun can say they worked and leave a command that doesn't answer.
+    const root = result.outcome === "done" && step.kind === "product" ? deps.installer.globalRoot(tool) : null;
+    if (step.kind === "product" && root !== null && deps.probe.wholeVersion(tool, root, packageName(step.id)) === null) {
+      say("\n");
+      chosen.missing.push(texts.mayNotStart(name, repair));
+      without.add(PRODUCT_PLUGINS[step.id] ?? "");
+    } else if (result.outcome === "done") {
       say(step.kind === "product" ? `${step.version}\n` : texts.DONE_STEP);
       done.push(short);
       if (step.kind === "bun") olderBun = olderBunThan(deps);
@@ -686,6 +692,7 @@ function lastScreen(
     text += texts.newerCore(facts.newerCore, facts.coreVersion, facts.manager.name, facts.system.platform);
   if (facts.earlier.length > 0) text += texts.earlierCommands(facts.earlier, facts.system.platform);
   if (facts.pathFolder !== null) text += texts.notOnPath(facts.pathFolder, facts.system.platform);
+  if (facts.otherOpum) text += texts.otherOpumFirst(facts.coreVersion, facts.otherOpum.path, facts.otherOpum.folder);
   text += texts.OTHER_AGENTS;
   if (changed) text += texts.next(present);
   return text;

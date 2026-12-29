@@ -36,6 +36,8 @@ export const EXPECTED_FILES = Object.freeze([
   "dist/contract/output-mode.js",
   "dist/index.d.ts",
   "dist/index.js",
+  "dist/installer/commands-answer.d.ts",
+  "dist/installer/commands-answer.js",
   "dist/installer/install.d.ts",
   "dist/installer/install.js",
   "dist/installer/package-manager.d.ts",

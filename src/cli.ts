@@ -18,7 +18,9 @@ import {
   listInstalled,
   realInstallerDeps,
   updateAll,
+  updateAllWaiting,
   type InstallerDeps,
+  type WaitingDeps,
 } from "./installer/install.js";
 import { KNOWN_MODULES } from "./modules/known-modules.js";
 import { NOT_FROM_MAIN } from "./setup/texts.js";
@@ -129,9 +131,19 @@ export function rethrowSignal(
  * (this file compiles to `dist/cli.js`), which detection matches against each
  * package manager's global prefix (DEC-330 D3 A).
  */
-const defaultInstallerDeps: InstallerDeps = realInstallerDeps({
+const defaultInstallerDeps: InstallerDeps & WaitingDeps = realInstallerDeps({
   packageRoot: join(__dirname, ".."),
 });
+
+/** The `opum update` of the command: it waits for npm after Ctrl-C, so it answers later (OCORE-92). */
+export async function runUpdate(
+  io: CliIo = { stdout: process.stdout, stderr: process.stderr },
+  deps: LauncherDeps = defaultDeps,
+  installer: InstallerDeps & WaitingDeps = defaultInstallerDeps,
+): Promise<number> {
+  if (folderIsGone(io, deps)) return 1;
+  return updateAllWaiting(io, installer);
+}
 
 function folderIsGone(io: CliIo, deps: LauncherDeps): boolean {
   if (!deps.folderGone?.()) return false;
