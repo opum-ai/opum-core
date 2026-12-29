@@ -326,7 +326,7 @@ export function earlierCommands(found: readonly EarlierCommand[], platform: Node
   );
 }
 
-/** After the approved text for an older Bun (39); opum-doc is asked for these words. */
+/** Said at the end when PATH finds another opum before this one. */
 export const otherOpumFirst = (core: string, path: string, folder: string): string =>
   lines(
     `Opum Core ${core} is installed, but this computer still finds another opum first:`,
