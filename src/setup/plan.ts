@@ -61,15 +61,16 @@ export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Pla
   return { steps, right, leftOut, refused, outOfStep };
 }
 
-/** The marketplace first, then what the agent doesn't have yet. */
+/**
+ * The marketplace first, then what the agent doesn't have yet. The marketplace
+ * step adds it, or refreshes the copy that is there; with nothing to install
+ * there is none.
+ */
 function agentSteps(facts: Facts, agent: AgentId, names: readonly string[]): Step[] {
   const state = facts.states[agent] ?? null;
   if (state?.marketplace === "elsewhere") return [];
   const step = (action: AgentAction): Step => ({ kind: "agent", agent, action });
   const missing = names.filter((name) => !state?.plugins.includes(name));
   if (missing.length === 0) return [];
-  return [
-    ...(state?.marketplace === "added" ? [] : [step({ kind: "marketplace" })]),
-    ...missing.map((name) => step({ kind: "plugin", name })),
-  ];
+  return [step({ kind: "marketplace" }), ...missing.map((name) => step({ kind: "plugin", name }))];
 }

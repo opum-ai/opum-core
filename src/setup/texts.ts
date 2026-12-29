@@ -159,7 +159,9 @@ export function skillList(skills: readonly SkillLine[]): string {
 }
 
 export const noSuchNumber = (entry: string): string => `There is no number ${entry}. Please try again.\n`;
-export const noSuchName = (entry: string): string => `There is no skill ${entry}. Please try again.\n`;
+/** What was typed, fit to be printed back: quoted, without control characters, and not long. */
+const typed = (entry: string): string => `"${[...entry.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("")}"`;
+export const noSuchName = (entry: string): string => `There is no skill ${typed(entry)}. Please try again.\n`;
 export const NO_SKILLS_YET = "There are no extra skills to choose from yet.\n";
 export const NO_SKILLS_FOR_CODEX = "There are no extra skills for Codex yet.\n";
 
@@ -169,6 +171,23 @@ export const installing = (name: string): string => progress(`Installing ${name}
 export const agentStep = (agent: AgentId, plugin: string): string => progress(`${AGENT_NAMES[agent]}: ${plugin}`);
 export const STILL_DOWNLOADING = "(still downloading) ";
 export const DONE_STEP = "done\n";
+
+/** A marketplace that is there is brought up to date before plugins are installed from it. */
+export const refreshing = (agent: AgentId): string => `Updating the Opum marketplace in ${AGENT_NAMES[agent]} ...\n`;
+export const alsoUpdated = (agent: AgentId): string => `${AGENT_NAMES[agent]} also updated your installed Opum plugins.\n`;
+/** `installed`: the plugins this run installed, which Claude Code updates one by one. */
+export function refreshFailed(agent: AgentId, installed: readonly string[]): string {
+  const commands =
+    agent === "codex"
+      ? ["codex plugin marketplace upgrade opum"]
+      : ["claude plugin marketplace update opum", ...installed.map((name) => `claude plugin update ${name}@opum`)];
+  return lines(
+    `${AGENT_NAMES[agent]} couldn't update the Opum marketplace, so older versions may have been installed. To update later, run:`,
+    ...commands.map((command) => `  ${command}`),
+  );
+}
+export const pointsElsewhere = (agent: AgentId): string =>
+  `The marketplace named opum in ${AGENT_NAMES[agent]} points somewhere else, so setup left it alone.\n`;
 
 // ---- the last screen --------------------------------------------------------
 
@@ -295,6 +314,14 @@ export const stoppedAtQuestion = (coreVersion: string): string =>
 export const stoppedWhileInstalling = (done: readonly string[], underWay: string | null): string =>
   `Stopped.\n${installedSoFar(done)}${underWay === null ? "" : `Stopped in the middle of: ${underWay}.\n`}To go on, run: opum setup\n`;
 
+/** At the first Ctrl-C during an install, which is not ended by force. */
+export const waitingFor = (manager: "npm" | "bun"): string =>
+  `Waiting for ${manager} to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n`;
+
+/** After the second press: the install was ended by force. */
+export const stoppedByForce = (done: readonly string[], name: string, repair: string): string =>
+  `Stopped.\n${installedSoFar(done)}${lines(`${name} may not start now. To repair it, run:`, `  ${repair}`)}To go on, run: opum setup\n`;
+
 // ---- 2.9, --dry-run ----------------------------------------------------------
 
 export const DRY_RUN_TITLE = "Opum setup --dry-run: nothing is changed.\n\n";
@@ -326,7 +353,7 @@ export const HELP = lines(
 );
 
 const wrong = (text: string): string => `opum: ${text}\n`;
-export const unknownOption = (option: string): string => wrong(`unknown option ${option}. Run opum setup --help.`);
+export const unknownOption = (option: string): string => wrong(`unknown option ${typed(option)}. Run opum setup --help.`);
 export const missingList = (option: string): string => wrong(`${option} needs a list. Run opum setup --help.`);
 export const unknownProduct = (name: string): string =>
   wrong(`--products knows tasks, context, tracker and none, not ${JSON.stringify(name)}.`);

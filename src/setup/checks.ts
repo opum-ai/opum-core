@@ -60,17 +60,18 @@ export function commandFolder(manager: UsableManager, root: string, platform: No
 
 export async function runChecks(deps: CheckDeps, look: { readonly agents: boolean } = { agents: true }): Promise<CheckResult> {
   const { probe, installer } = deps;
-  const stopped = (message: string): CheckResult => ({ ok: false, message });
+  const refuse = (message: string): CheckResult => ({ ok: false, message });
+  const stopped: CheckResult = { ok: false, kind: "stopped" };
   const system = probe.system();
   const { platform } = system;
-  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") return stopped(texts.unsupportedSystem(system.os));
-  if (system.arch !== "x64" && system.arch !== "arm64") return stopped(texts.unsupportedArch(system.arch));
-  if (platform === "linux" && !system.glibc) return stopped(texts.ALPINE);
-  if (system.sudo) return stopped(texts.SUDO);
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") return refuse(texts.unsupportedSystem(system.os));
+  if (system.arch !== "x64" && system.arch !== "arm64") return refuse(texts.unsupportedArch(system.arch));
+  if (platform === "linux" && !system.glibc) return refuse(texts.ALPINE);
+  if (system.sudo) return refuse(texts.SUDO);
   if (Number(system.nodeVersion.split(".")[0]) < 22)
-    return stopped(texts.nodeTooOld(system.nodeVersion, nodeHelp(probe, platform)));
+    return refuse(texts.nodeTooOld(system.nodeVersion, nodeHelp(probe, platform)));
   const gitVersion = probe.version("git");
-  if (gitVersion === null) return stopped(texts.gitMissing(gitHelp(probe, platform, system.linuxIds)));
+  if (gitVersion === null) return refuse(texts.gitMissing(gitHelp(probe, platform, system.linuxIds)));
 
   const detection = installer.detect();
   let manager: Facts["manager"];
@@ -78,11 +79,11 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
   if (detection.ok) {
     manager = { usable: true, name: detection.manager, version: probe.version(detection.manager) ?? "" };
     root = installer.globalRoot(detection.manager);
-    if (root !== null && probe.inProject(root)) return stopped(texts.projectFolder(root));
-    if (root !== null && !probe.writable(root)) return stopped(texts.npmNotWritable(root, platform));
+    if (root !== null && probe.inProject(root)) return refuse(texts.projectFolder(root));
+    if (root !== null && !probe.writable(root)) return refuse(texts.npmNotWritable(root, platform));
   } else if (detection.kind === "other" || detection.kind === "unreadable") {
-    return stopped(managerRefusalText(detection, "add", undefined, installer));
-  } else manager = { usable: false, name: detection.kind };
+    return refuse(managerRefusalText(detection, "add", undefined, installer));
+  } else manager = { usable: false, name: detection.kind, version: probe.version(detection.kind) ?? "" };
   const usable = manager.usable ? manager.name : null;
   // Offline, each lookup takes its whole limit: after one unread answer, ask no more.
   let unread = false;
@@ -103,9 +104,15 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     return there !== null && !there.legacy ? { id, kind: "elsewhere", path: there.path } : { id, kind: "missing" };
   });
 
-  const agents: readonly AgentFound[] = look.agents ? await deps.agents.find() : [];
+  const found = look.agents ? await deps.agents.find() : { kind: "found" as const, agents: [] };
+  if (found.kind === "stopped") return stopped;
+  const { agents } = found;
   const states: Partial<Record<AgentFound["id"], AgentState | null>> = {};
-  for (const agent of agents) states[agent.id] = await deps.agents.state(agent);
+  for (const agent of agents) {
+    const state = await deps.agents.state(agent);
+    if (state !== null && "kind" in state) return stopped;
+    states[agent.id] = state;
+  }
 
   const earlier: EarlierCommand[] = [];
   for (const command of ["lore", "quest"] as const) {
@@ -148,7 +155,7 @@ function osRelease(): readonly string[] {
 
 /** The real probe of this machine. `env.packageRoot` is Core's own folder. */
 export function realProbe(env: ManagerEnv): Probe {
-  const version = (command: "git" | "npm" | "bun"): string | null => {
+  const version: Probe["version"] = (command) => {
     const file = findExecutable(command, env);
     if (file === null) return null;
     // macOS's /usr/bin/git only opens a window without the developer tools.

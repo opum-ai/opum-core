@@ -179,7 +179,7 @@ test("2.9 to 2.11, --dry-run, help and wrong options", () => {
     t.unknownOption("--product") + t.unknownProduct("lore") + t.skillHeld("diagram-skills") +
       t.skillForOneAgent("yaml-lsp", "claude", "codex") + t.agentNotFound("claude") + t.NO_TERMINAL,
   ).toBe(screen(
-    "opum: unknown option --product. Run opum setup --help.",
+    'opum: unknown option "--product". Run opum setup --help.',
     'opum: --products knows tasks, context, tracker and none, not "lore".',
     "opum: diagram-skills isn't offered yet. It is waiting for a version with the new command names.",
     "opum: yaml-lsp works only in Claude Code, and setup uses only Codex here.",

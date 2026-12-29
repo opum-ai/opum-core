@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { main } from "../src/cli.js";
 import type { InstallerDeps, VersionInfo } from "../src/installer/install.js";
 import type { ManagerDetection } from "../src/installer/package-manager.js";
-import type { AsyncStartResult } from "../src/launcher/start-program.js";
+import type { AsyncStartResult, NeverForce } from "../src/launcher/start-program.js";
 import { realProbe, runChecks } from "../src/setup/checks.js";
 import { parseOptions } from "../src/setup/options.js";
 import { makePlan } from "../src/setup/plan.js";
@@ -51,10 +51,20 @@ interface World {
   installs?: Record<string, AsyncStartResult["outcome"]>;
   /** By plugin name or `marketplace`; absent means done. */
   actions?: Record<string, ActionResult>;
+  /** Which part answers "stopped". */
+  stop?: "find" | "state" | "skills" | "close";
+  /** What a result of an install has besides its outcome. */
+  ended?: Partial<AsyncStartResult>;
+  /** Runs while something is under way: a lookup, an install, an agent's step. */
+  during?: (what: string, watch?: NeverForce) => void;
 }
 
 async function setup(argv: string[], world: World = {}) {
-  const state = { out: "", err: "", installs: [] as string[], actions: [] as string[], asked: [] as string[], lookups: [] as string[], managers: [] as string[], open: false };
+  const state = { out: "", err: "", installs: [] as string[], actions: [] as string[], asked: [] as string[], lookups: [] as string[], managers: [] as string[], events: [] as string[], open: false };
+  const closed = (what: string) => {
+    expect([what, state.open]).toEqual([what, false]);
+    state.events.push(what);
+  };
   const installer: InstallerDeps = {
     detect: () => world.manager ?? { ok: true, manager: "npm" },
     globalRoot: () => "/g/lib/node_modules",
@@ -63,6 +73,7 @@ async function setup(argv: string[], world: World = {}) {
     },
     versionInfo: (_manager, name) => {
       state.lookups.push(name);
+      world.during?.(`look ${name}`);
       if (world.latest && name in world.latest) return world.latest[name] ?? null;
       return { version: name === "@opum-ai/core" ? "1.0.3" : "1.0.2", deprecated: false };
     },
@@ -83,17 +94,27 @@ async function setup(argv: string[], world: World = {}) {
       coreVersion: () => "1.0.3",
     },
     agents: {
-      find: async () => world.agents ?? [],
-      state: async (agent) => world.states?.[agent.id] ?? null,
+      find: async () => {
+        closed("find");
+        return world.stop === "find" ? { kind: "stopped" } : { kind: "found", agents: world.agents ?? [] };
+      },
+      state: async (agent) => {
+        closed("state");
+        return world.stop === "state" ? { kind: "stopped" } : (world.states?.[agent.id] ?? null);
+      },
       command: (agent, action) => `${agent} add ${action.kind === "plugin" ? action.name : "marketplace"}`,
       run: async (agent, action) => {
         const name = action.kind === "plugin" ? action.name : "marketplace";
-        expect(state.open).toBe(false);
+        closed(`run ${name}`);
         state.actions.push(`${agent.id} ${name}`);
+        world.during?.(`run ${name}`);
         return world.actions?.[name] ?? { kind: "done" };
       },
     },
-    readSkills: async () => world.skills ?? SKILLS,
+    readSkills: async () => {
+      closed("skills");
+      return world.stop === "skills" ? { kind: "stopped" } : (world.skills ?? SKILLS);
+    },
     openQuestions: () => {
       const answers = [...(world.answers ?? [])];
       return {
@@ -108,17 +129,25 @@ async function setup(argv: string[], world: World = {}) {
           state.asked.push(list);
           return world.picked === undefined ? [] : world.picked;
         },
-        close: () => void (state.open = false),
+        close: () => {
+          state.open = false;
+          return world.stop === "close" ? "stopped" : "closed";
+        },
       };
     },
-    prepareInstall: (manager, args) => async () => {
-      state.managers.push(manager);
-      expect(state.open).toBe(false);
+    prepareInstall: (manager, args, watch) => {
       const spec = args[args.length - 1] as string;
-      state.installs.push(spec);
-      const name = spec.replace(/(?<=.)@[^@]*$/, "");
-      const outcome = world.installs?.[name] ?? "done";
-      return { outcome, status: outcome === "done" ? 0 : 1, stdout: "", stderr: outcome === "failed" ? "npm says why\n" : "", tries: 1 };
+      closed(`plan ${spec}`);
+      return async () => {
+        state.managers.push(manager);
+        closed(`start ${spec}`);
+        state.installs.push(spec);
+        world.during?.(`install ${spec}`, watch);
+        const name = spec.replace(/(?<=.)@[^@]*$/, "");
+        const outcome = world.installs?.[name] ?? "done";
+        const stderr = outcome === "failed" ? "npm says why\n" : "";
+        return { outcome, status: outcome === "done" ? 0 : 1, stdout: "", stderr, ending: "own", tries: 1, ...world.ended };
+      };
     },
   };
   const io = {
@@ -292,9 +321,10 @@ test("S14: what did not install is listed with its command, and the exit code is
   expect(plugin.code).toBe(6);
   expect(plugin.out).toContain("  opum-tasks in Codex: no answer after 3 minutes, tried twice. To try again:\n    codex add opum-tasks\n");
   const market = await setup(["--yes"], { actions: { marketplace: { kind: "failed", tries: 2 } }, agents: [CLAUDE] });
-  expect([market.code, market.actions]).toEqual([6, ["claude marketplace"]]);
+  expect([market.code, market.actions]).toEqual([0, ["claude marketplace", "claude opum-tasks", "claude opum-context"]]);
   const elsewhere = await setup(["--yes"], { states: { claude: { marketplace: "elsewhere", plugins: [] } }, agents: [CLAUDE] });
   expect([elsewhere.code, elsewhere.actions]).toEqual([6, []]);
+  expect(elsewhere.out).toContain("The marketplace named opum in Claude Code points somewhere else, so setup left it alone.\n");
   const refused = await setup(["--yes"], { latest: { [PACKAGES.tasks]: { version: "0.9.0", deprecated: false } } });
   expect([refused.code, refused.installs]).toEqual([6, ["@opum-ai/context@1.0.2"]]);
   const unread = await setup(["--yes", "--skills", "both"], { skills: { kind: "unreadable" }, agents: [CLAUDE] });
@@ -307,6 +337,7 @@ test("2.4: another tool owns Core; newer Core, earlier commands and elsewhere ar
   expect([pnpm.code, pnpm.installs]).toEqual([6, []]);
   expect(pnpm.out).toContain("  pnpm add -g @opum-ai/tasks@1.0.2 @opum-ai/context@1.0.2\n");
   expect(pnpm.actions).toContain("claude opum-tasks");
+  expect(pnpm.out).toContain("Checked   Linux x64, Node 24.4.0, pnpm 11.21.3, Git 2.51.0\n");
   const notes = await setup(["--yes"], {
     latest: { "@opum-ai/core": { version: "1.0.4", deprecated: false } },
     installed: { "@opum-ai/quest": "0.15.1" },
@@ -423,8 +454,8 @@ test.skipIf(process.platform === "win32")("the real probe and start use what the
     rmSync(join(base, "calls"));
     const deps = realSetupDeps(base, env);
     expect(existsSync(join(base, "calls"))).toBe(false);
-    const result = await deps.prepareInstall("npm", ["install", "-g", "x@1.0.0"])();
-    expect([result.outcome, readFileSync(join(base, "calls"), "utf8")]).toEqual(["done", "install -g x@1.0.0\n"]);
+    const result = await deps.prepareInstall("npm", ["install", "-g", "x@1.0.0"], {})();
+    expect([result.outcome, readFileSync(join(base, "calls"), "utf8")]).toEqual(["done", "install -g x@1.0.0 --fetch-timeout=120000 --fetch-retries=1\n"]);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -447,10 +478,113 @@ test("checks give no newer version for a deprecated or unreadable one", async ()
       versionInfo: (_m, name) => (name === PACKAGES.tasks ? { version: "1.0.2", deprecated: true } : null),
       detectPresence: () => null,
     } as Partial<InstallerDeps> as InstallerDeps,
-    agents: { find: async () => [], state: async () => null, command: () => "", run: async () => ({ kind: "done" }) },
+    agents: { find: async () => ({ kind: "found", agents: [] }), state: async () => null, command: () => "", run: async () => ({ kind: "done" }) },
   });
   expect(facts).toMatchObject({
     ok: true,
     facts: { newerCore: null, pathFolder: "/u/npm", products: [{ kind: "installed" }, { kind: "missing" }, { kind: "missing" }] },
   });
+});
+
+test("a stop in any part ends with 130 and starts nothing", async () => {
+  for (const stop of ["find", "state", "skills", "close"] as const) {
+    const run = await setup([], { stop, terminal: true, agents: [CLAUDE], answers: [true, true, false] });
+    expect([stop, run.code, run.installs, run.actions, run.err]).toEqual([stop, 130, [], [], ""]);
+    expect(run.out).toEndWith(t.stoppedAtQuestion("1.0.3"));
+  }
+});
+
+test("questions are closed before anything runs, and every install is planned before the first starts", async () => {
+  const run = await setup([], { terminal: true, agents: [CLAUDE], answers: [true, true, false] });
+  const order = run.events.filter((event) => /^(plan|start) /.test(event));
+  expect(order).toEqual([...BOTH.map((spec) => `plan ${spec}`), ...BOTH.map((spec) => `start ${spec}`)]);
+  expect(run.events.slice(0, 3)).toEqual(["find", "state", "skills"]);
+});
+
+test("the marketplace that is there is refreshed only when a plugin is to be installed", async () => {
+  const added = (plugins: string[]) => ({ marketplace: "added" as const, plugins });
+  const states = { claude: added([]), codex: added([]) };
+  const updated = await setup(["--yes"], { states, agents: [CLAUDE, CODEX], actions: { marketplace: { kind: "done", alsoUpdated: true } } });
+  expect(updated.code).toBe(0);
+  expect(updated.out).toContain("Updating the Opum marketplace in Claude Code ...\n");
+  expect(updated.out).toContain("Updating the Opum marketplace in Codex ...\n");
+  expect(updated.out).toContain("Codex also updated your installed Opum plugins.\n");
+  const quiet = await setup(["--yes"], { states, agents: [CODEX] });
+  expect(quiet.out).not.toContain("also updated");
+
+  for (const kind of ["failed", "timed-out"] as const) {
+    const stale = await setup(["--yes"], { states, agents: [CLAUDE, CODEX], actions: { marketplace: { kind, tries: 1 } } });
+    expect([stale.code, stale.actions.length]).toEqual([0, 6]);
+    expect(stale.out).toContain(screen(
+      "Claude Code couldn't update the Opum marketplace, so older versions may have been installed. To update later, run:",
+      "  claude plugin marketplace update opum",
+      "  claude plugin update opum-tasks@opum",
+      "  claude plugin update opum-context@opum",
+      "Codex couldn't update the Opum marketplace, so older versions may have been installed. To update later, run:",
+      "  codex plugin marketplace upgrade opum",
+      "Restart Claude Code and Codex to use the new plugins.",
+    ));
+  }
+  // A marketplace that couldn't be added, so that nothing came from it, has no old copy to warn of.
+  const none: ActionResult = { kind: "failed", tries: 2 };
+  const bare = await setup(["--yes"], { agents: [CODEX], actions: { marketplace: none, "opum-tasks": none, "opum-context": none } });
+  expect([bare.code, bare.actions.length, bare.out.includes("older versions")]).toEqual([6, 3, false]);
+
+  const right = await setup(["--yes"], { states: { claude: added(["opum-tasks", "opum-context"]) }, agents: [CLAUDE] });
+  expect(right.actions).toEqual([]);
+  const failed = await setup(["--yes"], { states, agents: [CLAUDE], installs: { [PACKAGES.tasks]: "failed", [PACKAGES.context]: "failed" } });
+  expect([failed.code, failed.actions]).toEqual([6, []]);
+});
+
+test("an install: the first press and the long wait are said, and a second press names the repair", async () => {
+  const pressed = await setup(["--yes"], {
+    installs: { [PACKAGES.tasks]: "stopped" },
+    ended: { status: null, ending: "forced" },
+    during: (_what, watch) => {
+      watch?.onStillWorking?.();
+      watch?.onFirstPress?.();
+    },
+  });
+  expect([pressed.code, pressed.installs]).toEqual([130, ["@opum-ai/tasks@1.0.2"]]);
+  expect(pressed.out).toContain(
+    "Installing Opum Tasks ...            (still downloading) \nWaiting for npm to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n",
+  );
+  expect(pressed.out).toEndWith(screen(
+    "Stopped.",
+    "Installed: Opum Core 1.0.3.",
+    "Opum Tasks may not start now. To repair it, run:",
+    "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+    "To go on, run: opum setup",
+  ));
+  // npm got through although it was asked to stop: the product counts, and nothing new starts.
+  const through = await setup(["--yes"], { installs: { [PACKAGES.tasks]: "stopped" }, ended: { status: 0, ending: "asked" }, agents: [CLAUDE] });
+  expect([through.code, through.installs.length, through.actions]).toEqual([130, 1, []]);
+  expect(through.out).toEndWith(t.stoppedWhileInstalling(["Opum Core 1.0.3", "Tasks"], null));
+});
+
+test.skipIf(process.platform === "win32")("a stop between two programs starts no further one", async () => {
+  const press = (when: string) => (what: string) => void (what === when && process.emit("SIGINT"));
+  const planning = await setup(["--yes"], { during: press(`look ${PACKAGES.context}`) });
+  expect([planning.code, planning.installs]).toEqual([130, []]);
+  const between = await setup(["--yes"], { during: press("install @opum-ai/tasks@1.0.2") });
+  expect([between.code, between.installs]).toEqual([130, ["@opum-ai/tasks@1.0.2"]]);
+  expect(between.out).toEndWith(t.stoppedWhileInstalling(["Opum Core 1.0.3", "Tasks"], null));
+  const last = await setup(["--yes"], { during: press("install @opum-ai/context@1.0.2") });
+  expect(last.code).toBe(130);
+  const before = await setup(["--yes"], { during: press("install @opum-ai/context@1.0.2"), agents: [CLAUDE] });
+  expect([before.code, before.actions]).toEqual([130, []]);
+  // Nothing was under way, so nothing is named.
+  expect(before.out).toEndWith(t.stoppedWhileInstalling(["Opum Core 1.0.3", "Tasks", "Context"], null));
+  const agents = await setup(["--yes"], { during: press("run opum-tasks"), agents: [CLAUDE] });
+  expect([agents.code, agents.actions]).toEqual([130, ["claude marketplace", "claude opum-tasks"]]);
+  expect(agents.out).toEndWith(t.stoppedWhileInstalling(["Opum Core 1.0.3", "Tasks", "Context"], null));
+  // Nothing is left listening.
+  expect(process.listenerCount("SIGINT")).toBe(0);
+});
+
+test("what was typed is quoted, cleaned and cut in the two texts that repeat it", () => {
+  const typed = `a\u001b[31m${"b".repeat(60)}`;
+  const shown = `"a[31m${"b".repeat(35)}"`;
+  expect(t.noSuchName(typed)).toBe(`There is no skill ${shown}. Please try again.\n`);
+  expect(t.unknownOption(typed)).toBe(`opum: unknown option ${shown}. Run opum setup --help.\n`);
 });

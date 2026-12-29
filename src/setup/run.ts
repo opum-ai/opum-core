@@ -3,7 +3,15 @@
  * The terminal is read by questions.ts and the agents are driven by agents.ts
  * and skills.ts; this file puts them together and prints.
  */
-import { installCommandName, isBelowInstallFloor, outOfStep, planAdd, realInstallerDeps, type InstallerDeps } from "../installer/install.js";
+import {
+  installCommandName,
+  isBelowInstallFloor,
+  NPM_INSTALL_LIMITS,
+  outOfStep,
+  planAdd,
+  realInstallerDeps,
+  type InstallerDeps,
+} from "../installer/install.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
@@ -16,16 +24,72 @@ import { makePlan, PRODUCT_PLUGINS } from "./plan.js";
 import { openQuestions } from "./questions.js";
 import { createSkillReader } from "./skills.js";
 import * as texts from "./texts.js";
-import type { AgentId, Facts, OtherTool, Plan, ProductId, SetupDeps, SetupIo, SetupOptions, Skill, SkillList, Step } from "./types.js";
+import type {
+  AgentId,
+  Facts,
+  OtherTool,
+  Plan,
+  ProductId,
+  SetupDeps,
+  SetupIo,
+  SetupOptions,
+  Skill,
+  SkillList,
+  Step,
+  Stopped,
+} from "./types.js";
 
 /** Ctrl-C (plan 2.13). */
 export const STOPPED = 130;
-const INSTALL_MS = 10 * 60_000;
 /** The limit agents.ts gives one try of a plugin. */
 const PLUGIN_MINUTES = 3;
 
 type AgentStep = Extract<Step, { kind: "agent" }>;
 type SkillsRead = Extract<SkillList, { kind: "read" }>;
+type List = Exclude<SkillList, Stopped>;
+/** A stop among the agents, and what was under way; nothing was, between two steps. */
+type Halt = { readonly underWay: string | null };
+
+/** What the marketplace steps leave for the last screen. */
+interface Marketplaces {
+  /** The agent also updated plugins that were there before. */
+  readonly updated: Set<AgentId>;
+  /** Plugins came from a copy that may be old. */
+  readonly stale: Set<AgentId>;
+  readonly elsewhere: Set<AgentId>;
+}
+
+const ignore = (): void => {};
+/**
+ * The terminal may be closed at any moment. Node asks for process.stderr when it
+ * closes any stream, and macOS waits forever to open it once the terminal is
+ * gone, so it is opened now. A write to a gone terminal must not end setup.
+ */
+function outlastTerminal(): void {
+  for (const stream of [process.stdout, process.stderr]) {
+    if (!stream.listeners("error").includes(ignore)) stream.on("error", ignore);
+  }
+}
+
+/**
+ * Between two programs nothing else listens: a stop there must not leave the
+ * next one to start. Returns whether one came, after a turn of the event loop.
+ */
+function stopWatch(): { readonly stopped: () => Promise<boolean>; readonly end: () => void } {
+  const signals = ["SIGINT", "SIGTERM", "SIGQUIT", "SIGHUP"] as const;
+  let seen = false;
+  const note = (): void => void (seen = true);
+  for (const signal of signals) process.on(signal, note);
+  const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+  return {
+    stopped: async () => {
+      await turn();
+      await turn();
+      return seen;
+    },
+    end: () => signals.forEach((signal) => process.off(signal, note)),
+  };
+}
 
 interface Selection {
   readonly products: ProductId[];
@@ -38,6 +102,7 @@ interface Selection {
 }
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
+  outlastTerminal();
   const say = (text: string): void => void io.stdout.write(text);
   const complain = (text: string, code: number): number => {
     io.stderr.write(text);
@@ -53,8 +118,13 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
   const ask = !options.yes && io.terminal;
   if (!ask && !options.yes && !options.dryRun) return complain(texts.NO_TERMINAL, exitCodes.usage);
 
+  /** A stop before anything was chosen or installed. */
+  const stoppedEarly = (): number => {
+    say(texts.stoppedAtQuestion(deps.probe.coreVersion()));
+    return STOPPED;
+  };
   const checked = await runChecks(deps, { agents: options.agents?.length !== 0 });
-  if (!checked.ok) return complain(checked.message, exitCodes.validationOrDrift);
+  if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
   const absent = options.agents?.find((id) => !facts.agents.some((agent) => agent.id === id));
   if (absent !== undefined) return complain(texts.agentNotFound(absent), exitCodes.usage);
@@ -63,68 +133,114 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
   // The list is read only when something may be chosen from it.
   const wanted = agents.length > 0 && (options.skills === null ? ask : options.skills.length > 0);
   const list = wanted ? await deps.readSkills() : null;
+  if (list?.kind === "stopped") return stoppedEarly();
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
 
   say(options.dryRun ? texts.DRY_RUN_TITLE : header(facts));
   const chosen = await choose(options, ask, facts, agents, list, deps, say);
-  if (chosen === null) {
-    say(texts.stoppedAtQuestion(facts.coreVersion));
-    return STOPPED;
+  if (chosen === null) return stoppedEarly();
+  // A dry run has nothing a stop could leave half done.
+  const watch = options.dryRun ? null : stopWatch();
+  try {
+    // After one unread answer no further product is looked up: each could take minutes.
+    let unread = false;
+    const installer: InstallerDeps = {
+      ...deps.installer,
+      versionInfo: (...query) => {
+        const info = deps.installer.versionInfo(...query);
+        unread ||= info === null;
+        return info;
+      },
+    };
+    const plan = makePlan(facts, { ...chosen, agents }, (id) =>
+      unread ? { ok: false, exitCode: 1 } : planAdd(id, io, installer),
+    );
+    if (plan.outOfStep.length > 0) {
+      const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
+      io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
+    }
+    for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
+    if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
+    if (watch === null) {
+      say(dryRun(facts, plan, deps));
+      return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+    }
+
+    const installed = await installProducts(facts, plan, chosen, deps, io, ask, watch.stopped);
+    if (installed === null) return STOPPED;
+    const { done, without } = installed;
+    const agentRun = await installPlugins(facts, plan, agents, without, chosen, deps, say, watch.stopped);
+    if (agentRun.stopped !== null) {
+      say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], agentRun.stopped.underWay));
+      return STOPPED;
+    }
+    say(lastScreen(options, facts, agents, chosen, done, agentRun.outcomes, agentRun.marketplaces, list));
+    return chosen.missing.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+  } finally {
+    watch?.end();
   }
-  // After one unread answer no further product is looked up: each could take minutes.
-  let unread = false;
-  const installer: InstallerDeps = {
-    ...deps.installer,
-    versionInfo: (...query) => {
-      const info = deps.installer.versionInfo(...query);
-      unread ||= info === null;
-      return info;
-    },
-  };
-  const plan = makePlan(facts, { ...chosen, agents }, (id) =>
-    unread ? { ok: false, exitCode: 1 } : planAdd(id, io, installer),
-  );
-  if (plan.outOfStep.length > 0) {
-    const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
-    io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
-  }
+}
+
+/**
+ * The products and Bun, one after another. An install is never ended by force
+ * on our own: the first Ctrl-C waits for it, the second ends it. Null when
+ * stopped, with the last words already said.
+ */
+async function installProducts(
+  facts: Facts,
+  plan: Plan,
+  chosen: Selection,
+  deps: SetupDeps,
+  io: SetupIo,
+  ask: boolean,
+  stopped: () => Promise<boolean>,
+): Promise<{ readonly done: string[]; readonly without: ReadonlySet<string> } | null> {
+  const say = (text: string): void => void io.stdout.write(text);
   const manager = facts.manager.usable ? facts.manager.name : null;
-  for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
-
-  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
-  if (options.dryRun) {
-    say(dryRun(facts, plan, deps));
-    return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
-  }
-
+  const npm = texts.npmCommand(facts.system.platform);
   // Planned before anything runs: the npm question blocks.
-  const installs = plan.steps.flatMap((step) =>
-    step.kind === "agent" || manager === null
-      ? []
-      : [{ step, start: deps.prepareInstall(step.kind === "bun" ? "npm" : manager, step.args) }],
-  );
+  const installs = plan.steps.flatMap((step) => {
+    if (step.kind === "agent" || manager === null) return [];
+    const tool = step.kind === "bun" ? "npm" : manager;
+    const start = deps.prepareInstall(tool, step.args, {
+      onFirstPress: () => say(`\n${texts.waitingFor(tool)}`),
+      onStillWorking: () => say(texts.STILL_DOWNLOADING),
+    });
+    return [{ step, start, repair: `${tool === "npm" ? npm : tool} ${step.args.join(" ")}` }];
+  });
   if (ask && plan.steps.length > 0) say("\n");
+
   const done: string[] = [];
   /** Plugins of products that did not install. */
   const without = new Set<string>();
   let bunMissing = false;
-  for (const { step, start } of installs) {
+  const sofar = (): string[] => [`Opum Core ${facts.coreVersion}`, ...done];
+  for (const { step, start, repair } of installs) {
     const name = step.kind === "bun" ? "Bun" : `Opum ${texts.PRODUCT_NAMES[step.id]}`;
-    const command = step.kind === "bun" ? `${texts.npmCommand(facts.system.platform)} ${step.args.join(" ")}` : `opum add ${step.id}`;
+    const short = step.kind === "bun" ? "Bun" : texts.PRODUCT_NAMES[step.id];
+    const command = step.kind === "bun" ? repair : `opum add ${step.id}`;
     if (step.kind === "product" && step.id === "tracker" && bunMissing) {
       chosen.missing.push(texts.notInstalled(name, texts.needsBun, command));
       continue;
     }
+    if (await stopped()) {
+      say(texts.stoppedWhileInstalling(sofar(), null));
+      return null;
+    }
     say(texts.installing(name));
     const result = await start();
     if (result.outcome === "stopped") {
-      say(`\n${texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], name)}`);
-      return STOPPED;
+      if (result.ending === "forced") say(`\n${texts.stoppedByForce(sofar(), name, repair)}`);
+      else if (result.status === 0) {
+        done.push(short);
+        say(`\n${texts.stoppedWhileInstalling(sofar(), null)}`);
+      } else say(`\n${texts.stoppedWhileInstalling(sofar(), name)}`);
+      return null;
     }
     if (result.outcome === "done") {
       say(step.kind === "product" ? `${step.version}\n` : texts.DONE_STEP);
-      done.push(step.kind === "bun" ? "Bun" : texts.PRODUCT_NAMES[step.id]);
+      done.push(short);
     } else {
       say("\n");
       io.stderr.write(`${result.stdout}${result.stderr}${result.error === undefined ? "" : `${result.error}\n`}`);
@@ -133,10 +249,28 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
       if (step.kind === "product") without.add(PRODUCT_PLUGINS[step.id] ?? "");
     }
   }
+  // A stop after the last install still starts no plugin.
+  if (await stopped()) {
+    say(texts.stoppedWhileInstalling(sofar(), null));
+    return null;
+  }
+  return { done, without };
+}
 
-  // The agents side by side; within one, one plugin after another.
+/** The agents side by side; within one, one step after another. */
+async function installPlugins(
+  facts: Facts,
+  plan: Plan,
+  agents: readonly AgentId[],
+  without: ReadonlySet<string>,
+  chosen: Selection,
+  deps: SetupDeps,
+  say: (text: string) => void,
+  signalled: () => Promise<boolean>,
+): Promise<{ readonly stopped: Halt | null; readonly outcomes: ReadonlyMap<AgentId, readonly string[]>; readonly marketplaces: Marketplaces }> {
   const outcomes = new Map<AgentId, string[]>();
-  let stopped: string | null = null;
+  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set() };
+  let stopped: Halt | null = null;
   await Promise.all(
     agents.map(async (id) => {
       const agent = facts.agents.find((found) => found.id === id) as Facts["agents"][number];
@@ -144,24 +278,34 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
         (step): step is AgentStep =>
           step.kind === "agent" && step.agent === id && !(step.action.kind === "plugin" && without.has(step.action.name)),
       );
-      let marketplaceFailed: string | null = null;
+      // With every plugin of this agent left out there is nothing to refresh for.
+      if (!steps.some((step) => step.action.kind === "plugin")) return;
+      /** The refresh or the add didn't work; a plugin may still install from an old copy. */
+      let unrefreshed = false;
       for (const { action } of steps) {
-        if (stopped !== null) return;
         const label = action.kind === "plugin" ? action.name : "marketplace";
+        if (await signalled()) stopped ??= { underWay: null };
+        if (stopped !== null) return;
+        const refresh = action.kind === "marketplace" && facts.states[id]?.marketplace === "added";
         const again = deps.agents.command(id, action);
-        if (marketplaceFailed !== null) {
-          chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), marketplaceFailed, again));
-          continue;
-        }
-        const result = await deps.agents.run(agent, action, () => say(`${texts.agentStep(id, label)}${texts.STILL_DOWNLOADING.trim()}\n`));
+        if (refresh) say(texts.refreshing(id));
+        const result = await deps.agents.run(agent, action, () => {
+          if (!refresh) say(`${texts.agentStep(id, label)}${texts.STILL_DOWNLOADING.trim()}\n`);
+        });
         if (result.kind === "stopped") {
-          stopped ??= texts.pluginIn(label, id);
+          stopped = { underWay: texts.pluginIn(label, id) };
           return;
         }
+        if (result.kind === "elsewhere") marketplaces.elsewhere.add(id);
+        if (action.kind === "marketplace") {
+          if (result.kind === "done" && result.alsoUpdated) marketplaces.updated.add(id);
+          unrefreshed = result.kind === "failed" || result.kind === "timed-out";
+          continue;
+        }
         if (result.kind === "done") {
-          if (action.kind !== "plugin") continue;
           say(`${texts.agentStep(id, label)}${texts.DONE_STEP}`);
           outcomes.set(id, [...(outcomes.get(id) ?? []), action.name]);
+          if (unrefreshed) marketplaces.stale.add(id);
           continue;
         }
         const why =
@@ -170,27 +314,27 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
             : result.kind === "failed"
               ? texts.agentFailed(id, result.tries)
               : texts.marketplaceElsewhere;
-        if (action.kind === "marketplace") marketplaceFailed = why;
-        else chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, again));
+        chosen.missing.push(texts.notInstalled(texts.pluginIn(label, id), why, again));
       }
     }),
   );
-  if (stopped !== null) {
-    say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], stopped));
-    return STOPPED;
-  }
-  for (const id of agents) {
-    if (facts.states[id]?.marketplace !== "elsewhere") continue;
-    for (const name of [...chosen.products.flatMap((product) => PRODUCT_PLUGINS[product] ?? []), ...chosen.skills.filter((skill) => skill.agents.includes(id)).map((skill) => skill.name)])
+  // The plan has no steps for a marketplace from elsewhere: its plugins are named here.
+  for (const id of stopped === null ? agents : []) {
+    const state = facts.states[id];
+    if (state?.marketplace !== "elsewhere") continue;
+    const names = [
+      ...chosen.products.flatMap((product) => (without.has(PRODUCT_PLUGINS[product] ?? "") ? [] : (PRODUCT_PLUGINS[product] ?? []))),
+      ...chosen.skills.filter((skill) => skill.agents.includes(id)).map((skill) => skill.name),
+    ].filter((name) => !state.plugins.includes(name));
+    if (names.length > 0) marketplaces.elsewhere.add(id);
+    for (const name of names)
       chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere, deps.agents.command(id, { kind: "plugin", name })));
   }
-
-  say(lastScreen(options, facts, agents, chosen, done, outcomes, list));
-  return chosen.missing.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+  return { stopped, outcomes, marketplaces };
 }
 
 /** `--skills` names that can't be chosen end with exit 2, before anything changes. */
-function wrongSkill(options: SetupOptions, list: SkillList | null, agents: readonly AgentId[]): string | null {
+function wrongSkill(options: SetupOptions, list: List | null, agents: readonly AgentId[]): string | null {
   if (list?.kind !== "read" || !Array.isArray(options.skills)) return null;
   const offered = list.skills.filter((skill) => !skill.held).map((skill) => skill.name);
   for (const name of options.skills) {
@@ -207,7 +351,7 @@ function header(facts: Facts): string {
   const { system, manager } = facts;
   return (
     texts.TITLE +
-    texts.checked(system.os, system.arch, system.nodeVersion, manager.name, manager.usable ? manager.version : "", facts.gitVersion) +
+    texts.checked(system.os, system.arch, system.nodeVersion, manager.name, manager.version, facts.gitVersion) +
     texts.found(facts.agents) +
     texts.core(facts.coreVersion)
   );
@@ -219,12 +363,14 @@ async function choose(
   ask: boolean,
   facts: Facts,
   agents: readonly AgentId[],
-  list: SkillList | null,
+  list: List | null,
   deps: SetupDeps,
   say: (text: string) => void,
 ): Promise<Selection | null> {
   const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [] };
   const questions = ask ? deps.openQuestions() : null;
+  /** A stop can come after the last answer and before close(). */
+  let late = false;
   try {
     for (const id of PRODUCT_ORDER) {
       const state = facts.products.find((product) => product.id === id) as Facts["products"][number];
@@ -278,11 +424,11 @@ async function choose(
         chosen.skills.push(...picked);
       }
     }
-    return chosen;
   } finally {
     // While the terminal is read, Ctrl-C is not a signal.
-    questions?.close();
+    late = questions?.close() === "stopped";
   }
+  return late ? null : chosen;
 }
 
 function productLine(state: Facts["products"][number]): string {
@@ -291,7 +437,7 @@ function productLine(state: Facts["products"][number]): string {
   return state.kind === "elsewhere" ? texts.fromElsewhere(state.id, state.path) : "";
 }
 
-function unreadable(list: SkillList, facts: Facts): string {
+function unreadable(list: List, facts: Facts): string {
   if (list.kind !== "core-too-old") return texts.SKILLS_UNREADABLE;
   const manager = facts.manager.usable ? facts.manager.name : "npm";
   return texts.coreTooOldForSkills(manager, facts.system.platform);
@@ -389,7 +535,8 @@ function lastScreen(
   chosen: Selection,
   done: readonly string[],
   outcomes: ReadonlyMap<AgentId, readonly string[]>,
-  list: SkillList | null,
+  marketplaces: Marketplaces,
+  list: List | null,
 ): string {
   const failed = chosen.missing.length > 0;
   const skillNames = chosen.skills.map((skill) => skill.name);
@@ -400,7 +547,8 @@ function lastScreen(
   });
   const items = [...done.filter((name) => name !== "Bun"), ...done.filter((name) => name === "Bun"), ...skills];
   const plugged = agents.filter((id) => outcomes.has(id));
-  const changed = items.length > 0 || plugged.length > 0;
+  const restarted = agents.filter((id) => outcomes.has(id) || marketplaces.updated.has(id));
+  const changed = items.length > 0 || restarted.length > 0;
   let text = "";
   if (failed) text += texts.INCOMPLETE + (items.length > 0 ? texts.installedSoFar(items) : "") + texts.NOT_INSTALLED + chosen.missing.join("");
   else if (!changed) text += texts.NOTHING_TO_CHANGE;
@@ -409,7 +557,12 @@ function lastScreen(
     const paned = chosen.products.filter((id) => PRODUCT_PLUGINS[id] !== undefined);
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
-  if (plugged.length > 0) text += texts.restart(plugged);
+  for (const id of agents) {
+    if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id);
+    if (marketplaces.stale.has(id)) text += texts.refreshFailed(id, outcomes.get(id) ?? []);
+    if (marketplaces.updated.has(id)) text += texts.alsoUpdated(id);
+  }
+  if (restarted.length > 0) text += texts.restart(restarted);
   if (facts.agents.length === 0 && options.agents?.length !== 0) text += texts.NO_AGENT;
   if (list?.kind === "read" && list.withoutDetails.length > 0) text += texts.withoutDetails(list.withoutDetails);
   if (facts.newerCore !== null && facts.manager.usable)
@@ -439,20 +592,20 @@ function agentParts(packageRoot: string): Pick<SetupDeps, "agents" | "readSkills
 /** The real parts. `packageRoot` is Core's own folder, the one with `dist/`. */
 export function realSetupDeps(packageRoot: string, lookup: Partial<ManagerEnv> = {}): SetupDeps {
   const env: ManagerEnv = { packageRoot, platform: process.platform, ...lookup };
-  const failed = (error: string): AsyncStartResult => ({ outcome: "failed", status: null, stdout: "", stderr: "", error, tries: 1 });
+  const failed = (error: string): AsyncStartResult => ({ outcome: "failed", status: null, stdout: "", stderr: "", error, ending: "own", tries: 1 });
   return {
     probe: realProbe(env),
     installer: realInstallerDeps({ packageRoot }),
     ...agentParts(packageRoot),
     openQuestions: () => openQuestions(process.stdin, process.stdout),
-    prepareInstall: (manager, args) => {
+    prepareInstall: (manager, args, watch) => {
       const file = managerExecutable(manager, env);
       if (file === null) return async () => failed(`'${manager}' is not on PATH`);
       try {
-        const planned = planLaunch(file, args, env);
+        const planned = planLaunch(file, manager === "npm" ? [...args, ...NPM_INSTALL_LIMITS] : args, env);
         const windowsVerbatimArguments = planned.windowsVerbatimArguments ?? false;
         // Core's own folder, so that a project's .npmrc can't redirect it.
-        return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, timeoutMs: INSTALL_MS, windowsVerbatimArguments }, env);
+        return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, neverForce: watch, windowsVerbatimArguments }, env);
       } catch (error) {
         if (!(error instanceof LaunchRefusedError)) throw error;
         const { message } = error;

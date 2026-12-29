@@ -9,7 +9,7 @@
  */
 import type { AddPlan, InstallerDeps, InstallerIo } from "../installer/install.js";
 import type { UsableManager } from "../installer/package-manager.js";
-import type { AsyncStartResult } from "../launcher/start-program.js";
+import type { AsyncStartResult, NeverForce } from "../launcher/start-program.js";
 
 export type ProductId = "tasks" | "context" | "tracker";
 export type AgentId = "claude" | "codex";
@@ -79,7 +79,7 @@ export interface Facts {
   readonly newerCore: string | null;
   readonly manager:
     | { readonly usable: true; readonly name: UsableManager; readonly version: string }
-    | { readonly usable: false; readonly name: OtherTool };
+    | { readonly usable: false; readonly name: OtherTool; readonly version: string };
   readonly gitVersion: string;
   /** One per product, in the order they are asked about. */
   readonly products: readonly ProductState[];
@@ -111,7 +111,7 @@ export interface Probe {
     readonly linuxIds: readonly string[];
   };
   /** The version a program on PATH names, or null when it isn't there. */
-  version(command: "git" | "npm" | "bun"): string | null;
+  version(command: "git" | "npm" | "bun" | OtherTool): string | null;
   onPath(command: string): boolean;
   writable(folder: string): boolean;
   /** True when the folder lies inside the project folder setup was started in. */
@@ -188,7 +188,11 @@ export type AgentAction =
   | { readonly kind: "plugin"; readonly name: string };
 
 export type ActionResult =
-  | { readonly kind: "done" }
+  /**
+   * `alsoUpdated`: the marketplace action changed the version of a plugin of
+   * `opum` that was installed before (Codex does, Claude Code does not).
+   */
+  | { readonly kind: "done"; readonly alsoUpdated?: boolean }
   | { readonly kind: "failed"; readonly tries: number }
   | { readonly kind: "timed-out"; readonly tries: number }
   /** A marketplace named `opum` points elsewhere and is left alone. */
@@ -257,7 +261,7 @@ export interface SetupDeps extends CheckDeps {
    * Plan the start of an npm or bun install, its output kept. Planning
    * may block, so all are planned before anything runs side by side.
    */
-  prepareInstall(manager: UsableManager, args: readonly string[]): () => Promise<AsyncStartResult>;
+  prepareInstall(manager: UsableManager, args: readonly string[], watch: NeverForce): () => Promise<AsyncStartResult>;
   readonly readSkills: ReadSkills;
   openQuestions(): Questions;
 }

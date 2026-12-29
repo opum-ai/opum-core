@@ -355,6 +355,9 @@ function refuseDeprecated(
   return exitCodes.validationOrDrift;
 }
 
+/** For this one command: npm gives up after 2 minutes of silence, with one retry. */
+export const NPM_INSTALL_LIMITS: readonly string[] = ["--fetch-timeout=120000", "--fetch-retries=1"];
+
 /** The install subcommand plus the fixed flags and validated specs. */
 function installArgs(manager: PackageManager, specs: readonly string[]): string[] {
   const verb = manager === "npm" ? "install" : "add";
