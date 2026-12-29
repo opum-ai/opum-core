@@ -1,0 +1,186 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { spawn, spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, sep } from "node:path";
+
+// OCORE-92: `opum update` waits for npm after Ctrl-C. The installs are real
+// programs started by startProgramAsync. A test can't type Ctrl-C into a
+// Windows console, so there the signal is raised inside Core's own process.
+
+const base = realpathSync(mkdtempSync(join(tmpdir(), "ocore92-")));
+const repository = join(__dirname, "..");
+const node = spawnSync("node", ["-p", "process.execPath"], { encoding: "utf8" }).stdout.trim();
+const posix = process.platform !== "win32";
+
+/** `updateAllWaiting` with two pairs to update, and the presses the spec asks for. */
+const HARNESS = `
+const { existsSync, writeFileSync, appendFileSync, unlinkSync } = require("node:fs");
+const { updateAllWaiting } = require("./installer/install.js");
+const { startProgramAsync } = require("./launcher/start-program.js");
+const spec = JSON.parse(process.argv[2]);
+const up = __dirname + "/up";
+let out = "";
+const write = (text) => (out += text);
+const sink = { stdout: { write }, stderr: { write } };
+const deps = {
+  platform: spec.platform,
+  detect: () => ({ ok: true, manager: spec.manager }),
+  installedVersion: (_manager, name) => (name === "@opum-ai/core" ? null : "1.0.0"),
+  versionInfo: () => ({ version: "1.0.2", deprecated: false }),
+  prepare: (_manager, args, watch) => () => {
+    appendFileSync(__dirname + "/started", args.join(" ") + "\\n");
+    return startProgramAsync(process.execPath, [__dirname + "/install.js", spec.mode], { cwd: __dirname, neverForce: watch }, {});
+  },
+  whole: () => spec.whole,
+};
+const press = () => (process.platform === "win32" ? process.emit("SIGINT", "SIGINT") : process.kill(process.pid, "SIGINT"));
+let pressed = 0;
+const timer = setInterval(() => {
+  if (!spec.presses || !existsSync(up)) return;
+  clearInterval(timer);
+  press();
+  pressed = 1;
+  if (spec.presses === 2) setTimeout(press, 1500);
+}, 20);
+updateAllWaiting(sink, deps).then((code) => {
+  clearInterval(timer);
+  console.log(JSON.stringify({ code, out, finished: existsSync(__dirname + "/finished") }));
+});
+`;
+
+/** `tidy` goes on past every ask and ends by itself; `stuck` never does. */
+const INSTALL = `
+const { writeFileSync } = require("node:fs");
+const mode = process.argv[2];
+if (mode === "tidy" || mode === "stuck") for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {});
+writeFileSync(__dirname + "/up", "");
+if (mode === "stuck") setTimeout(() => {}, 60000);
+else if (mode === "tidy") setTimeout(() => writeFileSync(__dirname + "/finished", ""), 2000);
+else process.exitCode = mode === "fail" ? 3 : 0;
+`;
+
+beforeAll(() => {
+  const tsc = join(repository, "node_modules", "typescript", "bin", "tsc");
+  const built = spawnSync(node, [tsc, "-p", join(repository, "tsconfig.build.json"), "--outDir", base], { encoding: "utf8" });
+  if (built.status !== 0) throw new Error(built.stdout + built.stderr);
+  writeFileSync(join(base, "harness.js"), HARNESS);
+  writeFileSync(join(base, "install.js"), INSTALL);
+}, 60_000);
+
+afterAll(() => {
+  rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
+
+function update(mode: string, presses: number, more: object = {}) {
+  for (const file of ["up", "finished", "started"]) rmSync(join(base, file), { force: true });
+  const spec = { mode, presses, manager: "npm", platform: "linux", whole: true, ...more };
+  const done = spawnSync(node, [join(base, "harness.js"), JSON.stringify(spec)], { encoding: "utf8", timeout: 40_000 });
+  expect(done.stderr).toBe("");
+  const started = readFileSync(join(base, "started"), "utf8").trim().split("\n");
+  return { ...(JSON.parse(done.stdout) as { code: number; out: string; finished: boolean }), started };
+}
+
+const WAIT = "Waiting for npm to finish cleanly. This can take a few minutes. Press Ctrl-C again to stop at once.\n";
+const NOT_TRIED = "Opum Tracker was not tried, because the update before it failed.\n";
+const GO_ON = "To go on, run: opum update\n";
+
+test("one press: the install ends by itself, nothing new starts, exit 130", () => {
+  const got = update("tidy", 1);
+  expect([got.code, got.finished, got.started.length]).toEqual([130, true, 1]);
+  expect(got.out).toBe(`\n${WAIT}Stopped.\n${NOT_TRIED}${GO_ON}`);
+}, 60_000);
+
+test("two presses: it ends at once, and the last lines name what may not start and the repair", () => {
+  const got = update("stuck", 2, { whole: false });
+  expect([got.code, got.started.length]).toEqual([130, 1]);
+  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const broken = (name: string) => `${name} may not start now. To repair it, run:\n${repair}`;
+  expect(got.out).toBe(`\n${WAIT}Stopped.\n${NOT_TRIED}${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
+}, 60_000);
+
+test("on Windows the window is to stay open and the repair names npm.cmd; Bun is named as Bun", () => {
+  const windows = update("tidy", 1, { platform: "win32", whole: false });
+  expect(windows.out).toStartWith(`\n${WAIT.replace("Press", "Keep this window open. Press")}`);
+  expect(windows.out).toContain("  npm.cmd install -g --ignore-scripts @opum-ai/context@1.0.2");
+  const bun = update("tidy", 1, { manager: "bun", whole: false });
+  expect(bun.out).toStartWith(`\n${WAIT.replace("npm", "Bun")}`);
+  expect(bun.out).toContain("  bun add -g --ignore-scripts @opum-ai/context@1.0.2");
+}, 90_000);
+
+test("without a press both pairs are installed, and a failure reads as before", () => {
+  const ok = update("ok", 0);
+  expect([ok.code, ok.out]).toEqual([0, ""]);
+  expect(ok.started.map((line) => line.endsWith("--fetch-timeout=120000 --fetch-retries=1"))).toEqual([true, true]);
+  const failed = update("fail", 0);
+  expect([failed.code, failed.started.length]).toEqual([3, 1]);
+  expect(failed.out).toBe(`opum: Opum Context and Opum Tasks: npm ended with an error. To try again:\n    opum update\n${NOT_TRIED}`);
+}, 90_000);
+
+// The command itself, with the real npm: its global folder, home, cache and
+// config all in a temporary folder, and a download that stalls.
+test.skipIf(!posix)("opum update with a stalled download: the first press waits, the second ends it", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ocore92-npm-")));
+  let stalled = () => {};
+  const download = new Promise<void>((resolve) => (stalled = resolve));
+  const server = createServer((request, response) => {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const name = decodeURIComponent(request.url!.slice(1).split("?")[0]!);
+    if (name.endsWith(".tgz")) {
+      response.writeHead(200, { "content-length": "100000" }).write("x");
+      return stalled();
+    }
+    const version = name.endsWith("core") ? "1.0.3" : "1.0.1";
+    const versions = { [version]: { name, version, dist: { tarball: `${url}/t.tgz`, shasum: "0".repeat(40) } } };
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ name, "dist-tags": { latest: version }, versions }));
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const prefix = join(home, "prefix");
+    const scope = join(prefix, "lib", "node_modules", "@opum-ai");
+    const core = join(scope, "core");
+    mkdirSync(join(scope, "tracker", "bin"), { recursive: true });
+    mkdirSync(join(prefix, "bin"), { recursive: true });
+    writeFileSync(join(scope, "tracker", "package.json"), JSON.stringify({ name: "@opum-ai/tracker", version: "1.0.0", bin: { "opum-tracker": "bin/t.js" } }));
+    writeFileSync(join(scope, "tracker", "bin", "t.js"), "");
+    symlinkSync(join(scope, "tracker", "bin", "t.js"), join(prefix, "bin", "opum-tracker"));
+    cpSync(join(repository, "bin"), join(core, "bin"), { recursive: true });
+    cpSync(base, join(core, "dist"), { recursive: true });
+    writeFileSync(join(core, "package.json"), JSON.stringify({ name: "@opum-ai/core", version: "1.0.3" }));
+    writeFileSync(join(home, "npmrc"), "");
+    const npm = Bun.which("npm")!;
+    const env = {
+      HOME: home,
+      PATH: [dirname(npm), dirname(node), "/usr/bin", "/bin"].join(delimiter),
+      npm_config_prefix: prefix,
+      npm_config_cache: join(home, "cache"),
+      npm_config_userconfig: join(home, "npmrc"),
+      npm_config_registry: `http://127.0.0.1:${(server.address() as { port: number }).port}/`,
+      npm_config_update_notifier: "false",
+    };
+    const root = spawnSync(npm, ["root", "-g"], { env, cwd: home, encoding: "utf8" }).stdout.trim();
+    console.log(`npm ${npm}, global folder ${root}`);
+    expect(root.startsWith(home + sep)).toBe(true);
+    const child = spawn(node, [join(core, "bin", "opum.cjs"), "update"], { env, cwd: home, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.stderr.on("data", (chunk) => (out += chunk));
+    const ended = new Promise<number | null>((resolve) => child.on("close", resolve));
+    await download;
+    await Bun.sleep(500);
+    child.kill("SIGINT");
+    await Bun.sleep(1500);
+    expect([child.exitCode, out]).toEqual([null, `\n${WAIT}`]);
+    child.kill("SIGINT");
+    expect(await ended).toBe(130);
+    expect(out).toContain("Stopped.\n");
+    expect(out).toEndWith(GO_ON);
+    expect(existsSync(join(scope, "tracker", "bin", "t.js")) || out.includes("Opum Tracker may not start now.")).toBe(true);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}, 60_000);
