@@ -13,11 +13,11 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { coreVersionAgrees, expectedChecks, pluginState, productVersionAgrees, ranAsExpected } from "./judge.mjs";
+import { coreVersionAgrees, expectedChecks, mainSkillLoaded, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
 
 const WINDOWS = process.platform === "win32";
 const here = dirname(fileURLToPath(import.meta.url));
@@ -76,8 +76,13 @@ function removeWorlds() {
   const left = worlds.splice(0);
   if (KEEP) return;
   for (const folder of left) {
-    rmSync(folder, { recursive: true, force: true });
-    console.log(`removed ${folder}`);
+    // Windows keeps a file busy for a moment after its program has ended. A folder left behind is no failure.
+    try {
+      rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      console.log(`removed ${folder}`);
+    } catch (error) {
+      console.log(`could not remove ${folder}: ${error.message}`);
+    }
   }
 }
 /** A stop that still leaves the made-up computers clean. */
@@ -157,16 +162,26 @@ const PROBE = /^(-o ?\S+ |-T )*git@github\.com *$/;
 const allowed = ([parent, args]) =>
   PROBE.test(args) && /(^| )-T /.test(args) && !/opum/i.test(args) && !/opum\.cjs|install\.(sh|ps1)/.test(parent);
 const callsIn = (logs) => logs.filter((log) => existsSync(log))
-  .flatMap((log) => readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean).map((line) => line.split("\t")));
+  .flatMap((log) => readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean).map((line) => {
+    const [parent, args = ""] = line.split("\t");
+    // Windows hands on each argument in its quotes.
+    return [parent, WINDOWS ? args.replaceAll('"', "") : args];
+  }));
 const sshLogs = [];
 
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
-async function world(agents) {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "opum-check-")));
+async function world(agents, usersOwnCodex = false) {
+  // The native form also turns a short Windows name (RUNNER~1) into the full one, as where.exe prints it.
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), "opum-check-")));
   worlds.push(base);
   const home = join(base, "home");
   const prefix = join(base, "prefix");
-  for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh")]) mkdirSync(folder);
+  // Codex on Windows asks Windows for the user's folder and doesn't look at USERPROFILE, so a made-up
+  // home is told to it by name; CODEX_HOME has to be there. On GitHub's machines one world leaves the
+  // name out and so uses the folder that a person's Codex uses.
+  const own = WINDOWS && usersOwnCodex && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+  const codexHome = own ? join(homedir(), ".codex") : join(home, ".codex");
+  for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh"), ...(WINDOWS && !own ? [codexHome] : [])]) mkdirSync(folder);
   const ssh = standIn(base);
   const bin = WINDOWS ? prefix : join(prefix, "bin");
   const system = WINDOWS
@@ -194,9 +209,10 @@ async function world(agents) {
       USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
       TEMP: join(base, "tmp"), TMP: join(base, "tmp"), SystemRoot: process.env.SystemRoot,
       ComSpec: process.env.ComSpec, PATHEXT: process.env.PATHEXT, ProgramFiles: process.env.ProgramFiles,
+      ...(!own && { CODEX_HOME: codexHome }),
     }),
   };
-  const at = { base, home, prefix, env, agents, earlier: new Set(processes().map(([id]) => id)) };
+  const at = { base, home, prefix, codexHome, env, agents, earlier: new Set(processes().map(([id]) => id)) };
   // Every ssh on the path: the stand-in first, and on Windows no ssh.exe at all,
   // which a program would start in place of a .cmd file.
   const found = spawnSync(WINDOWS ? "where.exe" : "which", WINDOWS ? ["ssh"] : ["-a", "ssh"], { env, encoding: "utf8" })
@@ -297,6 +313,16 @@ function install(at, options, shell = SHELLS[0]) {
   return call(where(file, at.env) || file, argv, { env: at.env, cwd: at.home, timeout: 900_000 });
 }
 
+/**
+ * A script that stops. In PowerShell without a window it throws, and the process then ends with 1
+ * whatever the code was; its message names the code.
+ */
+function stoppedWith(what, done, code) {
+  if (!WINDOWS) return same(`${what}: exit code`, done.code, code, done.out);
+  report(done.code === 1 && done.out.includes(`stopped with code ${code}.`), `${what}: exit code`,
+    `got ${done.code}, expected 1 and "stopped with code ${code}."`, done.out);
+}
+
 /** The same in a terminal, with typed answers. A step: [wait for, type, seconds first]. */
 async function typed(at, steps) {
   const [file, argv] = scriptCommand(SHELLS[0], []);
@@ -393,7 +419,8 @@ function contents(...folders) {
   const hash = createHash("sha256");
   let files = 0;
   const walk = (folder) => {
-    if (!existsSync(folder)) return;
+    // PowerShell keeps caches of its own there and writes them at every start.
+    if (!existsSync(folder) || folder.endsWith(join("AppData", "Local", "Microsoft"))) return;
     // The two settings files are named directly.
     if (!statSync(folder).isDirectory()) {
       files += 1;
@@ -476,17 +503,44 @@ function pluginFiles(root, id) {
     readdirSync(versions, { recursive: true }).some((path) => /(^|[\\/])\.(claude|codex)-plugin[\\/]plugin\.json$/.test(String(path)));
 }
 
+/** What there is of a plugin below an agent's folder, for a log that says its files are missing. */
+function traces(root, id) {
+  if (!existsSync(root)) return `there is no ${root}`;
+  const found = readdirSync(root, { recursive: true }).map(String).filter((path) => path.includes(`opum-${id}`));
+  return `below ${root}: ${found.length} paths with opum-${id}: ${found.slice(0, 12).join(" | ")}`;
+}
+
+/**
+ * What Codex itself says it hands to its model, without asking one: every skill it loaded, with its
+ * file. That a plugin is listed as enabled doesn't show that its skills are loaded.
+ */
+async function loadedByCodex(at) {
+  const done = await run(at, "codex", ["debug", "prompt-input"]);
+  const loaded = done.code === 0 ? skillFiles(done.stdout) : new Map();
+  if (loaded.size === 0) console.log(`codex debug prompt-input: exit code ${done.code}, no skill read\n${done.out.slice(-2000)}`);
+  return loaded;
+}
+
 /** A plugin that isn't installed or isn't enabled is red; so is an unreadable list. */
 async function listed(at, what) {
   for (const agent of at.agents) {
     const done = await run(at, agent, ["plugin", "list", "--json"]);
     same(`${what}: exit code of ${agent} plugin list`, done.code, 0, done.out);
+    const loaded = agent === "codex" ? await loadedByCodex(at) : null;
     for (const id of PRODUCTS.split(",")) {
       const state = pluginState(agent, done.stdout, id);
       same(`${what}: ${agent} has opum-${id} installed and enabled`, state, "installed",
         `its answer is ${state}\n${done.stdout.slice(-2000)}`);
-      report(pluginFiles(join(at.home, agent === "claude" ? ".claude" : ".codex", "plugins"), id),
-        `${what}: the files of opum-${id} for ${agent} are there`);
+      const folder = agent === "claude" ? join(at.home, ".claude") : at.codexHome;
+      if (agent === "claude") {
+        const there = pluginFiles(join(folder, "plugins"), id);
+        report(there, `${what}: the files of opum-${id} for claude are there`, there ? "looked for its plugin.json" : traces(folder, id));
+        continue;
+      }
+      const files = loaded.get(`opum-${id}`) ?? [];
+      const missing = files.filter((file) => !existsSync(file));
+      report(mainSkillLoaded(files, at.codexHome, id) && missing.length === 0, `${what}: codex loads the skills of opum-${id}`,
+        `${files.length} loaded, ${missing.length} of their files missing${files.length ? `, the first is ${files[0]}` : ""}`, traces(folder, id));
     }
   }
 }
@@ -556,12 +610,12 @@ const scenarios = {
     // The script itself stops at an option it doesn't know, before it installs.
     const option = await world(["claude"]);
     const unknown = await install(option, ["--yes", "--no-such-option"]);
-    same("an option that doesn't exist: exit code", unknown.code, 2, unknown.out);
+    stoppedWith("an option that doesn't exist", unknown, 2);
     same("an option that doesn't exist: Core installed", present(option, "core"), false);
     // Setup refuses a product it doesn't know.
     const product = await world(["claude"]);
     const done = await install(product, ["--yes", "--products", "no-such-product"]);
-    same("a product that doesn't exist: exit code", done.code, 2, done.out);
+    stoppedWith("a product that doesn't exist", done, 2);
     holds("a product that doesn't exist: the refusal", done.out, "no-such-product");
     for (const id of PRODUCTS.split(",")) same(`a product that doesn't exist: ${id} installed`, present(product, id), false);
   },
@@ -578,7 +632,7 @@ const scenarios = {
   async yes() {
     const at = await world(["claude", "codex"]);
     for (const [index, shell] of SHELLS.entries()) {
-      const one = index === 0 ? at : await world(["claude", "codex"]);
+      const one = index === 0 ? at : await world(["claude", "codex"], true);
       const first = await install(one, withProducts, shell);
       same(`--yes through ${shell}: exit code`, first.code, 0, first.out);
       doneWords(`--yes through ${shell}`, first.out, PRODUCTS);
@@ -587,13 +641,13 @@ const scenarios = {
     }
     const before = installedFiles(at);
     console.log("compared on the second run: the global folder, the plugins and settings of both agents, " +
-      "and the home folder; the agents' own state, history and telemetry are left out (rewritten on every start)");
+      "and the home folder; the agents' own state, history and telemetry, and Windows' caches in AppData\\Local\\Microsoft, are left out (rewritten on every start)");
     const second = await install(at, withProducts);
     same("second run: exit code", second.code, 0, second.out);
     doneWords("second run", second.out, PRODUCTS);
     for (const id of PRODUCTS.split(","))
       report(second.out.includes(`Opum ${NAMES[id]} `) && second.out.includes("is already installed"),
-        `second run: ${NAMES[id]} is already installed`, second.out);
+        `second run: ${NAMES[id]} is already installed`, `looked for it in ${second.out.length} characters`, second.out);
     const after = installedFiles(at);
     report(before.files > 0, "second run: files to compare", before.files);
     same(`second run: contents of ${after.files} installed files`, after.digest.slice(0, 16), before.digest.slice(0, 16));
@@ -615,7 +669,7 @@ const scenarios = {
     await fetch(`${server}/__stall?@opum-ai/context/-/`);
     const done = await install(at, withProducts);
     await fetch(`${server}/__stall`);
-    same("stalled download: exit code", done.code, 6, done.out);
+    stoppedWith("stalled download", done, 6);
     holds("stalled download: the last screen", done.out, "Not installed");
     same("stalled download: exit code of opum --version", (await run(at, "opum", ["--version"])).code, 0);
     await noneLeft("stalled download", at);
@@ -659,7 +713,9 @@ const scenarios = {
       ["Installing Opum Context", "\x03", 5], ["", "\x03", 3],
     ]);
     await fetch(`${server}/__stall`);
-    same("Ctrl-C during an install: exit code", forced.code, 130, forced.out);
+    // During an install Windows sends Ctrl-C to PowerShell too, which then ends with 1.
+    report(forced.code === (WINDOWS ? 1 : 130) && forced.out.includes("Stopped."), "Ctrl-C during an install: exit code",
+      `got ${forced.code}, expected ${WINDOWS ? 1 : 130} and "Stopped."`, forced.out);
     await noneLeft("Ctrl-C during an install", busy);
   },
   // Linux only, once: Tracker, with Bun from npm.

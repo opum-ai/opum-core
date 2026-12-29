@@ -6,3 +6,5 @@ export function coreVersionAgrees(expected: string, printed: string): boolean;
 export function productVersionAgrees(expected: string, printed: string): boolean;
 export function expectedChecks(name: string, options: { readonly shells: number; readonly products: number }): number;
 export function ranAsExpected(ran: number, expected: number): boolean;
+export function skillFiles(answer: string): Map<string, string[]>;
+export function mainSkillLoaded(files: readonly string[], codexHome: string, id: string): boolean;
