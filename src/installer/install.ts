@@ -79,7 +79,8 @@ export interface InstallerDeps {
     packageName: string,
     version?: string,
     timeoutMs?: number,
-  ): VersionInfo | null;
+    // null: the lookup failed. undefined: it answered with something unreadable.
+  ): VersionInfo | null | undefined;
   /** Decides how a printed command is spelled; this machine's when left out. */
   readonly platform?: NodeJS.Platform | undefined;
   installedVersion(manager: PackageManager, packageName: string): string | null;
@@ -496,7 +497,7 @@ export function planAdd(id: string, io: InstallerIo, deps: InstallerDeps): AddPl
         // The mate's version is a registry version too, so read its metadata:
         // a pair-locked install must not take a deprecated version either.
         const info = deps.versionInfo(manager, module.packageName, mateVersion);
-        if (info === null || info.version !== mateVersion) {
+        if (info == null || info.version !== mateVersion) {
           io.stderr.write(
             `opum: could not read the registry metadata for ${module.packageName}@${mateVersion} from ${manager}; refusing to install an unverified version\n`,
           );
@@ -510,7 +511,7 @@ export function planAdd(id: string, io: InstallerIo, deps: InstallerDeps): AddPl
   }
   if (version === null) {
     const info = deps.versionInfo(manager, module.packageName);
-    if (info === null) {
+    if (info == null) {
       // No unpinned fallback: an install whose version we could not read must
       // refuse, naming the package and the manager (opum-doc review of #10).
       io.stderr.write(
@@ -580,13 +581,13 @@ export function updateAll(
   const watched: InstallerDeps = {
     ...deps,
     versionInfo: (manager, packageName, version) => {
-      let info: VersionInfo | null = null;
+      let info: VersionInfo | null | undefined = null;
       if (left > 0) {
         const began = Date.now();
         info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left));
         left -= Date.now() - began;
       }
-      if (info === null) unread = true;
+      if (info == null) unread = true;
       return info;
     },
   };
@@ -599,8 +600,15 @@ export function updateAll(
 const CORE_PACKAGE = "@opum-ai/core";
 
 /** What the version lookups of one `opum update` may take together, and one of them. */
-const LOOKUPS_TIMEOUT_MS = 15_000;
+const LOOKUPS_TIMEOUT_MS = 40_000;
 const LOOKUP_TIMEOUT_MS = 10_000;
+
+/** One retry after half a second, in place of npm's two after 10 s and more. */
+const NPM_LOOKUP_RETRY = [
+  "--fetch-retries=1",
+  "--fetch-retry-mintimeout=500",
+  "--fetch-retry-maxtimeout=500",
+];
 
 /** For this one command: npm gives up after 2 minutes of silence, with one retry. */
 const NPM_INSTALL_LIMITS = ["--fetch-timeout=120000", "--fetch-retries=1"];
@@ -639,7 +647,7 @@ function noteNewerCore(manager: UsableManager, io: InstallerIo, deps: InstallerD
   const current = deps.installedVersion(manager, CORE_PACKAGE);
   if (current === null || !isExactVersion(current)) return;
   const latest = deps.versionInfo(manager, CORE_PACKAGE);
-  if (latest === null || latest.deprecated || !isExactVersion(latest.version)) return;
+  if (latest == null || latest.deprecated || !isExactVersion(latest.version)) return;
   if (isNewerVersion(latest.version, current)) {
     const platform = deps.platform ?? process.platform;
     io.stdout.write(coreBehind(latest.version, current, manager, platform));
@@ -769,10 +777,12 @@ function pairTarget(
   const infos: { module: KnownModule; info: VersionInfo }[] = [];
   for (const module of fullPair) {
     const info = deps.versionInfo(manager, module.packageName);
-    if (info === null) {
+    if (info == null) {
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
       );
+      // Not after an answer that was merely unreadable.
+      if (info === null) io.stderr.write("Check your connection, then run opum update again.\n");
       return { ok: false, exitCode: 1 };
     }
     if (!isExactVersion(info.version))
@@ -941,10 +951,11 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
           : manager === "npm"
             ? ["view", "-g", spec, "version", "deprecated", "--json"]
             : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
-      // npm then ends by itself, also where a wrapper or cmd.exe runs it and the
-      // limit reaches only that. A retry would start after the limit anyway.
+      // One quick retry for a dropped connection or a busy registry. npm also
+      // ends by itself where a wrapper or cmd.exe runs it and the limit reaches
+      // only that.
       if (manager === "npm" && timeoutMs !== undefined)
-        args.push("--fetch-retries=0", `--fetch-timeout=${timeoutMs}`);
+        args.push(...NPM_LOOKUP_RETRY, `--fetch-timeout=${timeoutMs}`);
       const executable = timeoutMs === undefined ? null : managerExecutable(manager, env);
       const result =
         executable === null
@@ -953,7 +964,7 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
       if (result.status !== 0) return null;
       // Strip exactly one trailing newline (LF or CRLF). Any other whitespace
       // or text survives and makes parseVersionInfo refuse, never accept.
-      return parseVersionInfo(trimTrailingNewline(result.stdout));
+      return parseVersionInfo(trimTrailingNewline(result.stdout)) ?? undefined;
     },
     installedVersion: (manager, packageName) => {
       const root = globalRoot(manager, env);
