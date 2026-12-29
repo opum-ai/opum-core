@@ -540,7 +540,8 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     const pkg = join(base, "package");
     mkdirSync(pkg);
     writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "opum-policy-probe", version: "9.9.9", bin: { opum: "cli.cjs" } }));
-    writeFileSync(join(pkg, "cli.cjs"), 'if (process.argv[2] === "--version") process.stdout.write("9.9.9\\n"); else process.exitCode = 7;\n');
+    // Without its first line npm's opum.cmd wouldn't start Node.js.
+    writeFileSync(join(pkg, "cli.cjs"), '#!/usr/bin/env node\nif (process.argv[2] === "--version") process.stdout.write("9.9.9\\n"); else process.exitCode = 7;\n');
     const home = join(base, "home");
     mkdirSync(home);
     const prefix = join(base, "prefix");
