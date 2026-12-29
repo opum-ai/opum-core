@@ -151,15 +151,30 @@ test("the stops end with 'Nothing was changed.', and a long skill name keeps one
 
 test("2.9 to 2.11, --dry-run, help and wrong options", () => {
   expect(t.dryRun(["npm install -g --ignore-scripts @opum-ai/tasks@1.0.2"], ["Opum Tracker 1.0.0"])).toBe(screen(
-    "Opum setup --dry-run: nothing is changed.",
-    "",
     "Setup would run:",
     "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
     "Already right:",
     "  Opum Tracker 1.0.0",
     "",
   ));
-  expect(t.HELP.split("\n")).toHaveLength(16);
+  expect(t.HELP).toBe(screen(
+    "Usage: opum setup [options]",
+    "",
+    "Installs Opum's products, and its plugins for Claude Code and Codex.",
+    "It asks before it installs. You can run it again at any time.",
+    "",
+    "Options:",
+    "  --yes               Don't ask. Installs Tasks, Context, and Tracker if Bun is there",
+    "  --products <list>   tasks, context, tracker, or none",
+    "  --skills <list>     Names of skills, all, or none",
+    "  --agents <list>     claude, codex",
+    "  --no-agents         Leave the coding agents alone",
+    "  --dry-run           Show the steps, change nothing",
+    "  --help              Print this help",
+    "",
+    "Lists are separated by commas: --products tasks,context",
+    "",
+  ));
   expect(
     t.unknownOption("--product") + t.unknownProduct("lore") + t.skillHeld("diagram-skills") +
       t.skillForOneAgent("yaml-lsp", "claude", "codex") + t.agentNotFound("claude") + t.NO_TERMINAL,
@@ -172,6 +187,71 @@ test("2.9 to 2.11, --dry-run, help and wrong options", () => {
     "opum: setup has no terminal to ask questions. Run: opum setup --yes",
     "",
   ));
+});
+
+test("the other texts of section 2, word for word", () => {
+  const stop = (...text: string[]) => screen(...text, "", "Nothing was changed.", "");
+  const pairs: [string, string][] = [
+    [t.SUDO, stop("Please run this command again without sudo.", "Opum installs into your own folders and needs no administrator rights.")],
+    [t.ALPINE, stop("Opum doesn't run on Alpine Linux yet. It needs a Linux with glibc, such as Debian, Ubuntu or Fedora.")],
+    [t.unsupportedSystem("FreeBSD"), stop("Opum runs on macOS, Linux and Windows. This system is FreeBSD.")],
+    [t.unsupportedArch("ia32"), stop("Opum runs on x64 and arm64 processors. This Node.js is built for ia32.")],
+    [
+      t.nodeTooOld("20.20.2", { command: "brew install node" }),
+      stop("Opum needs Node.js 22 or newer. This computer has 20.20.2.", "Install it with:", "  brew install node", "Then open a new terminal and run the Opum command again."),
+    ],
+    [
+      t.npmNotWritable("/usr/local/lib/node_modules", "linux"),
+      stop(
+        "npm can't write to its global folder:", "  /usr/local/lib/node_modules", "Give npm a folder of your own:",
+        "  mkdir -p ~/.npm-global", "  npm config set prefix ~/.npm-global", '  export PATH="$HOME/.npm-global/bin:$PATH"',
+        "Add the last line to your shell's profile too, so that it stays.", "Or install Node.js with a version manager such as nvm or fnm.",
+        "Then run the Opum command again.",
+      ),
+    ],
+    [
+      t.npmNotWritable("C:\\n", "win32"),
+      stop(
+        "npm can't write to its global folder:", "  C:\\n", "Give npm a folder of your own:", '  mkdir "$HOME\\npm-global"',
+        '  npm.cmd config set prefix "$HOME\\npm-global"', '  $env:Path = "$HOME\\npm-global;$env:Path"',
+        "Add that folder to Path in the Windows settings too, so that it stays.", "Or install Node.js with a version manager such as nvm or fnm.",
+        "Then run the Opum command again.",
+      ),
+    ],
+    [
+      t.alreadyInstalled("tasks", "1.0.2") + t.newerProduct("tasks", "1.0.1", "1.0.2") + t.fromElsewhere("tasks", "/p"),
+      screen(
+        "Opum Tasks 1.0.2 is already installed.",
+        "Opum Tasks 1.0.1 is installed, and 1.0.2 is out. To update, run: opum update",
+        "Opum Tasks is already installed at /p. Setup leaves it as it is.",
+        "",
+      ),
+    ],
+    [
+      t.ANSWER_Y_OR_N + t.noSuchNumber("9") + t.NO_SKILLS_YET + t.NO_SKILLS_FOR_CODEX + t.STILL_DOWNLOADING.trim(),
+      screen(
+        "Please answer y or n.", "There is no number 9. Please try again.", "There are no extra skills to choose from yet.",
+        "There are no extra skills for Codex yet.", "(still downloading)",
+      ),
+    ],
+    [
+      t.NOTHING_TO_CHANGE + t.NO_AGENT + t.SKILLS_UNREADABLE + t.coreTooOldForSkills("bun", "linux"),
+      screen(
+        "", "Done. Nothing had to be changed.",
+        "Setup found no coding agent. After you install Claude Code or Codex, run: opum setup",
+        "A desktop app alone isn't enough. Setup needs the command claude or codex.",
+        "Setup can't read the list of skills from github.com right now, so it doesn't ask about skills.",
+        "To add some later, run: opum setup",
+        "This Opum Core is too old to read the list of skills, so setup doesn't ask about skills.",
+        "To update it, run: bun add -g @opum-ai/core@latest", "",
+      ),
+    ],
+    [t.PRODUCT_QUESTIONS.context, "Install Opum Context, your documents for people and agents? [Y/n] "],
+    [t.bunQuestion("1.2.0"), "Tracker needs Bun 1.3.14 or newer. You have 1.2.0. Install a newer Bun from npm now? [Y/n] "],
+    [t.found([]), "Found     no coding agent (looked for the commands claude and codex)\n"],
+    [t.unknownSkill("test-skill", ["a", "b"]), 'opum: --skills doesn\'t know "test-skill". Known: a, b.\n'],
+  ];
+  for (const [made, plan] of pairs) expect(made).toBe(plan);
 });
 
 test("the parts not built yet throw", () => {

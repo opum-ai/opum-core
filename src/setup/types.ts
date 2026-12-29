@@ -142,8 +142,10 @@ export interface Plan {
   readonly right: readonly ProductState[];
   /** Tracker without Bun. */
   readonly leftOut: readonly ProductId[];
-  /** `planAdd` refused these; they count as not installed. */
+  /** These count as not installed. */
   readonly refused: readonly ProductId[];
+  /** Tasks and Context to install, at different registry versions: both are refused. */
+  readonly outOfStep: readonly { readonly id: ProductId; readonly version: string }[];
 }
 
 // ---- questions.ts ----------------------------------------------------------

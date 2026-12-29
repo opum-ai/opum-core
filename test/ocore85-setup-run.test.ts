@@ -39,7 +39,7 @@ interface World {
   inProject?: boolean;
   manager?: ManagerDetection;
   installed?: Record<string, string>;
-  latest?: Record<string, VersionInfo>;
+  latest?: Record<string, VersionInfo | null>;
   elsewhere?: string[];
   agents?: AgentFound[];
   states?: Partial<Record<string, AgentState | null>>;
@@ -54,15 +54,18 @@ interface World {
 }
 
 async function setup(argv: string[], world: World = {}) {
-  const state = { out: "", err: "", installs: [] as string[], actions: [] as string[], asked: [] as string[], open: false };
+  const state = { out: "", err: "", installs: [] as string[], actions: [] as string[], asked: [] as string[], lookups: [] as string[], managers: [] as string[], open: false };
   const installer: InstallerDeps = {
     detect: () => world.manager ?? { ok: true, manager: "npm" },
     globalRoot: () => "/g/lib/node_modules",
     run: () => {
       throw new Error("setup starts its installs itself");
     },
-    versionInfo: (_manager, name) =>
-      world.latest?.[name] ?? (name === "@opum-ai/core" ? null : { version: "1.0.2", deprecated: false }),
+    versionInfo: (_manager, name) => {
+      state.lookups.push(name);
+      if (world.latest && name in world.latest) return world.latest[name] ?? null;
+      return { version: name === "@opum-ai/core" ? "1.0.3" : "1.0.2", deprecated: false };
+    },
     installedVersion: (_manager, name) => world.installed?.[name] ?? null,
     listOnPath: () => [],
     detectPresence: (id) => (world.elsewhere?.includes(id) ? { command: `opum-${id}`, path: `/other/${id}`, legacy: false } : null),
@@ -108,7 +111,8 @@ async function setup(argv: string[], world: World = {}) {
         close: () => void (state.open = false),
       };
     },
-    prepareInstall: (_manager, args) => async () => {
+    prepareInstall: (manager, args) => async () => {
+      state.managers.push(manager);
       expect(state.open).toBe(false);
       const spec = args[args.length - 1] as string;
       state.installs.push(spec);
@@ -334,6 +338,62 @@ test("the plan never installs Tracker without a Bun that suffices", () => {
     throw new Error("no version is looked up");
   });
   expect(plan).toMatchObject({ steps: [], leftOut: ["tracker"] });
+});
+
+const at = (version: string): VersionInfo => ({ version, deprecated: false });
+
+test("Tasks and Context are never installed at two versions", async () => {
+  const latest = { [PACKAGES.tasks]: at("1.0.3"), [PACKAGES.context]: at("1.0.2") };
+  const run = await setup(["--yes"], { latest, agents: [CLAUDE] });
+  expect([run.code, run.installs, run.actions]).toEqual([6, [], []]);
+  expect(run.err).toBe(
+    "opum: pair context+tasks is out of step on the registry (@opum-ai/tasks 1.0.3, @opum-ai/context 1.0.2); refusing to move them to different versions\n",
+  );
+  expect(run.out).toContain("    opum add context\n");
+  const owned = await setup(["--yes"], { latest, manager: { ok: false, kind: "yarn", detail: "/y" } });
+  expect([owned.code, /(tasks|context)@/.test(owned.out), owned.err.includes("out of step")]).toEqual([6, false, true]);
+});
+
+test("--dry-run starts with its title, and Bun is installed with npm whatever owns Core", async () => {
+  const bare = await setup(["--dry-run"]);
+  expect(bare.out).toBe(screen(
+    "Opum setup --dry-run: nothing is changed.",
+    "",
+    "Tracker was left out, because it needs Bun.",
+    "  npm install -g --allow-scripts=bun bun",
+    "  opum add tracker",
+    "Setup would run:",
+    "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+    "  npm install -g --ignore-scripts @opum-ai/context@1.0.2",
+  ));
+  const world: World = { manager: { ok: true, manager: "bun" }, bun: "1.2.0", terminal: true };
+  const shown = await setup(["--dry-run"], world);
+  expect(shown.out).toContain("  npm install -g --allow-scripts=bun bun\n  bun add -g");
+  const run = await setup([], world);
+  expect(run.managers).toEqual(["bun", "bun", "npm", "bun"]);
+});
+
+test("another tool's commands name exact versions, under the rules of opum add", async () => {
+  const manager: ManagerDetection = { ok: false, kind: "pnpm", detail: "/p" };
+  const run = await setup(["--yes"], { manager });
+  expect(run.out).toContain("    pnpm add -g @opum-ai/tasks@1.0.2\n");
+  expect(run.out).toContain(
+    "Tracker was left out, because it needs Bun.\n  npm install -g --allow-scripts=bun bun\n  pnpm add -g @opum-ai/tracker@1.0.2\n",
+  );
+  expect(run.out).not.toContain("opum add tracker");
+  for (const info of [at("0.9.0"), { version: "1.0.2", deprecated: true }, null]) {
+    const refused = await setup(["--yes"], { manager, latest: { [PACKAGES.tasks]: info } });
+    expect([refused.code, refused.out.includes("tasks@")]).toEqual([6, false]);
+    expect(refused.out).toContain("  Opum Tasks: no version could be installed (the message is above). To try again:\n    opum setup\n");
+  }
+});
+
+test("after one unread answer nothing more is looked up", async () => {
+  const offline = await setup(["--yes"], { latest: { [PACKAGES.tasks]: null, [PACKAGES.context]: null, "@opum-ai/core": null } });
+  expect([offline.code, offline.lookups, offline.installs]).toEqual([6, ["@opum-ai/core", "@opum-ai/tasks"], []]);
+  const installed = { [PACKAGES.tasks]: "1.0.0", [PACKAGES.context]: "1.0.0" };
+  const checked = await setup(["--yes"], { installed, latest: { [PACKAGES.tasks]: null } });
+  expect([checked.code, checked.lookups]).toEqual([0, ["@opum-ai/tasks"]]);
 });
 
 // The real probe and the real start, with stand-in programs only.

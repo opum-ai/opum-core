@@ -20,11 +20,12 @@ export const packageName = (id: ProductId): string => `@opum-ai/${id}`;
 /** A lookup for a remark may not hold setup up for longer. */
 const LOOKUP_MS = 10_000;
 
-/** The newer usable version of a package, or null. */
-function newer(installer: InstallerDeps, manager: UsableManager, name: string, current: string): string | null {
+/** The newer usable version of a package, or null; undefined when the registry gave no answer. */
+function newer(installer: InstallerDeps, manager: UsableManager, name: string, current: string): string | null | undefined {
   if (!isExactVersion(current)) return null;
   const latest = installer.versionInfo(manager, name, undefined, LOOKUP_MS);
-  if (latest === null || latest.deprecated || !isExactVersion(latest.version)) return null;
+  if (latest === null) return undefined;
+  if (latest.deprecated || !isExactVersion(latest.version)) return null;
   return isNewerVersion(latest.version, current) ? latest.version : null;
 }
 
@@ -83,11 +84,19 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     return stopped(managerRefusalText(detection, "add", undefined, installer));
   } else manager = { usable: false, name: detection.kind };
   const usable = manager.usable ? manager.name : null;
+  // Offline, each lookup takes its whole limit: after one unread answer, ask no more.
+  let unread = false;
+  const lookup = (name: string, current: string): string | null => {
+    if (usable === null || unread) return null;
+    const answered = newer(installer, usable, name, current);
+    unread = answered === undefined;
+    return answered ?? null;
+  };
 
   const products = PRODUCT_ORDER.map((id): ProductState => {
     const version = usable === null ? null : installer.installedVersion(usable, packageName(id));
     if (usable !== null && version !== null) {
-      const latest = newer(installer, usable, packageName(id), version);
+      const latest = lookup(packageName(id), version);
       return latest === null ? { id, kind: "installed", version } : { id, kind: "outdated", version, latest };
     }
     const there = installer.detectPresence(id);
@@ -110,7 +119,7 @@ export async function runChecks(deps: CheckDeps, look: { readonly agents: boolea
     facts: {
       system,
       coreVersion,
-      newerCore: usable === null ? null : newer(installer, usable, "@opum-ai/core", coreVersion),
+      newerCore: lookup("@opum-ai/core", coreVersion),
       manager,
       gitVersion,
       products,

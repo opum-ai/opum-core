@@ -3,7 +3,8 @@
  * The terminal is read by questions.ts and the agents are driven by agents.ts
  * and skills.ts; this file puts them together and prints.
  */
-import { installCommandName, planAdd, realInstallerDeps } from "../installer/install.js";
+import { installCommandName, isBelowInstallFloor, outOfStep, planAdd, realInstallerDeps, type InstallerDeps } from "../installer/install.js";
+import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
 import { LaunchRefusedError, planLaunch } from "../launcher/presence.js";
@@ -15,7 +16,7 @@ import { makePlan, PRODUCT_PLUGINS } from "./plan.js";
 import { openQuestions } from "./questions.js";
 import { createSkillReader } from "./skills.js";
 import * as texts from "./texts.js";
-import type { AgentId, Facts, Plan, ProductId, SetupDeps, SetupIo, SetupOptions, Skill, SkillList, Step } from "./types.js";
+import type { AgentId, Facts, OtherTool, Plan, ProductId, SetupDeps, SetupIo, SetupOptions, Skill, SkillList, Step } from "./types.js";
 
 /** Ctrl-C (plan 2.13). */
 export const STOPPED = 130;
@@ -30,6 +31,8 @@ interface Selection {
   readonly products: ProductId[];
   readonly skills: Skill[];
   installBun: boolean;
+  /** Tracker was left out for want of Bun, and another tool's command is still to be named. */
+  bunless: boolean;
   /** Lines under `Not installed`. */
   readonly missing: string[];
 }
@@ -63,17 +66,33 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
 
-  if (!options.dryRun) say(header(facts));
+  say(options.dryRun ? texts.DRY_RUN_TITLE : header(facts));
   const chosen = await choose(options, ask, facts, agents, list, deps, say);
   if (chosen === null) {
     say(texts.stoppedAtQuestion(facts.coreVersion));
     return STOPPED;
   }
-  const plan = makePlan(facts, { ...chosen, agents }, (id) => planAdd(id, io, deps.installer));
+  // After one unread answer no further product is looked up: each could take minutes.
+  let unread = false;
+  const installer: InstallerDeps = {
+    ...deps.installer,
+    versionInfo: (...query) => {
+      const info = deps.installer.versionInfo(...query);
+      unread ||= info === null;
+      return info;
+    },
+  };
+  const plan = makePlan(facts, { ...chosen, agents }, (id) =>
+    unread ? { ok: false, exitCode: 1 } : planAdd(id, io, installer),
+  );
+  if (plan.outOfStep.length > 0) {
+    const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
+    io.stderr.write(outOfStep(members, plan.outOfStep.map(({ version }) => version)));
+  }
   const manager = facts.manager.usable ? facts.manager.name : null;
   for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
 
-  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, say);
+  if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(text), say);
   if (options.dryRun) {
     say(dryRun(facts, plan, deps));
     return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
@@ -81,7 +100,9 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
 
   // Planned before anything runs: the npm question blocks.
   const installs = plan.steps.flatMap((step) =>
-    step.kind === "agent" || manager === null ? [] : [{ step, start: deps.prepareInstall(manager, step.args) }],
+    step.kind === "agent" || manager === null
+      ? []
+      : [{ step, start: deps.prepareInstall(step.kind === "bun" ? "npm" : manager, step.args) }],
   );
   if (ask && plan.steps.length > 0) say("\n");
   const done: string[] = [];
@@ -107,7 +128,7 @@ export async function runSetup(argv: readonly string[], io: SetupIo, deps: Setup
     } else {
       say("\n");
       io.stderr.write(`${result.stdout}${result.stderr}${result.error === undefined ? "" : `${result.error}\n`}`);
-      chosen.missing.push(texts.notInstalled(name, texts.managerFailed(manager as "npm" | "bun"), command));
+      chosen.missing.push(texts.notInstalled(name, texts.managerFailed(step.kind === "bun" ? "npm" : (manager as "npm" | "bun")), command));
       bunMissing ||= step.kind === "bun";
       if (step.kind === "product") without.add(PRODUCT_PLUGINS[step.id] ?? "");
     }
@@ -202,7 +223,7 @@ async function choose(
   deps: SetupDeps,
   say: (text: string) => void,
 ): Promise<Selection | null> {
-  const chosen: Selection = { products: [], skills: [], installBun: false, missing: [] };
+  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [] };
   const questions = ask ? deps.openQuestions() : null;
   try {
     for (const id of PRODUCT_ORDER) {
@@ -230,7 +251,8 @@ async function choose(
         chosen.products.splice(chosen.products.indexOf("tracker"), 1);
         const platform = facts.system.platform;
         // Asked for by name, it counts as missing; else it was never asked for.
-        if (options.products !== null)
+        if (!facts.manager.usable) chosen.bunless = true;
+        else if (options.products !== null)
           chosen.missing.push(texts.notInstalled("Opum Tracker", texts.needsBun, `${texts.npmCommand(platform)} ${texts.BUN_INSTALL_ARGS.join(" ")}\n    opum add tracker`));
         else say(asked === null ? texts.bunLeftOut(platform) : texts.bunRefused(platform));
       }
@@ -304,8 +326,11 @@ async function pickSkills(
 
 function dryRun(facts: Facts, plan: Plan, deps: SetupDeps): string {
   const manager = facts.manager.usable && facts.manager.name === "bun" ? "bun" : texts.npmCommand(facts.system.platform);
+  const npm = texts.npmCommand(facts.system.platform);
   const commands = plan.steps.map((step) =>
-    step.kind === "agent" ? deps.agents.command(step.agent, step.action) : `${manager} ${step.args.join(" ")}`,
+    step.kind === "agent"
+      ? deps.agents.command(step.agent, step.action)
+      : `${step.kind === "bun" ? npm : manager} ${step.args.join(" ")}`,
   );
   const right = plan.right.map((state) =>
     state.kind === "elsewhere" ? `Opum ${texts.PRODUCT_NAMES[state.id]} at ${state.path}` : `Opum ${texts.PRODUCT_NAMES[state.id]}${"version" in state ? ` ${state.version}` : ""}`,
@@ -313,23 +338,48 @@ function dryRun(facts: Facts, plan: Plan, deps: SetupDeps): string {
   return texts.dryRun(commands, right);
 }
 
-/** Core belongs to another tool: name its one command, at exact versions. */
+/** A lookup for another tool's command, under the rules of `opum add`. Null when none is usable. */
+function exactVersion(installer: InstallerDeps, tool: OtherTool, id: ProductId): string | null {
+  const info = installer.versionInfo(tool === "pnpm" ? "pnpm" : "npm", packageName(id), undefined, 10_000);
+  return info === null || info.deprecated || isBelowInstallFloor(info.version) ? null : info.version;
+}
+
+/** Core belongs to another tool: name its command, always at exact versions. */
 function otherTool(
-  tool: "pnpm" | "yarn" | "volta",
+  tool: OtherTool,
   facts: Facts,
   chosen: Selection,
   deps: SetupDeps,
+  complain: (text: string) => void,
   say: (text: string) => void,
 ): void {
   const wanted = chosen.products.filter((id) => facts.products.some((state) => state.id === id && state.kind === "missing"));
-  const specs: string[] = [];
-  for (const id of wanted) {
-    const info = deps.installer.versionInfo(tool === "pnpm" ? "pnpm" : "npm", packageName(id), undefined, 10_000);
-    if (info !== null) specs.push(`${packageName(id)}@${info.version}`);
+  const bunless = chosen.bunless && !bunSuffices(facts.bunVersion);
+  const found = new Map<ProductId, string>();
+  for (const id of bunless ? [...wanted, "tracker" as const] : wanted) {
+    const version = exactVersion(deps.installer, tool, id);
+    if (version === null) break; // One unread answer: don't wait for more.
+    found.set(id, version);
   }
-  if (specs.length > 0) say(texts.otherTool(tool, installCommandName(tool), specs));
-  for (const id of wanted)
-    chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.cantInstallWith(tool), `${installCommandName(tool)} ${packageName(id)}`));
+  const pair = wanted.filter((id) => id !== "tracker" && found.has(id));
+  const versions = pair.map((id) => found.get(id) as string);
+  if (new Set(versions).size > 1) {
+    complain(outOfStep(pair.map((id) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]), versions));
+    for (const id of pair) found.delete(id);
+  }
+  const command = installCommandName(tool);
+  const spec = (id: ProductId): string => `${packageName(id)}@${found.get(id)}`;
+  const specs = wanted.filter((id) => found.has(id)).map(spec);
+  if (specs.length > 0) say(texts.otherTool(tool, command, specs));
+  for (const id of wanted) {
+    const name = `Opum ${texts.PRODUCT_NAMES[id]}`;
+    chosen.missing.push(
+      found.has(id)
+        ? texts.notInstalled(name, texts.cantInstallWith(tool), `${command} ${spec(id)}`)
+        : texts.notInstalled(name, texts.versionRefused, "opum setup"),
+    );
+  }
+  if (bunless && found.has("tracker")) say(texts.bunLeftOut(facts.system.platform, `${command} ${spec("tracker")}`));
 }
 
 function lastScreen(
@@ -399,7 +449,7 @@ export function realSetupDeps(packageRoot: string, lookup: Partial<ManagerEnv> =
       const file = managerExecutable(manager, env);
       if (file === null) return async () => failed(`'${manager}' is not on PATH`);
       try {
-        const planned = planLaunch(file, args);
+        const planned = planLaunch(file, args, env);
         const windowsVerbatimArguments = planned.windowsVerbatimArguments ?? false;
         // Core's own folder, so that a project's .npmrc can't redirect it.
         return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, timeoutMs: INSTALL_MS, windowsVerbatimArguments }, env);

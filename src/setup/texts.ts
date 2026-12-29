@@ -209,16 +209,16 @@ export const NO_AGENT = lines(
 
 // ---- 2.4, checks and warnings -----------------------------------------------
 
-const bunCommands = (platform: NodeJS.Platform): readonly string[] => [
+const bunCommands = (platform: NodeJS.Platform, add: string): readonly string[] => [
   `  ${npmCommand(platform)} ${BUN_INSTALL_ARGS.join(" ")}`,
-  "  opum add tracker",
+  `  ${add}`,
 ];
 /** A person said no to Bun. */
 export const bunRefused = (platform: NodeJS.Platform): string =>
-  lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform));
+  lines("Tracker was left out, because it needs Bun. To add it later:", ...bunCommands(platform, "opum add tracker"));
 /** `--yes` adds no other runtime. */
-export const bunLeftOut = (platform: NodeJS.Platform): string =>
-  lines("Tracker was left out, because it needs Bun.", ...bunCommands(platform));
+export const bunLeftOut = (platform: NodeJS.Platform, add = "opum add tracker"): string =>
+  lines("Tracker was left out, because it needs Bun.", ...bunCommands(platform, add));
 
 /** `command` is the tool's global install, `packages` are exact specs. */
 export const otherTool = (tool: OtherTool, command: string, packages: readonly string[]): string =>
@@ -297,10 +297,12 @@ export const stoppedWhileInstalling = (done: readonly string[], underWay: string
 
 // ---- 2.9, --dry-run ----------------------------------------------------------
 
+export const DRY_RUN_TITLE = "Opum setup --dry-run: nothing is changed.\n\n";
+
 export function dryRun(commands: readonly string[], right: readonly string[]): string {
   const run = commands.length === 0 ? [] : ["Setup would run:", ...commands.map((command) => `  ${command}`)];
   const kept = right.length === 0 ? [] : ["Already right:", ...right.map((item) => `  ${item}`)];
-  return lines("Opum setup --dry-run: nothing is changed.", "", ...run, ...kept);
+  return lines(...run, ...kept);
 }
 
 // ---- 2.10 and 2.11, options -------------------------------------------------

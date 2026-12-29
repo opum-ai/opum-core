@@ -42,6 +42,15 @@ export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Pla
     present.push(id);
   }
 
+  // Tasks and Context never go in at two versions.
+  const pair = steps.flatMap((step) => (step.kind === "product" && step.id !== "tracker" ? [step] : []));
+  const outOfStep = new Set(pair.map((step) => step.version)).size > 1 ? pair.map(({ id, version }) => ({ id, version })) : [];
+  for (const { id } of outOfStep) {
+    steps.splice(steps.findIndex((step) => step.kind === "product" && step.id === id), 1);
+    present.splice(present.indexOf(id), 1);
+    refused.push(id);
+  }
+
   for (const agent of choices.agents) {
     const names = [
       ...present.flatMap((id) => PRODUCT_PLUGINS[id] ?? []),
@@ -49,7 +58,7 @@ export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Pla
     ];
     steps.push(...agentSteps(facts, agent, names));
   }
-  return { steps, right, leftOut, refused };
+  return { steps, right, leftOut, refused, outOfStep };
 }
 
 /** The marketplace first, then what the agent doesn't have yet. */

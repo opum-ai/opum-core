@@ -764,12 +764,7 @@ function pairTarget(
   // unreadable/unknown; exit 6 says the target is known and not installable.
   const distinct = new Set(infos.map(({ info }) => info.version));
   if (distinct.size > 1) {
-    const named = infos
-      .map(({ module, info }) => `${module.packageName} ${info.version}`)
-      .join(", ");
-    io.stderr.write(
-      `opum: ${pairName(fullPair)} is out of step on the registry (${named}); refusing to move them to different versions\n`,
-    );
+    io.stderr.write(outOfStep(fullPair, infos.map(({ info }) => info.version)));
     return { ok: false, exitCode: 1 };
   }
 
@@ -794,6 +789,12 @@ function pairTarget(
       }),
     };
   return { ok: true, target };
+}
+
+/** The refusal of a pair whose members have different versions on the registry. */
+export function outOfStep(members: readonly KnownModule[], versions: readonly string[]): string {
+  const named = members.map((module, index) => `${module.packageName} ${versions[index]}`).join(", ");
+  return `opum: ${pairName(members)} is out of step on the registry (${named}); refusing to move them to different versions\n`;
 }
 
 /**
