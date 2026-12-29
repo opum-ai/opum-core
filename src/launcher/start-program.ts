@@ -448,9 +448,11 @@ export async function startProgramAsync(
 
     const tree = processTree(child);
     let forced: NodeJS.Timeout | undefined;
+    // Asked once: npm stops rolling back when it is asked a second time.
     const end = (force: boolean): void => {
+      if (!force && forced !== undefined) return;
       tree.end(force);
-      if (!force) forced ??= setTimeout(() => tree.end(true), grace);
+      if (!force) forced = setTimeout(() => tree.end(true), grace);
     };
     endNow = end;
     let timedOut = false;
