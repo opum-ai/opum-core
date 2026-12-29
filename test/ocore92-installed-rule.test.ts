@@ -24,7 +24,19 @@ beforeAll(() => {
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(root, "@opum-ai", "tasks", "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" } }));
 });
-afterAll(() => rmSync(base, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 }));
+// On Windows the command that hangs goes on for about 5 s after its limit and keeps the folder busy.
+// Bun's rmSync doesn't wait for that itself, whatever maxRetries says.
+afterAll(async () => {
+  for (let left = 60; ; left -= 1) {
+    try {
+      rmSync(base, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (left === 0) throw error;
+      await Bun.sleep(250);
+    }
+  }
+}, 20_000);
 
 /** A stand-in program, as the shim npm writes on this system. */
 function program(folder: string, name: string, posix: string, cmd: string): void {
