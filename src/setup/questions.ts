@@ -2,7 +2,8 @@
  * The questions of `opum setup` in a terminal: yes or no, and a numbered list.
  *
  * One readline serves the questions that follow each other, so that lines typed
- * ahead aren't lost. What was typed while nothing was read is dropped. `close()` must run before a program is started: while a
+ * ahead aren't lost. A line that was entered while nothing was read is dropped;
+ * one that was only begun goes to the question, as typed. `close()` must run before a program is started: while a
  * readline is open, Ctrl-C is a key and not a signal, so nothing else hears it.
  *
  * Ctrl-C, the end of input, a closed terminal and a stop signal all answer null.
@@ -26,8 +27,12 @@ export type Picked =
   | { readonly wrongNumber: string }
   | { readonly wrongName: string };
 
+/** Someone else's text for the terminal: no control characters but line breaks, at most `most` long. */
+export const printable = (text: string, most: number): string =>
+  [...text.replaceAll("\t", " ").replace(/(?!\n)[\p{Cc}\p{Cf}]/gu, "")].slice(0, most).join("");
+
 /** What was typed, fit to be printed back: no control characters, and not long. */
-const shown = (word: string): string => [...word.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("");
+const shown = (word: string): string => printable(word, 40);
 
 /** Numbers or names with commas or spaces, or `all`. What is installed isn't chosen again. */
 export function parsePick(line: string, items: readonly PickItem[]): Picked {
@@ -51,6 +56,9 @@ export function parsePick(line: string, items: readonly PickItem[]): Picked {
   };
 }
 
+/** Newer Node ends a line at these two, older Node keeps them in it: neither was an Enter. */
+const SEPARATORS = /[\p{Zl}\p{Zp}]/u;
+
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Questions {
@@ -58,6 +66,15 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
   let stopped = false;
   let asking = false;
   let listening = false;
+  /** Typed before the question and not entered yet. */
+  let begun = "";
+  /** Something was typed that can't be passed on, so a bare Enter isn't a yes. */
+  let doubt = false;
+  /** The line being typed holds a line or paragraph separator, so it answers nothing. */
+  let separated = false;
+  const watch = (key: string | undefined): void => {
+    if (SEPARATORS.test(key ?? "")) separated = true;
+  };
   const typedAhead: string[] = [];
   let waiting: ((line: string | null) => void) | null = null;
 
@@ -78,6 +95,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     reader = null;
     typedAhead.length = 0;
     listen(false);
+    input.off("keypress", watch);
+    separated = false;
     open?.close();
   };
 
@@ -100,19 +119,32 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
   // Before readline's own listener: at the end it hands over a half line as if it had been entered.
   input.on("end", stop);
 
-  /** What waits in the terminal was typed before the question: an Enter there would answer it. */
-  const dropWaiting = async (terminal: NodeJS.ReadStream): Promise<void> => {
-    const drop = (data: unknown): void => {
+  /**
+   * What waits in the terminal was typed before the question. An Enter there
+   * would answer it, so entered lines are dropped. A begun line is kept: without
+   * it, the Enter that follows would read as a bare one, which means yes.
+   */
+  const readWaiting = async (terminal: NodeJS.ReadStream): Promise<void> => {
+    const waited: Buffer[] = [];
+    const keep = (data: Buffer | string): void => {
+      waited.push(Buffer.from(data));
       // Ctrl-C and Ctrl-D still stop.
       if (/[\x03\x04]/.test(String(data))) stop();
     };
     terminal.setRawMode(true);
-    terminal.on("data", drop).resume();
+    terminal.on("data", keep).resume();
     await new Promise((later) => setTimeout(later, 30));
-    terminal.off("data", drop);
-    if (!stopped) return;
-    terminal.setRawMode(false);
-    terminal.pause();
+    terminal.off("data", keep);
+    if (stopped) {
+      terminal.setRawMode(false);
+      terminal.pause();
+      return;
+    }
+    const text = Buffer.concat(waited).toString("utf8");
+    const rest = text.slice(Math.max(text.lastIndexOf("\r"), text.lastIndexOf("\n")) + 1);
+    // Control and escape characters, and half a character, are not passed on.
+    doubt = /[\p{Cc}\uFFFD]/u.test(rest) || SEPARATORS.test(rest);
+    begun = doubt ? "" : rest;
   };
 
   /** Leaves no reader behind after a stop, so a later question answers at once. */
@@ -120,13 +152,16 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     if (stopped) return;
     listen(true);
     const terminal = input as NodeJS.ReadStream;
-    if (terminal.isTTY) await dropWaiting(terminal);
+    if (terminal.isTTY) await readWaiting(terminal);
     if (stopped) return;
     const made = createInterface({ input, output });
     made.on("line", (line) => {
       if (stopped) return;
-      if (waiting === null) typedAhead.push(line);
-      else answer(line);
+      // A character that is no answer, to either kind of question.
+      const typed = separated ? "\0" : line;
+      separated = false;
+      if (waiting === null) typedAhead.push(typed);
+      else answer(typed);
     });
     // Ctrl-Z does nothing at a question: it would end setup without a word, or hang `curl | sh`.
     made.on("SIGTSTP", () => {});
@@ -135,6 +170,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     made.on("close", () => {
       if (reader === made) stop();
     });
+    // Ahead of readline, which may end the line at this very key.
+    input.prependListener("keypress", watch);
     reader = made;
   };
 
@@ -145,6 +182,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
       if (reader === null) return resolve(null);
       reader.setPrompt(prompt);
       reader.prompt();
+      if (begun !== "") reader.write(begun);
+      begun = "";
       const early = typedAhead.shift();
       if (early === undefined) waiting = resolve;
       else {
@@ -167,7 +206,8 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
       for (;;) {
         const line = await ask(question);
         if (line === null) return null;
-        const value = parseYesNo(line);
+        const value = doubt && line.trim() === "" ? null : parseYesNo(line);
+        doubt = false;
         if (value !== null) return value;
         wrong(ANSWER_Y_OR_N);
       }
@@ -179,6 +219,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
       for (;;) {
         const line = await ask(asks);
         if (line === null) return null;
+        doubt = false;
         const picked = parsePick(line, items);
         if ("names" in picked) return picked.names;
         wrong("wrongNumber" in picked ? noSuchNumber(picked.wrongNumber) : noSuchName(picked.wrongName));

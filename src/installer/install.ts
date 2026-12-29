@@ -14,6 +14,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
 import {
@@ -39,6 +40,7 @@ import {
   type PackageManager,
   type UsableManager,
 } from "./package-manager.js";
+import { printable } from "../setup/questions.js";
 
 /**
  * The ruled defaults (DEC-330 (a2), opum-ai/opum-doc#2272): Q3 pair-locked add,
@@ -358,6 +360,9 @@ function refuseDeprecated(
   return exitCodes.validationOrDrift;
 }
 
+/** For this one command: npm gives up after 2 minutes of silence, with one retry. */
+export const NPM_INSTALL_LIMITS: readonly string[] = ["--fetch-timeout=120000", "--fetch-retries=1"];
+
 /** The install subcommand plus the fixed flags and validated specs. */
 function installArgs(manager: PackageManager, specs: readonly string[]): string[] {
   const verb = manager === "npm" ? "install" : "add";
@@ -386,7 +391,7 @@ function otherFolders(refusal: Extract<ManagerRefusal, { kind: "other" }>): stri
  * command (never the legacy alias) when that prints one exact version, and is
  * never invented when it does not.
  */
-function managerRefusalText(
+export function managerRefusalText(
   refusal: ManagerRefusal,
   operation: "add" | "update",
   moduleId: string | undefined,
@@ -578,31 +583,10 @@ export function updateAll(
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
-  // One limit for all lookups together; the installs don't count against it.
-  let left = LOOKUPS_TIMEOUT_MS;
-  let unread = false;
-  const watched: InstallerDeps = {
-    ...deps,
-    versionInfo: (manager, packageName, version, _timeoutMs, notNetwork) => {
-      let info: VersionInfo | null | undefined = null;
-      if (left > 0) {
-        const began = Date.now();
-        info = deps.versionInfo(
-          manager,
-          packageName,
-          version,
-          Math.min(LOOKUP_TIMEOUT_MS, left),
-          notNetwork,
-        );
-        left -= Date.now() - began;
-      }
-      if (info == null) unread = true;
-      return info;
-    },
-  };
-  const code = updatePairs(detection.manager, io, watched, modules);
+  const lookups = limitedLookups(deps);
+  const code = updatePairs(detection.manager, io, lookups.deps, modules);
   // A registry that did not answer for a product is not asked about Core too.
-  if (!unread) noteNewerCore(detection.manager, io, watched);
+  if (!lookups.unread()) noteNewerCore(detection.manager, io, lookups.deps);
   return code;
 }
 
@@ -612,15 +596,49 @@ const CORE_PACKAGE = "@opum-ai/core";
 const LOOKUPS_TIMEOUT_MS = 40_000;
 const LOOKUP_TIMEOUT_MS = 10_000;
 
+/**
+ * `deps` for one command's version lookups, which share one limit; the installs
+ * don't count against it. After a lookup without an answer no further one is made.
+ */
+export function limitedLookups(deps: InstallerDeps): {
+  readonly deps: InstallerDeps;
+  /** A lookup gave no answer, or one that can't be read. */
+  readonly unread: () => boolean;
+  /** A lookup gave no answer. */
+  readonly dead: () => boolean;
+} {
+  let left = LOOKUPS_TIMEOUT_MS;
+  let unread = false;
+  let dead = false;
+  return {
+    unread: () => unread,
+    dead: () => dead,
+    deps: {
+      ...deps,
+      versionInfo: (manager, packageName, version, _timeoutMs, notNetwork) => {
+        let info: VersionInfo | null | undefined = null;
+        if (left > 0 && !dead) {
+          const began = Date.now();
+          info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left), notNetwork);
+          left -= Date.now() - began;
+        }
+        dead ||= info === null;
+        unread ||= info == null;
+        return info;
+      },
+    },
+  };
+}
+
+/** How much of the manager's message a failed lookup shows. */
+const MOST_MESSAGE = 2_000;
+
 /** One retry after half a second, in place of npm's two after 10 s and more. */
 const NPM_LOOKUP_RETRY = [
   "--fetch-retries=1",
   "--fetch-retry-mintimeout=500",
   "--fetch-retry-maxtimeout=500",
 ];
-
-/** For this one command: npm gives up after 2 minutes of silence, with one retry. */
-const NPM_INSTALL_LIMITS = ["--fetch-timeout=120000", "--fetch-retries=1"];
 
 /**
  * Timeout, refused, DNS or a 5xx, in npm's words or bun's, or our own limit.
@@ -630,7 +648,8 @@ function isNetworkFailure(result: ManagerRunResult): boolean {
   return (
     result.error?.includes("ETIMEDOUT") === true ||
     /\bcode (E5\d\d|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EPIPE|EIDLETIMEOUT|ERR_SOCKET_TIMEOUT)\b|\bnetwork timeout at:|^(ConnectionRefused|ConnectionClosed|ConnectionReset|DNSResolveFailed|FailedToOpenSocket|Timeout)\b|^5\d\d /m.test(
-      result.stderr,
+      // `color=always` in an .npmrc puts codes between `code` and the code.
+      stripVTControlCharacters(result.stderr),
     )
   );
 }
@@ -807,7 +826,9 @@ function pairTarget(
       said = text;
     });
     if (info == null) {
-      if (said !== undefined) io.stderr.write(said);
+      // It can carry what a registry sent.
+      const message = printable(stripVTControlCharacters(said ?? ""), MOST_MESSAGE);
+      if (message !== "") io.stderr.write(message.endsWith("\n") ? message : `${message}\n`);
       io.stderr.write(
         `opum: could not read a registry version for ${module.packageName} from ${manager}; refusing\n`,
       );
@@ -834,12 +855,7 @@ function pairTarget(
   // unreadable/unknown; exit 6 says the target is known and not installable.
   const distinct = new Set(infos.map(({ info }) => info.version));
   if (distinct.size > 1) {
-    const named = infos
-      .map(({ module, info }) => `${module.packageName} ${info.version}`)
-      .join(", ");
-    io.stderr.write(
-      `opum: ${pairName(fullPair)} is out of step on the registry (${named}); refusing to move them to different versions\n`,
-    );
+    io.stderr.write(outOfStep(fullPair, infos.map(({ info }) => info.version)));
     return { ok: false, exitCode: 1 };
   }
 
@@ -864,6 +880,12 @@ function pairTarget(
       }),
     };
   return { ok: true, target };
+}
+
+/** The refusal of a pair whose members have different versions on the registry. */
+export function outOfStep(members: readonly KnownModule[], versions: readonly string[]): string {
+  const named = members.map((module, index) => `${module.packageName} ${versions[index]}`).join(", ");
+  return `opum: ${pairName(members)} is out of step on the registry (${named}); refusing to move them to different versions\n`;
 }
 
 /**
