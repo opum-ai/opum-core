@@ -320,6 +320,8 @@ const times = (tries: number): string => (tries === 2 ? "tried twice" : `tried $
 export const noAnswer = (minutes: number, tries: number): string => `no answer after ${minutes} minutes, ${times(tries)}`;
 export const agentFailed = (agent: AgentId, tries: number): string => `${AGENT_NAMES[agent]} ended with an error, ${times(tries)}`;
 export const managerFailed = (manager: "npm" | "bun"): string => `${manager} ended with an error (its message is above)`;
+export const agentTooOld = (agent: AgentId, needs: string, have: string): string =>
+  `it needs ${AGENT_NAMES[agent]} ${needs} or newer; you have ${have}. Update it with: ${agent} update`;
 export const versionRefused = "no version could be installed (the message is above)";
 export const skillsUnread = "setup couldn't read the list of skills";
 export const needsBun = "it needs Bun";

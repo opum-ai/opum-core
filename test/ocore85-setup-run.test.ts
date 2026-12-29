@@ -900,3 +900,14 @@ test("a Bun-installed product that is not all there is put back with --force", a
   const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
   expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
 });
+
+test("a plugin that failed in an agent older than the marketplace asks for says so", async () => {
+  const failed: ActionResult = { kind: "failed", tries: 2 };
+  const world = (oldest: Record<string, string>) => ({ agents: [CLAUDE, CODEX], actions: { "opum-tasks": failed }, skills: { ...SKILLS, oldest } });
+  const old = await setup(["--yes"], world({ claude: "2.1.400" }));
+  expect(old.out).toContain("it needs Claude Code 2.1.400 or newer; you have 2.1.358. Update it with: claude update");
+  expect(old.out).toContain("Codex ended with an error");
+  const both = await setup(["--yes"], world({ claude: "2.1.358", codex: "999.0.0" }));
+  expect(both.out).not.toContain("it needs Claude Code");
+  expect(both.out).toContain(`it needs Codex 999.0.0 or newer; you have ${CODEX.version}. Update it with: codex update`);
+});
