@@ -110,8 +110,11 @@ try {
       if (Wait-Screen $q1 60 'question') {
         Set-Front; [Win]::Text('y'); Start-Sleep 1
         Note-Screen 'before closing'
+        # Control: the search that must find nothing afterwards must find the program now.
+        $before = @(Get-Ours).Count
+        if ($before -lt 1) { $script:Fails++; Write-Result "FAIL $s the search for node finds nothing while a question is open" }
         $posted = [Win]::CloseButton($script:W.Hwnd)
-        Write-Result "NOTE close button sent=$posted node-before=$(@(Get-Ours).Count)"
+        Write-Result "NOTE close button sent=$posted node-before=$before"
         $end = (Get-Date).AddSeconds(20)
         while ((Get-Date) -lt $end -and @(Get-Ours).Count) { Start-Sleep -Milliseconds 500 }
         $left = @(Get-Ours).Count
