@@ -139,7 +139,7 @@ try {
       if (Wait-Screen 'NPM_WORKING' 30 'npm runs') { Start-Sleep 1; Send-CtrlC }
       [void](Wait-Screen 'NPM_ASKED 1' 20 'first press reaches npm')
       Start-Sleep 3
-      $alive = @(Get-Ours).Count
+      $alive = @(Get-Ours | Where-Object { $_.CommandLine -notlike '*grand*' }).Count
       if ($alive -eq 2) { Write-Result "PASS $($script:W.Name) Core and npm both run after one press" }
       else { $script:Fails++; Write-Result "FAIL $($script:W.Name) after one press $alive node run, expected 2" }
       Send-CtrlC
