@@ -25,6 +25,9 @@ export type Picked =
   | { readonly wrongNumber: string }
   | { readonly wrongName: string };
 
+/** What was typed, fit to be printed back: no control characters, and not long. */
+const shown = (word: string): string => [...word.replace(/[\p{Cc}\p{Cf}]/gu, "")].slice(0, 40).join("");
+
 /** Numbers or names with commas or spaces, or `all`. What is installed isn't chosen again. */
 export function parsePick(line: string, items: readonly PickItem[]): Picked {
   const chosen = new Set<number>();
@@ -34,11 +37,11 @@ export function parsePick(line: string, items: readonly PickItem[]): Picked {
     if (lower === "all") all = true;
     else if (/^\d+$/.test(word)) {
       const at = Number(word) - 1;
-      if (at < 0 || at >= items.length) return { wrongNumber: word };
+      if (at < 0 || at >= items.length) return { wrongNumber: shown(word) };
       chosen.add(at);
     } else {
       const at = items.findIndex((item) => item.name.toLowerCase() === lower);
-      if (at < 0) return { wrongName: word };
+      if (at < 0) return { wrongName: shown(word) };
       chosen.add(at);
     }
   }

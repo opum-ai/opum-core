@@ -209,6 +209,14 @@ describe("answers", () => {
     expect(parsePick("1-3", ITEMS)).toEqual({ wrongName: "1-3" });
   });
 
+  test("what is printed back has no control characters and is short", () => {
+    expect(parsePick("ya\u001bml\u0007\u202e", ITEMS)).toEqual({ wrongName: "yaml" });
+    expect(parsePick("x".repeat(500), ITEMS)).toEqual({ wrongName: "x".repeat(40) });
+    expect(parsePick("9".repeat(500), ITEMS)).toEqual({ wrongNumber: "9".repeat(40) });
+    // Whole characters, also those of two units.
+    expect(parsePick("\u{1F600}".repeat(50), ITEMS)).toEqual({ wrongName: "\u{1F600}".repeat(40) });
+  });
+
   test("what is installed isn't chosen again", () => {
     const items = ITEMS.map((item, at) => ({ ...item, installed: at === 1 }));
     expect(parsePick("all", items)).toEqual({ names: ["opum-output-styles", "test-skills", "yaml-lsp"] });
