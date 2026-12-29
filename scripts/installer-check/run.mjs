@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { coreVersionAgrees, expectedChecks, pluginState, productVersionAgrees, ranAsExpected } from "./judge.mjs";
+import { coreVersionAgrees, expectedChecks, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
 
 const WINDOWS = process.platform === "win32";
 const here = dirname(fileURLToPath(import.meta.url));
@@ -504,18 +504,35 @@ function traces(root, id) {
   return `below ${root}: ${found.length} paths with opum-${id}: ${found.slice(0, 12).join(" | ")}`;
 }
 
+/**
+ * What Codex itself says it hands to its model, without asking one: every skill it loaded, with its
+ * file. That a plugin is listed as enabled doesn't show that its skills are loaded.
+ */
+async function loadedByCodex(at) {
+  const done = await run(at, "codex", ["debug", "prompt-input"]);
+  return done.code === 0 ? skillFiles(done.stdout) : new Map();
+}
+
 /** A plugin that isn't installed or isn't enabled is red; so is an unreadable list. */
 async function listed(at, what) {
   for (const agent of at.agents) {
     const done = await run(at, agent, ["plugin", "list", "--json"]);
     same(`${what}: exit code of ${agent} plugin list`, done.code, 0, done.out);
+    const loaded = agent === "codex" ? await loadedByCodex(at) : null;
     for (const id of PRODUCTS.split(",")) {
       const state = pluginState(agent, done.stdout, id);
       same(`${what}: ${agent} has opum-${id} installed and enabled`, state, "installed",
         `its answer is ${state}\n${done.stdout.slice(-2000)}`);
       const folder = join(at.home, agent === "claude" ? ".claude" : ".codex");
-      const there = pluginFiles(join(folder, "plugins"), id);
-      report(there, `${what}: the files of opum-${id} for ${agent} are there`, there ? "looked for its plugin.json" : traces(folder, id));
+      if (agent === "claude") {
+        const there = pluginFiles(join(folder, "plugins"), id);
+        report(there, `${what}: the files of opum-${id} for claude are there`, there ? "looked for its plugin.json" : traces(folder, id));
+        continue;
+      }
+      const files = loaded.get(`opum-${id}`) ?? [];
+      const missing = files.filter((file) => !existsSync(file));
+      report(files.length > 0 && missing.length === 0, `${what}: codex loads the skills of opum-${id}`,
+        `${files.length} loaded, ${missing.length} of their files missing${files.length ? `, the first is ${files[0]}` : ""}`, traces(folder, id));
     }
   }
 }
@@ -689,7 +706,8 @@ const scenarios = {
     ]);
     await fetch(`${server}/__stall`);
     // During an install Windows sends Ctrl-C to PowerShell too, which then ends with 1.
-    same("Ctrl-C during an install: exit code", forced.code, WINDOWS ? 1 : 130, forced.out);
+    report(forced.code === (WINDOWS ? 1 : 130) && forced.out.includes("Stopped."), "Ctrl-C during an install: exit code",
+      `got ${forced.code}, expected ${WINDOWS ? 1 : 130} and "Stopped."`, forced.out);
     await noneLeft("Ctrl-C during an install", busy);
   },
   // Linux only, once: Tracker, with Bun from npm.

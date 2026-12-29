@@ -83,3 +83,30 @@ export function expectedChecks(name, { shells, products }) {
 export function ranAsExpected(ran, expected) {
   return ran === expected;
 }
+
+/**
+ * The skills in the answer of `codex debug prompt-input`, by plugin, each with its whole path. Codex
+ * writes `- opum-tasks:tasks: … (file: r1/tasks/SKILL.md)` and the folder of r1 once above the list.
+ */
+export function skillFiles(answer) {
+  const found = new Map();
+  let texts;
+  try {
+    const all = [];
+    const walk = (value) => {
+      if (typeof value === "string") all.push(value);
+      else if (value !== null && typeof value === "object") Object.values(value).forEach(walk);
+    };
+    walk(JSON.parse(answer));
+    texts = all.join("\n");
+  } catch {
+    return found;
+  }
+  const roots = new Map([...texts.matchAll(/^- `(r\d+)` = `([^`]+)`/gm)].map(([, name, folder]) => [name, folder]));
+  for (const [, plugin, file] of texts.matchAll(/^- ([\w-]+):[\w-]+:.*\(file: ([^)]+)\)\s*$/gm)) {
+    const [, root, rest] = /^(r\d+)[\\/](.*)$/.exec(file) ?? [];
+    const whole = root !== undefined && roots.has(root) ? `${roots.get(root)}/${rest}` : file;
+    found.set(plugin, [...(found.get(plugin) ?? []), whole]);
+  }
+  return found;
+}

@@ -11,6 +11,7 @@ import {
   pluginState,
   productVersionAgrees,
   ranAsExpected,
+  skillFiles,
 } from "../scripts/installer-check/judge.mjs";
 
 const idField = (agent: "claude" | "codex") => (agent === "claude" ? "id" : "pluginId");
@@ -81,4 +82,27 @@ test("a scenario with too few or too many checks is red", () => {
   assert.equal(ranAsExpected(4, 4), true);
   assert.equal(ranAsExpected(3, 4), false);
   assert.equal(ranAsExpected(5, 4), false);
+});
+
+test("the skills Codex says it loaded, with their files; no answer and no skill give none", () => {
+  const listed = [
+    "### Skill roots",
+    "- `r0` = `C:\\Users\\a b\\.codex\\plugins\\cache\\opum\\opum-tasks\\1.0.2\\skills`",
+    "- `r1` = `/home/a/.codex/skills`",
+    "### Available skills",
+    "- opum-tasks:tasks: Keep tasks (file: r0/tasks/SKILL.md)",
+    "- opum-tasks:migrate-from-backlog: (file: r0/migrate-from-backlog/SKILL.md)",
+    "- opum-context:context: Read docs (file: /elsewhere/context/SKILL.md)",
+    "- own: A skill of the person (file: r1/own/SKILL.md)",
+    "opum-tracker:tracker is only talked about here",
+  ].join("\n");
+  const found = skillFiles(JSON.stringify([{ role: "developer", content: [{ type: "input_text", text: listed }] }]));
+  assert.deepEqual([...found.keys()], ["opum-tasks", "opum-context"]);
+  assert.deepEqual(found.get("opum-tasks"), [
+    "C:\\Users\\a b\\.codex\\plugins\\cache\\opum\\opum-tasks\\1.0.2\\skills/tasks/SKILL.md",
+    "C:\\Users\\a b\\.codex\\plugins\\cache\\opum\\opum-tasks\\1.0.2\\skills/migrate-from-backlog/SKILL.md",
+  ]);
+  assert.deepEqual(found.get("opum-context"), ["/elsewhere/context/SKILL.md"]);
+  assert.equal(skillFiles("Error: unknown command").size, 0);
+  assert.equal(skillFiles("[]").size, 0);
 });
