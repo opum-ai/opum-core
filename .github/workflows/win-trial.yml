@@ -10,6 +10,8 @@ permissions:
 env:
   # The one commit of opum-core both jobs build. 61556b05 is #111 before its repair: the control run.
   CORE_REF: 61556b05593b40665f275d854e5a650bb9ed2f60
+  # 'true' for the proof run: the built `opum setup` must be there, and the trial's starter is never copied.
+  REQUIRE_REAL_COMMAND: 'false'
 
 jobs:
   close:
@@ -44,6 +46,8 @@ jobs:
           bun run build
           if node bin/opum.cjs setup --help > /dev/null 2>&1; then
             echo 'COMMAND: the built one, setup is wired'
+          elif [ "$REQUIRE_REAL_COMMAND" = true ]; then
+            echo '::error::the built command still refuses setup; this run cannot be the proof'; exit 1
           else
             cp ../trial/setup/starter.cjs bin/opum.cjs
             echo 'COMMAND: the trial starter, setup is not wired yet'
@@ -105,3 +109,28 @@ jobs:
         if: always()
         shell: pwsh
         run: Get-Content "$env:RUNNER_TEMP\keys\${{ matrix.set }}.log" -Encoding UTF8 -ErrorAction SilentlyContinue
+
+  summary:
+    name: what this run covers (summary)
+    needs: [close, keys]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: say what is and is not covered
+        run: |
+          {
+            echo '## Windows trial'
+            echo "opum-core $CORE_REF, windows-2025 x64, Windows PowerShell 5.1 and PowerShell 7, classic console (conhost)."
+            echo "Closed-window and stopped-download cases: ${{ needs.close.result }}. Real-key cases: ${{ needs.keys.result }}."
+            if [ "$REQUIRE_REAL_COMMAND" = true ]; then
+              echo 'The command was the built `opum setup`.'
+            else
+              echo 'This is not the proof run: the trial starter may stand in for `opum setup` (see the build step).'
+            fi
+            echo
+            echo '### Not covered'
+            echo '- Plugin steps: the runner has no claude or codex.'
+            echo '- Windows Terminal.'
+            echo 'Both belong to the later trial on the virtual machine.'
+          } >> "$GITHUB_STEP_SUMMARY"
