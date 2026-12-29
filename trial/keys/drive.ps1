@@ -166,7 +166,8 @@ function Set-Front {
   throw 'the window under test is not in front (locked screen, other window, or no desktop)'
 }
 function Send-Line([string]$text) { Set-Front; [Win]::Text($text); Start-Sleep -Milliseconds 200; [Win]::Enter() }
-function Send-CtrlC { Set-Front; [Win]::CtrlC() }
+# Wait before anything attaches to that console again: a press still on its way would reach this script.
+function Send-CtrlC { Set-Front; [Win]::CtrlC(); Start-Sleep -Milliseconds 1500 }
 
 function Assert-Screen([string]$pattern, [bool]$wanted, [string]$what) {
   $found = [regex]::IsMatch("$(Read-Screen)", $pattern)
