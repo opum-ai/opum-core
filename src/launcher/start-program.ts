@@ -300,18 +300,52 @@ export function startProgram(
   });
 }
 
-export interface AsyncStartOptions {
+interface CommonStartOptions {
   readonly cwd: string;
+  /** The program's output goes to the user instead of into the result. */
+  readonly show?: boolean;
+  readonly windowsVerbatimArguments?: boolean;
+}
+
+/** A start with a time limit: at the limit or a stop the program is ended. */
+export interface LimitedStartOptions extends CommonStartOptions {
   /** The limit of one try. */
   readonly timeoutMs: number;
   /** Try once more after a failure or the limit. */
   readonly retry?: boolean;
-  /** The program's output goes to the user instead of into the result. */
-  readonly show?: boolean;
-  readonly windowsVerbatimArguments?: boolean;
   /** How long a program may take to end before it is forced. */
   readonly graceMs?: number;
+  readonly neverForce?: undefined;
 }
+
+/**
+ * For a program that leaves a broken install behind when it is forced to end,
+ * such as `npm install`. No time limit and no retry. The first Ctrl-C asks it
+ * once and waits as long as it takes; only a second one, a second or more
+ * later, forces. A closed terminal asks nothing and forces nothing, and neither
+ * does Core's own exit.
+ *
+ * The caller waits until the program has ended, and keeps no readline open
+ * meanwhile: on Windows the program then gets no Ctrl-C, and it is ended when
+ * Core exits.
+ */
+export interface UnforcedStartOptions extends CommonStartOptions {
+  readonly neverForce: NeverForce;
+  readonly timeoutMs?: never;
+  readonly retry?: never;
+  readonly graceMs?: never;
+}
+
+export interface NeverForce {
+  /** At the first press. On Windows nothing is sent: the console's Ctrl-C reaches the program. */
+  readonly onFirstPress?: () => void;
+  /** Once, if the program still runs after {@link stillWorkingMs} and nobody pressed. */
+  readonly onStillWorking?: () => void;
+  /** 15 s when left out. */
+  readonly stillWorkingMs?: number;
+}
+
+export type AsyncStartOptions = LimitedStartOptions | UnforcedStartOptions;
 
 /** The last try. With "stopped" the caller ends too, and starts nothing else. */
 export interface AsyncStartResult {
@@ -321,6 +355,8 @@ export interface AsyncStartResult {
   readonly stderr: string;
   readonly error?: string;
   readonly signal?: NodeJS.Signals;
+  /** By itself, after being asked (a press or the limit), or by force. */
+  readonly ending: "own" | "asked" | "forced";
   readonly tries: number;
 }
 
@@ -396,6 +432,8 @@ function listen(on: boolean): void {
 /**
  * Start a program without waiting, with the same rules as {@link startProgram}.
  * It gets no input. When this returns, the program and its children are ended.
+ * One exception: with `neverForce`, what a program that ended by itself leaves
+ * behind is left running.
  */
 export async function startProgramAsync(
   file: string,
@@ -404,19 +442,32 @@ export async function startProgramAsync(
   env: LookupEnv,
   ownModule = false,
 ): Promise<AsyncStartResult> {
+  const never = options.neverForce;
   const grace = options.graceMs ?? 5_000;
   const childEnv = { ...childEnvironment(env, ownModule), GIT_TERMINAL_PROMPT: "0" };
   let stoppedBy: NodeJS.Signals | undefined;
   let stoppedAt = 0;
   let endNow: ((force: boolean) => void) | undefined;
   const stop = (signal: NodeJS.Signals | "exit"): void => {
-    if (signal === "exit") return endNow?.(true);
-    // A second signal, given later, doesn't wait.
-    const again = stoppedBy !== undefined && Date.now() - stoppedAt >= SAME_SIGNAL_MS;
-    if (stoppedBy === undefined) stoppedAt = Date.now();
+    if (signal === "exit") return never ? undefined : endNow?.(true);
     stoppedBy ??= signal;
-    endNow?.(again);
+    // A closed terminal is no press.
+    if (never && signal === "SIGHUP") return;
+    // A second signal, given later, doesn't wait.
+    const first = stoppedAt === 0;
+    if (!first && Date.now() - stoppedAt < SAME_SIGNAL_MS) return;
+    if (!first) return endNow?.(true);
+    stoppedAt = Date.now();
+    if (!never) return endNow?.(false);
+    // Windows ends a program only by force; the console's Ctrl-C does the asking.
+    if (!WINDOWS) endNow?.(false);
+    never.onFirstPress?.();
   };
+
+  // Opened now, while the terminal is there. Node first touches them when a child
+  // ends; opening a closed terminal then never returns, and Core never ends.
+  void process.stdout;
+  void process.stderr;
 
   const attempt = async (tries: number): Promise<AsyncStartResult> => {
     const output = { stdout: "", stderr: "" };
@@ -424,6 +475,7 @@ export async function startProgramAsync(
       outcome: "failed",
       status: null,
       ...output,
+      ending: "own",
       error: (error as Error).message,
       tries,
     });
@@ -451,29 +503,49 @@ export async function startProgramAsync(
     child.once("close", () => (closed = true));
 
     const tree = processTree(child);
-    let forced: NodeJS.Timeout | undefined;
+    let forceTimer: NodeJS.Timeout | undefined;
+    let asked = false;
+    let forced = false;
     // Asked once: npm stops rolling back when it is asked a second time.
     const end = (force: boolean): void => {
-      if (!force && forced !== undefined) return;
+      if (!force && asked) return;
+      if (force && !tree.gone()) forced = true;
       tree.end(force);
-      if (!force) forced = setTimeout(() => tree.end(true), grace);
+      if (force) return;
+      asked = true;
+      if (!never) forceTimer = setTimeout(() => end(true), grace);
     };
     endNow = end;
     let timedOut = false;
-    const limit = setTimeout(() => {
-      timedOut = true;
-      end(false);
-    }, options.timeoutMs);
+    const limit = never
+      ? undefined
+      : setTimeout(() => {
+          timedOut = true;
+          end(false);
+        }, options.timeoutMs);
+    const working = never?.onStillWorking
+      ? setTimeout(() => {
+          if (stoppedBy === undefined) never.onStillWorking?.();
+        }, never.stillWorkingMs ?? 15_000)
+      : undefined;
 
     const startError = await new Promise<Error | null>((settle) => {
       child.once("exit", () => settle(null));
       child.on("error", (error) => child.pid === undefined && settle(error));
     });
     clearTimeout(limit);
-    // Whatever the program leaves behind ends with it.
-    if (!tree.gone()) end(false);
-    await until(() => tree.gone(), 2 * grace);
-    clearTimeout(forced);
+    clearTimeout(working);
+    const wasAsked = asked || stoppedAt !== 0;
+    if (!never) {
+      // Whatever the program leaves behind ends with it.
+      if (!tree.gone()) end(false);
+      await until(() => tree.gone(), 2 * grace);
+    } else if (asked || forced) {
+      // A wrapper can end before the program it started has tidied up.
+      await until(() => forced || tree.gone(), Infinity);
+      if (forced) await until(() => tree.gone(), 2 * grace);
+    }
+    clearTimeout(forceTimer);
     endNow = undefined;
     // A process that left the group may still hold the output open.
     await until(() => closed, 1_000);
@@ -483,14 +555,15 @@ export async function startProgramAsync(
     if (startError !== null) return failed(startError);
     const status = child.exitCode;
     const outcome = timedOut ? "timed-out" : status === 0 ? "done" : "failed";
-    return { outcome, status, ...output, tries };
+    const ending = forced ? "forced" : wasAsked ? "asked" : "own";
+    return { outcome, status, ...output, ending, tries };
   };
 
   if (calls.size === 0) listen(true);
   calls.add(stop);
   try {
     let result = await attempt(1);
-    if (options.retry && result.outcome !== "done" && stoppedBy === undefined)
+    if (!never && options.retry && result.outcome !== "done" && stoppedBy === undefined)
       result = await attempt(2);
     return stoppedBy === undefined
       ? result
