@@ -154,7 +154,6 @@ async function checkAndInstall(
   say(options.dryRun ? texts.DRY_RUN_TITLE : texts.TITLE);
   say(texts.CHECKING);
   const checked = await runChecks(remarks, { agents: options.agents?.length !== 0 });
-  if (await stopped()) return stoppedEarly();
   if (!checked.ok) return "message" in checked ? complain(checked.message, exitCodes.validationOrDrift) : stoppedEarly();
   const { facts } = checked;
   const absent = options.agents?.find((id) => !facts.agents.some((agent) => agent.id === id));

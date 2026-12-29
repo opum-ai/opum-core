@@ -896,6 +896,7 @@ test("a Bun-installed product that is not all there is put back with --force", a
   // A product that was simply missing needs no force, but its repair after a stop does.
   const fresh = await setup(["--dry-run", "--products", "tasks"], { manager: bun });
   expect(fresh.out).not.toContain("--force");
-  const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, during: () => {}, halfway: [PACKAGES.tasks] });
+  const halfway: string[] = [];
+  const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
   expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
 });
