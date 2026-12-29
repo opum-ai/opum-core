@@ -12,7 +12,7 @@ import { isAbsolute } from "node:path";
 
 import { findExecutable, LaunchRefusedError, planLaunch, type LaunchEnv } from "../launcher/presence.js";
 import { startProgramAsync, type AsyncStartResult } from "../launcher/start-program.js";
-import type { ActionResult, AgentAction, AgentFound, AgentId, Agents, AgentState } from "./types.js";
+import type { ActionResult, AgentAction, AgentFound, AgentId, Agents, AgentState, Stopped } from "./types.js";
 
 export const AGENT_IDS: readonly AgentId[] = ["claude", "codex"];
 
@@ -25,7 +25,17 @@ const VERSION_LIMIT_MS = 15_000;
 const SLOW_MS = 15_000;
 
 /** Ctrl-C, or another stop, ended a program. Setup starts nothing else. */
-export class SetupStopped extends Error {}
+/** Thrown by a call here and turned into the result at find, state and run. */
+const STOPPED: Stopped = { kind: "stopped" };
+
+const unlessStopped = async <T>(work: () => Promise<T>): Promise<T | Stopped> => {
+  try {
+    return await work();
+  } catch (error) {
+    if (error === STOPPED) return STOPPED;
+    throw error;
+  }
+};
 
 /** Start a program: a full path, or a name found on PATH by the launcher's rules. */
 export type Start = (
@@ -110,13 +120,12 @@ function isOurs(entry: Json): boolean {
 export function createAgents(options: ProgramOptions): Agents {
   const env = options.env ?? {};
   const start = options.start ?? programStarter(options);
-  const paths = new Map<AgentId, string>();
   /** Where each agent's marketplace named `opum` was last seen to come from. */
   const seen = new Map<AgentId, AgentState["marketplace"]>();
 
   const call = async (command: string, args: readonly string[], limits: Parameters<Start>[2]): Promise<AsyncStartResult> => {
     const result = await start(command, args, limits);
-    if (result.outcome === "stopped") throw new SetupStopped();
+    if (result.outcome === "stopped") throw STOPPED;
     return result;
   };
 
@@ -180,35 +189,33 @@ export function createAgents(options: ProgramOptions): Agents {
   };
 
   return {
-    async find() {
-      const found: AgentFound[] = [];
-      for (const id of AGENT_IDS) {
-        const path = findExecutable(id, env);
-        if (path === null) continue;
-        paths.set(id, path);
-        const answer = await call(path, ["--version"], { timeoutMs: VERSION_LIMIT_MS });
-        const version = answer.outcome === "done" ? /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/.exec(answer.stdout) : null;
-        found.push({ id, path, version: version?.[0] ?? null });
-      }
-      return found;
-    },
+    find: () =>
+      unlessStopped(async () => {
+        const agents: AgentFound[] = [];
+        for (const id of AGENT_IDS) {
+          const path = findExecutable(id, env);
+          if (path === null) continue;
+          const answer = await call(path, ["--version"], { timeoutMs: VERSION_LIMIT_MS });
+          const version = answer.outcome === "done" ? /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/.exec(answer.stdout) : null;
+          agents.push({ id, path, version: version?.[0] ?? null });
+        }
+        return { kind: "found" as const, agents };
+      }),
 
-    async state(agent) {
-      const where = await marketplace(agent.id, agent.path);
-      const plugins = await installed(agent.id, agent.path);
-      if (where === null) return null;
-      return { marketplace: where, plugins: [...(plugins?.keys() ?? [])] };
-    },
+    state: (agent) =>
+      unlessStopped(async () => {
+        const where = await marketplace(agent.id, agent.path);
+        const plugins = await installed(agent.id, agent.path);
+        if (where === null) return null;
+        return { marketplace: where, plugins: [...(plugins?.keys() ?? [])] };
+      }),
 
     command,
 
     async run(agent, action, slow) {
       const timer = setTimeout(slow, options.slowAfterMs ?? SLOW_MS);
       try {
-        return await (action.kind === "plugin" ? install(agent, action.name) : refresh(agent));
-      } catch (error) {
-        if (error instanceof SetupStopped) return { kind: "stopped" };
-        throw error;
+        return await unlessStopped(() => (action.kind === "plugin" ? install(agent, action.name) : refresh(agent)));
       } finally {
         clearTimeout(timer);
       }

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { SetupStopped, type Start } from "../src/setup/agents.js";
+import type { Start } from "../src/setup/agents.js";
 import { createSkillReader, MARKETPLACE_URL, readSkillList } from "../src/setup/skills.js";
 import type { SkillList } from "../src/setup/types.js";
 
@@ -115,5 +115,5 @@ test("reads a fresh shallow clone and removes it", async () => {
 
 test("a clone that fails or is stopped", async () => {
   expect(await createSkillReader({ packageRoot: "/", start: git("failed").start })()).toEqual({ kind: "unreadable" });
-  await expect(createSkillReader({ packageRoot: "/", start: git("stopped").start })()).rejects.toBeInstanceOf(SetupStopped);
+  expect(await createSkillReader({ packageRoot: "/", start: git("stopped").start })()).toEqual({ kind: "stopped" });
 });

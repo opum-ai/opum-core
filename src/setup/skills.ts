@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { KNOWN_MODULES } from "../modules/known-modules.js";
-import { AGENT_IDS, programStarter, SetupStopped, type ProgramOptions } from "./agents.js";
+import { AGENT_IDS, programStarter, type ProgramOptions } from "./agents.js";
 import type { AgentId, ProductId, ReadSkills, Skill, SkillList } from "./types.js";
 
 export const MARKETPLACE_URL = "https://github.com/opum-ai/opum-marketplace.git";
@@ -145,7 +145,7 @@ export function createSkillReader(options: ProgramOptions): ReadSkills {
       const cloned = await start("git", ["clone", "--quiet", "--depth", "1", "--", MARKETPLACE_URL, folder], {
         timeoutMs: 15_000,
       });
-      if (cloned.outcome === "stopped") throw new SetupStopped();
+      if (cloned.outcome === "stopped") return { kind: "stopped" };
       if (cloned.outcome !== "done") return { kind: "unreadable" };
       return readSkillList({
         claude: readPlain(join(folder, LIST_FILES.claude)),

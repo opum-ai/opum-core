@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from "node:path";
 import ts from "typescript";
 
 import type { AsyncStartResult } from "../src/launcher/start-program.js";
-import { createAgents, SetupStopped, type Start } from "../src/setup/agents.js";
+import { createAgents, type Start } from "../src/setup/agents.js";
 import type { AgentAction, AgentFound, AgentId } from "../src/setup/types.js";
 
 const answer = (outcome: AsyncStartResult["outcome"], stdout = ""): AsyncStartResult => ({
@@ -55,7 +55,7 @@ test("reads where the marketplace named opum comes from", async () => {
     const s = stand({ [`${id} ${MARKETS}`]: markets, [`${id} plugin list --json`]: plugins });
     const state = await s.agents.state(found(id));
     expect(Object.values(s.limits)).toEqual([{ timeoutMs: 60_000 }, { timeoutMs: 60_000 }]);
-    return state;
+    return state !== null && "kind" in state ? null : state;
   };
   for (const entry of CLAUDE_OURS) expect((await read("claude", JSON.stringify([entry])))?.marketplace).toBe("added");
   for (const entry of ELSEWHERE) expect((await read("claude", JSON.stringify([entry])))?.marketplace).toBe("elsewhere");
@@ -155,7 +155,35 @@ test("a stop is told apart from a failure", async () => {
   const s = stand({}, { "claude plugin install a@opum": "stopped", [`claude ${MARKETS}`]: "stopped" });
   expect(await s.agents.run(found("claude"), plugin, none)).toEqual({ kind: "stopped" });
   expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "stopped" });
-  await expect(s.agents.state(found("claude"))).rejects.toBeInstanceOf(SetupStopped);
+  expect(await s.agents.state(found("claude"))).toEqual({ kind: "stopped" });
+});
+
+test("a stop is never read as a list that can't be read", async () => {
+  // The stop comes after a marketplace list that is unreadable, then at the last call of each.
+  for (const at of [`claude ${MARKETS}`, "claude plugin list --json", `claude ${UPDATE.claude}`]) {
+    const s = stand({ [`claude ${MARKETS}`]: "not json" }, { [at]: "stopped" });
+    expect(await s.agents.run(found("claude"), marketplace, none)).toEqual({ kind: "stopped" });
+    expect(s.calls.at(-1)).toBe(at);
+    if (at !== `claude ${UPDATE.claude}`) expect(await s.agents.state(found("claude"))).toEqual({ kind: "stopped" });
+  }
+});
+
+/** A file called `claude` is found on POSIX only; the stand-in start never runs it. */
+test.skipIf(process.platform === "win32")("a stop while asking for a version ends the search", async () => {
+  const bin = mkdtempSync(join(tmpdir(), "opum-find-"));
+  for (const name of ["claude", "codex"]) writeFileSync(join(bin, name), "", { mode: 0o755 });
+  const calls: string[] = [];
+  const agents = createAgents({
+    packageRoot: "/",
+    env: { path: bin },
+    start: async (command) => {
+      calls.push(command);
+      return answer("stopped");
+    },
+  });
+  expect(await agents.find()).toEqual({ kind: "stopped" });
+  expect(calls).toEqual([join(bin, "claude")]);
+  rmSync(bin, { recursive: true });
 });
 
 /** The real starter, under `node` as Core runs, against stand-in programs on PATH. */
@@ -193,7 +221,7 @@ const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.s
   const options = { packageRoot: env.packageRoot, env };
   const agents = createAgents(options);
   const found = await agents.find();
-  for (const agent of found) {
+  for (const agent of found.agents) {
     await agents.run(agent, { kind: "marketplace" }, () => {});
     await agents.run(agent, { kind: "plugin", name: "a" }, () => {});
   }
@@ -206,7 +234,10 @@ const env = { startFolder: ${JSON.stringify(join(base, "work"))}, home: ${JSON.s
   });
   expect(run.stderr).toBe("");
   const out = JSON.parse(run.stdout);
-  expect(out.found).toEqual(["claude", "codex"].map((id) => ({ id, path: join(base, "bin", id), version: "1.2.3" })));
+  expect(out.found).toEqual({
+    kind: "found",
+    agents: ["claude", "codex"].map((id) => ({ id, path: join(base, "bin", id), version: "1.2.3" })),
+  });
   expect(out.skills).toEqual({ kind: "unreadable" });
   const calls = readFileSync(join(base, "calls"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
   expect(calls.every(([, cwd]) => cwd === join(base, "core"))).toBe(true);
