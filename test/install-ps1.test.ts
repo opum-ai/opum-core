@@ -168,14 +168,15 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   };
 }
 
-function shell(exe: string, command: string, env: Record<string, string>, cwd = env.HOME, detached = false) {
-  return new Promise<{ code: number | null; out: string }>((resolve, reject) => {
-    const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", command], { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached });
+function shell(exe: string, command: string, env: Record<string, string>, cwd = env.HOME) {
+  return new Promise<{ code: number | null; out: string; errors: string }>((resolve, reject) => {
+    const child = spawn(exe, ["-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", command], { env, cwd, stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
-    child.stderr.resume();
+    let errors = "";
+    child.stderr.on("data", (d) => (errors += d));
     child.on("error", reject);
-    child.on("close", (code) => resolve({ code, out: out.replace(/\r/g, "") }));
+    child.on("close", (code) => resolve({ code, out: out.replace(/\r/g, ""), errors }));
     child.stdin.end();
   });
 }
@@ -183,13 +184,13 @@ function shell(exe: string, command: string, env: Record<string, string>, cwd = 
 const RUN = "& ([scriptblock]::Create((Get-Content -Raw -LiteralPath $env:SCRIPT)))";
 
 /** Run the script as a person would with options, and report what the window keeps. */
-async function run(exe: string, options: string, setup: World = {}, first = "", file = script, detached = false) {
+async function run(exe: string, options: string, setup: World = {}, first = "", file = script) {
   const made = world(setup);
   const tree = () => (existsSync(made.prefix) ? readdirSync(made.prefix, { recursive: true }).map(String).sort() : []);
   const before = tree();
   made.env.SCRIPT = file;
   const command = `${first} $was = (Get-Location).Path; $path = $env:PATH; $threw = $false; $why = ''; try { ${RUN} ${options} } catch { $threw = $true; $why = "$_" }; $moved = (Get-Location).Path -ne $was -or $env:PATH -ne $path -or $env:NoDefaultCurrentDirectoryInExePath; Write-Output "@@ code=$global:LASTEXITCODE threw=$threw moved=$([bool]$moved) $why"`;
-  const result = await shell(exe, command, made.env, made.cwd, detached);
+  const result = await shell(exe, command, made.env, made.cwd);
   const [said = "", rest = ""] = result.out.split("@@ ");
   const [, end = "", why = ""] = /^(code=\S* threw=\S+ moved=\S+) ?([^]*)$/.exec(rest.trim()) ?? [];
   const calls: { tool: string; args: string[]; cwd?: string; env?: { path: string; cwd?: string } }[] = existsSync(made.env.STUB_LOG!)
@@ -197,7 +198,8 @@ async function run(exe: string, options: string, setup: World = {}, first = "", 
     : [];
   return {
     said: said.trim(),
-    end,
+    // A run that printed no last line says what PowerShell itself reported.
+    end: end || `exit ${result.code}: ${result.errors.slice(-600)}`,
     why,
     calls,
     installs: calls.filter((c) => (c.tool === "npm" && c.args[0] === "install") || (c.tool === "bun" && c.args[0] === "add")).map((c) => `${c.tool} ${c.args.join(" ")}`),
@@ -303,6 +305,9 @@ const windowCopy = join(mkdtempSync(join(tmpdir(), "opum window ")), "window.ps1
 made.push(dirname(windowCopy));
 writeFileSync(windowCopy, source.replace(/\$redirected = \[.*\n/, "$redirected = $false\n"));
 
+/** Windows: the session lets go of its console, and stops if it still has one. */
+const NO_CONSOLE = `Add-Type -Namespace T -Name K -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool FreeConsole(); [DllImport("kernel32.dll")] public static extern uint GetConsoleCP();'; [void][T.K]::FreeConsole(); if ([T.K]::GetConsoleCP() -ne 0) { throw 'still a console' };`;
+
 /** The same script in the usual form, one function called on the last line. */
 const oldForm = source
   .replace("$opumSetupArgs = $args\n& {\n", "")
@@ -407,7 +412,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
             void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 \u00dc ", tools: ["node", "git", tool] }, `[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(${page});`)),
           ),
         ),
-        async () => void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 " }, "", script, true)),
+        async () => void foreign.push(await run(exe, "--yes", { name: "Jos\u00e9 " }, windows ? NO_CONSOLE : "")),
       ];
       await Promise.all(Array.from({ length: 6 }, async () => {
         for (let job = jobs.shift(); job; job = jobs.shift()) await job();
