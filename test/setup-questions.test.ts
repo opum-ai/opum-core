@@ -13,6 +13,9 @@ import { PRODUCT_QUESTIONS, bunQuestion, skillList } from "../src/setup/texts.js
  * pseudo-terminal of Python's `pty`) on macOS and Linux.
  */
 
+// A terminal test waits for real programs, and the build above them takes a while on Windows.
+setDefaultTimeout(60_000);
+
 const posix = process.platform !== "win32";
 const base = mkdtempSync(join(realpathSync.native(tmpdir()), "opum-ask-"));
 
@@ -238,7 +241,6 @@ describe("over a pipe, on every system", () => {
 });
 
 describe.skipIf(!posix)("in a terminal", () => {
-  setDefaultTimeout(30_000);
   test("a typed answer, Enter, a wrong answer and a list", () => {
     const seen = terminal(
       [{ ask: TASKS }, { ask: TASKS }, { list: SKILLS, items: ITEMS }],
@@ -265,6 +267,32 @@ describe.skipIf(!posix)("in a terminal", () => {
     // The list is shown once; a wrong answer repeats only the line that asks.
     expect(seen.text.split("About proof-skills").length).toBe(2);
     expect(seen.text.split(LAST).length).toBeGreaterThanOrEqual(4);
+  });
+
+  for (const [what, key, value] of [
+    ["y", "y\r", "true"],
+    ["n", "n\r", "false"],
+    ["Enter", "\r", "true"],
+  ] as const) {
+    test(`Tasks, Context and Tracker, each answered with ${what}`, () => {
+      const asked = Object.values(PRODUCT_QUESTIONS);
+      expect(asked.length).toBe(3);
+      const seen = terminal(
+        asked.map((ask) => ({ ask })),
+        asked.flatMap((ask) => [{ expect: ask.trimEnd() }, { send: key }]),
+      );
+      ended(seen, 0);
+      expect(results(seen.text)).toEqual([value, value, value]);
+    });
+  }
+
+  test("after close(), the next question reads the terminal again", () => {
+    const seen = terminal(
+      [{ ask: "One?" }, { close: true }, { ask: "Two?" }],
+      [{ expect: "One?" }, { send: "n\r" }, { expect: "Two?" }, { send: "n\r" }],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false", "false"]);
   });
 
   test("lines typed ahead are all read", () => {
