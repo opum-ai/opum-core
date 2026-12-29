@@ -6,6 +6,13 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class Win {
+  delegate bool Handler(uint type);
+  [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(Handler h, bool add);
+  static Handler keep;
+  public static int Received;
+  static bool OnCtrl(uint type) { if (type > 1) return false; Received++; return true; }
+  // A Ctrl-C that reaches this process is counted instead of ending it.
+  public static void Catch() { keep = OnCtrl; SetConsoleCtrlHandler(keep, true); }
   [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk; public ushort scan; public uint flags; public uint time; public IntPtr extra; }
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx; public int dy; public uint data; public uint flags; public uint time; public IntPtr extra; }
   [StructLayout(LayoutKind.Explicit)] struct UNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
@@ -109,9 +116,6 @@ function Open-Window([string]$shell, [string]$name) {
   $end = (Get-Date).AddSeconds(90)
   while ((Get-Date) -lt $end -and -not ((Test-Path -LiteralPath $pidFile) -and (Get-Content -LiteralPath $pidFile))) { Start-Sleep -Milliseconds 200 }
   if (-not (Test-Path -LiteralPath $pidFile)) { throw "the window of $shell did not start" }
-  # The window is open and may stop on Ctrl-C. This script reads its screen by attaching to its console,
-  # so a press that is still on its way would end the script too: ignore it here from now on.
-  [void][Win]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
   $script:W = @{ Name = $name; Id = [uint32](Get-Content -LiteralPath $pidFile); Mark = 0; Hwnd = [IntPtr]::Zero }
   [void](Wait-Screen 'PS [^\n>]*>' 90 'prompt')
   # A window that doesn't take typed text stops its run here, not after every later wait.

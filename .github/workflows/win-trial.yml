@@ -9,32 +9,33 @@ permissions:
 
 jobs:
   keys:
-    name: real keys on the questions
+    name: real keys (${{ matrix.set }})
     runs-on: windows-2025
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [begun, one, two]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      # The head of #115, merged below with the dev commit that has #113.
+      # dev with #113 and #115.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          ref: c43579800c81b065f3ff6572f98560729ac2fc06
+          ref: 52256b84626ab59343c6d5c04626da75966ab49c
           path: core
-          fetch-depth: 0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.3.14
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-      - name: merge dev and build
+      - name: build
         working-directory: core
         shell: bash
         run: |
-          git -c user.name=trial -c user.email=trial@invalid merge --no-edit aab6a1d88415bb1bb5ce68e2a14529acdc776ac1
-          git log --oneline -4
           bun install --frozen-lockfile --ignore-scripts
           bun run build
       - name: drive a real console window
@@ -42,9 +43,9 @@ jobs:
         timeout-minutes: 14
         run: |
           $env:CORE = "$env:GITHUB_WORKSPACE\core"
-          ./trial/keys/run.ps1 -Results "$env:RUNNER_TEMP\keys"
+          ./trial/keys/run.ps1 -Results "$env:RUNNER_TEMP\keys" -Set ${{ matrix.set }}
       # A step of its own, so that the results are shown even when the driver is ended.
       - name: results
         if: always()
         shell: pwsh
-        run: Get-Content "$env:RUNNER_TEMP\keys\keys.log" -Encoding UTF8 -ErrorAction SilentlyContinue
+        run: Get-Content "$env:RUNNER_TEMP\keys\${{ matrix.set }}.log" -Encoding UTF8 -ErrorAction SilentlyContinue
