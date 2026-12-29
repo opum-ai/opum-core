@@ -99,7 +99,7 @@ function git(outcome: "done" | "failed" | "stopped", files: Record<string, strin
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, text);
     }
-    return { outcome, status: outcome === "done" ? 0 : 1, stdout: "", stderr: "", tries: 1 };
+    return { outcome, status: outcome === "done" ? 0 : 1, stdout: "", stderr: "", tries: 1, ending: outcome === "stopped" ? "asked" : "own" };
   };
   return { start, calls, limits };
 }
@@ -139,7 +139,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a clone t
     mkdirSync(join(folder, "locked"));
     writeFileSync(join(folder, "locked", "file"), "");
     chmodSync(join(folder, "locked"), 0o500);
-    return { outcome: "done", status: 0, stdout: "", stderr: "", tries: 1 };
+    return { outcome: "done", status: 0, stdout: "", stderr: "", tries: 1, ending: "own" };
   };
   expect(await createSkillReader({ packageRoot: "/", start })()).toEqual({ kind: "unreadable" });
   expect(existsSync(folder)).toBe(true);

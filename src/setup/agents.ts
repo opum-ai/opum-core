@@ -62,6 +62,7 @@ const failed = (error: string): AsyncStartResult => ({
   stderr: "",
   error,
   tries: 0,
+  ending: "own",
 });
 
 export function programStarter({ packageRoot, env = {} }: ProgramOptions): Start {

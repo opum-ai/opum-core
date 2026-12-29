@@ -15,6 +15,7 @@ const answer = (outcome: AsyncStartResult["outcome"], stdout = ""): AsyncStartRe
   stdout,
   stderr: "",
   tries: 2,
+  ending: outcome === "stopped" || outcome === "timed-out" ? "asked" : "own",
 });
 
 /** A stand-in for both agents: records each call; `fails` names calls that don't work. */
