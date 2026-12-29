@@ -4,4 +4,5 @@ const env = process.env;
 if (env.STUB_NODE) set("versions", { ...process.versions, node: env.STUB_NODE });
 if (env.STUB_ARCH) set("arch", env.STUB_ARCH);
 const glibc = env.STUB_LIBC === "musl" ? undefined : "2.36";
-set("report", { getReport: () => ({ header: { glibcVersionRuntime: glibc } }) });
+if (env.STUB_LIBC === "none") set("report", undefined);
+else set("report", { getReport: () => ({ header: { glibcVersionRuntime: glibc } }) });
