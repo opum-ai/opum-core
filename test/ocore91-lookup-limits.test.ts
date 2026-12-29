@@ -272,3 +272,40 @@ test("a refusal that isn't the network's shows the manager's message and no advi
   updateAll({ stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } }, deps);
   expect(err).toBe(`npm error code E404\nopum: could not read a registry version for ${CONTEXT} from npm; refusing\n`);
 });
+
+test("the manager's message is shown without control characters, and cut", () => {
+  const shown = (said: string): string => {
+    let err = "";
+    updateAll(
+      { stdout: { write: () => {} }, stderr: { write: (c) => void (err += c) } },
+      {
+        detect: () => ({ ok: true, manager: "npm" }),
+        globalRoot: () => "/fake/global",
+        run: () => ({ status: 0, stdout: "", stderr: "" }),
+        versionInfo: (_manager, _name, _version, _limit, notNetwork) => {
+          notNetwork?.(said);
+          return null;
+        },
+        installedVersion: () => "1.0.0",
+        listOnPath: () => [],
+        detectPresence: () => null,
+        commandVersion: () => null,
+        executableOnPath: () => false,
+      },
+    );
+    return err.slice(0, err.indexOf("opum: could not read"));
+  };
+  expect(shown("a\u001b[2J\u001b]0;title\u0007b\r\n\u009bc\u202e\n")).toBe("a[2J]0;titleb\nc\n");
+  expect(shown("x".repeat(300_000))).toBe(`${"x".repeat(2_000)}\n`);
+});
+
+test.skipIf(process.platform === "win32")("our own limit counts as the network", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ocore91-"));
+  writeFileSync(join(dir, "npm"), "#!/bin/sh\nexec sleep 5\n");
+  chmodSync(join(dir, "npm"), 0o755);
+  const deps = realInstallerDeps({ packageRoot: dir, path: `${dir}${delimiter}/bin` });
+  let shown: string | undefined;
+  expect(deps.versionInfo("npm", CONTEXT, undefined, 300, (text) => (shown = text))).toBeNull();
+  expect(shown).toBeUndefined();
+  rmSync(dir, { recursive: true, force: true });
+});
