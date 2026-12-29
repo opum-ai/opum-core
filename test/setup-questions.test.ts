@@ -34,7 +34,9 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
       continue;
     }
     if (step.close) {
-      if (!questions.close()) continue;
+      const ended = questions.close();
+      if (ended === "closed") continue;
+      if (ended !== "stopped") throw new Error(ended);
       process.stdout.write("STOPPED\\n"); process.exitCode = 130; break;
     }
     if (step.wait) { say("WAITING"); await new Promise((later) => setTimeout(later, step.wait)); continue; }

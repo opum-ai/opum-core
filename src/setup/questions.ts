@@ -186,7 +186,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     },
     close() {
       release();
-      return stopped;
+      return stopped ? "stopped" : "closed";
     },
   };
 }
