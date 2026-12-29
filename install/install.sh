@@ -354,7 +354,8 @@ opum_install() {
     esac
   }
   # True when npm can create files in $1, or in the folder that will hold it.
-  opum_writable() {
+  # Sets opum_dir to $1, or to the nearest folder above it that can be seen to exist.
+  opum_nearest() {
     opum_dir=$1
     while [ ! -e "$opum_dir" ]; do
       case $opum_dir in
@@ -363,6 +364,10 @@ opum_install() {
       esac
       if [ -z "$opum_dir" ]; then opum_dir=/; fi
     done
+  }
+  # True when $1, or where it would be made, can be written to.
+  opum_writable() {
+    opum_nearest "$1"
     [ -w "$opum_dir" ]
   }
 
@@ -478,9 +483,16 @@ opum_install() {
 
   # The project folder, by the rule of Core's src/launcher/start-program.ts: none in home,
   # above it or in /; else the nearest folder with .git below home, else this folder.
-  # A folder that has been deleted can give an empty, an old or a relative name.
+  # A folder that has been deleted can give an empty, an old or a relative name, and so can
+  # one below a folder this user may not search. Only a deleted one is refused: the folder
+  # nearest to it that still exists can then be searched. Without a full name, none is used.
   opum_start=$(pwd -P 2>/dev/null)
-  { opum_absolute "$opum_start" && [ -d "$opum_start" ]; } || opum_stop text_gone_folder
+  opum_absolute "$opum_start" || opum_start=${PWD-}
+  opum_absolute "$opum_start" || opum_start=''
+  if [ -n "$opum_start" ] && [ ! -d "$opum_start" ]; then
+    opum_nearest "$opum_start"
+    if [ -x "$opum_dir" ]; then opum_stop text_gone_folder; fi
+  fi
   opum_home=$(opum_real "${HOME:-/}")
   # Empty stands for /, which a user without an account has, as in a container.
   [ -z "$opum_home" ] || opum_absolute "$opum_home" || opum_stop text_bad_home "$HOME"
