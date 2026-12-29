@@ -216,7 +216,7 @@ test("identifier escapes are decoded, so an escaped require is still a load", ()
 });
 
 test("only the built-ins the shipped dist loads are allowed", () => {
-  for (const allowed of ["node:fs", "fs", "node:path", "path"])
+  for (const allowed of ["node:fs", "fs", "node:path", "path", "node:readline", "readline"])
     expect(() =>
       scanPackedTree(packageWith(`require("${allowed}");\n`)),
     ).not.toThrow();

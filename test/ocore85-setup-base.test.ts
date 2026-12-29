@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createAgents } from "../src/setup/agents.js";
-import { openQuestions } from "../src/setup/questions.js";
 import { createSkillReader } from "../src/setup/skills.js";
 import * as t from "../src/setup/texts.js";
 
@@ -256,7 +255,7 @@ test("the other texts of section 2, word for word", () => {
 
 test("the parts not built yet throw", () => {
   const nothing = undefined as never;
-  const now = [() => openQuestions(nothing, nothing), () => createAgents(nothing), () => createSkillReader(nothing)];
+  const now = [() => createAgents(nothing), () => createSkillReader(nothing)];
   for (const call of now) expect(call).toThrow("is not built yet");
 });
 
