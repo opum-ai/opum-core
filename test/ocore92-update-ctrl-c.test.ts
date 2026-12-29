@@ -90,7 +90,7 @@ const GO_ON = "To go on, run: opum update\n";
 test("one press: the install ends by itself, nothing new starts, exit 130", () => {
   const got = update("tidy", 1);
   expect([got.code, got.finished, got.started.length]).toEqual([130, true, 1]);
-  expect(got.out).toBe(`\n${WAIT}Stopped.\n${NOT_TRIED}${GO_ON}`);
+  expect(got.out).toBe(`\n${WAIT}Stopped.\n${GO_ON}`);
 }, 60_000);
 
 test("two presses: it ends at once, and the last lines name what may not start and the repair", () => {
@@ -98,7 +98,7 @@ test("two presses: it ends at once, and the last lines name what may not start a
   expect([got.code, got.started.length]).toEqual([130, 1]);
   const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
   const broken = (name: string) => `${name} may not start now. To repair it, run:\n${repair}`;
-  expect(got.out).toBe(`\n${WAIT}Stopped.\n${NOT_TRIED}${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
+  expect(got.out).toBe(`\n${WAIT}Stopped.\n${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
 }, 60_000);
 
 test("on Windows the window is to stay open and the repair names npm.cmd; Bun is named as Bun", () => {

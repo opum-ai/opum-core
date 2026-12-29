@@ -67,9 +67,13 @@ runner or the user's machine.
   naming both versions — when the pair's two members differ (DEC-330 D2,
   DEC-330 (a2) Q4). Core and every module outside a pair keep their own version
   lines (rebrand ADR section 6).
+- `opum setup` installs the products, their plugins for Claude Code and Codex,
+  and the chosen skills. It is run by the bin and not inside `main()`: `main` is a
+  public export that answers at once, and setup waits for answers and downloads.
+  `main(["setup"])` refuses and returns 2.
 - `opum remove` ships after launch.
-- `add`, `update`, `remove` and `list` are Core's own subcommands; no module may
-  take one of those names.
+- `setup`, `add`, `update`, `remove` and `list` are Core's own subcommands; no
+  module may take one of those names.
 
 ### Shared library
 

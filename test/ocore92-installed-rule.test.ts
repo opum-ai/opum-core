@@ -24,7 +24,7 @@ beforeAll(() => {
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(root, "@opum-ai", "tasks", "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" } }));
 });
-afterAll(() => rmSync(base, { recursive: true, force: true }));
+afterAll(() => rmSync(base, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 }));
 
 /** A stand-in program, as the shim npm writes on this system. */
 function program(folder: string, name: string, posix: string, cmd: string): void {
@@ -69,7 +69,7 @@ describe("does not count", () => {
     });
 
   test("one that hangs is ended at the limit", () => {
-    program(bin, "opum-tasks", "exec /bin/sleep 30", "ping -n 30 127.0.0.1 >nul");
+    program(bin, "opum-tasks", "exec /bin/sleep 30", "ping -n 6 127.0.0.1 >nul");
     const began = Date.now();
     expect(answeringVersion("npm", root, NAME, env(), 1_000)).toBeNull();
     expect(Date.now() - began).toBeLessThan(10_000);

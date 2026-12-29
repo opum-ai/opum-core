@@ -655,7 +655,7 @@ export async function updateAllWaiting(
     const result = await start();
     const pair = plan[index]!;
     if (result.outcome === "stopped") {
-      io.stderr.write("Stopped.\n" + notTried(plan.slice(index + 1)) + repairs(manager, platform, pair, deps) + GO_ON);
+      io.stderr.write("Stopped.\n" + repairs(manager, platform, pair, deps) + GO_ON);
       return INTERRUPTED;
     }
     const code = report({ status: result.status, stdout: result.stdout, stderr: result.stderr + (result.error === undefined ? "" : `${result.error}\n`) }, io);

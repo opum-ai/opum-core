@@ -65,6 +65,7 @@ const USAGE = `Usage: opum <command> [options]
        opum <name> [args...]
 
 Commands:
+  setup            Install products, agent plugins and skills
   list             List installed modules
   add <module>     Install a module
   update           Move each installed pair to its latest version
@@ -148,6 +149,15 @@ function folderIsGone(io: CliIo, deps: LauncherDeps): boolean {
   if (!deps.folderGone?.()) return false;
   io.stderr.write("opum: The current folder no longer exists. Change to another folder and try again.\n");
   return true;
+}
+
+/** `opum setup` can't run in a folder that is gone, its help can. Says why when it returns true. */
+export function setupFolderGone(
+  args: readonly string[],
+  io: CliIo = { stdout: process.stdout, stderr: process.stderr },
+  deps: LauncherDeps = defaultDeps,
+): boolean {
+  return !args.includes("--help") && folderIsGone(io, deps);
 }
 
 /**
