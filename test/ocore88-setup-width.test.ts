@@ -120,9 +120,15 @@ test("a command in a sentence keeps one piece, wherever the 80th column falls", 
   // A front of short words at every length 1..90 puts the break at every place around the command.
   for (let n = 1; n <= 90; n++) {
     const front = n % 2 === 0 ? `${"a ".repeat((n - 2) / 2)}ab` : `${"a ".repeat((n - 1) / 2)}a`;
-    for (const tail of [" run: opum setup --yes", " then run opum setup --yes again and look at it"]) {
+    const sentences: ReadonlyArray<readonly [tail: string, ...pieces: string[]]> = [
+      [" run: opum setup --yes", "opum setup --yes"],
+      [" then run opum setup --yes again and look at it", "opum setup --yes"],
+      [" then run opum setup again.", "opum setup"],
+      [" then opum setup or opum update again", "opum setup", "opum update"],
+    ];
+    for (const [tail, ...pieces] of sentences) {
       const wrapped = t.wrap(`${front}${tail}`);
-      expect(wrapped.split("\n").some((line) => line.includes("opum setup --yes"))).toBe(true);
+      for (const piece of pieces) expect(wrapped.split("\n").some((line) => line.includes(piece))).toBe(true);
     }
   }
 });
