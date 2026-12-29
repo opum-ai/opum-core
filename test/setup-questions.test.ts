@@ -272,7 +272,7 @@ describe("answers", () => {
 
 // A stand-in for a terminal: the moment in which waiting input is dropped is too short to type into.
 test("Ctrl-C and Ctrl-D that arrive while waiting input is dropped still stop", async () => {
-  for (const key of ["\x03", "\x04"]) {
+  for (const key of ["\x03", "\x04", "n\x03", "n\x04"]) {
     const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => {} });
     const output = new PassThrough();
     const answer = openQuestions(input, output).confirm("One?");
@@ -281,6 +281,25 @@ test("Ctrl-C and Ctrl-D that arrive while waiting input is dropped still stop", 
     // No question was shown; only the line end before the words of the caller.
     expect(String(output.read())).toBe("\n");
   }
+}, 5_000);
+
+test("half of a character isn't passed on, and the Enter after it is no yes", async () => {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: () => {} });
+  // A terminal at this end too, so that what readline is given shows up in the output.
+  const output = Object.assign(new PassThrough(), { isTTY: true });
+  let shown = "";
+  output.on("data", (data) => (shown += String(data)));
+  const questions = openQuestions(input, output);
+  const answer = questions.confirm("One?");
+  input.write(Buffer.from([0xc3]));
+  await new Promise((later) => setTimeout(later, 200));
+  input.write("\r");
+  await new Promise((later) => setTimeout(later, 100));
+  input.write("n\r");
+  expect(await answer).toBe(false);
+  expect(shown).toContain("Please answer y or n.");
+  expect(shown).not.toContain("\ufffd");
+  questions.close();
 }, 5_000);
 
 describe("over a pipe, on every system", () => {
@@ -408,6 +427,52 @@ describe.skipIf(!posix)("in a terminal", () => {
     );
     ended(seen, 0);
     expect(results(seen.text)).toEqual(["false", "false"]);
+  });
+
+  for (const [what, typed, value] of [
+    ["`n` begun before the question, Enter after it: no", "n", "false"],
+    ["`y` begun before the question, Enter after it: yes", "y", "true"],
+    ["an entered `y` is dropped, the `n` begun behind it counts", "y\rn", "false"],
+  ] as const) {
+    test(what, () => {
+      const seen = terminal(
+        [{ wait: 700 }, { ask: TASKS }],
+        [{ expect: "WAITING" }, { send: typed }, { expect: ASKS }, { sleep: 0.3 }, { send: "\r" }],
+      );
+      ended(seen, 0);
+      expect(results(seen.text)).toEqual([value]);
+    });
+  }
+
+  test("Enter alone before the question answers nothing", () => {
+    const seen = terminal(
+      [{ wait: 700 }, { ask: TASKS }],
+      [{ expect: "WAITING" }, { send: "\r" }, { expect: ASKS }, { sleep: 0.3 }, { send: "n\r" }],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["false"]);
+    expect(seen.text).not.toContain("Please answer");
+  });
+
+  test("a begun line with an arrow key is dropped, and the first bare Enter after it is no yes", () => {
+    const seen = terminal(
+      [{ wait: 700 }, { ask: TASKS }],
+      [
+        { expect: "WAITING" },
+        { send: "n\x1b[D" },
+        { expect: ASKS },
+        { sleep: 0.3 },
+        { send: "\r" },
+        { expect: "Please answer y or n." },
+        { expect: ASKS },
+        // Asked once; from then on Enter means yes again.
+        { send: "\r" },
+      ],
+    );
+    ended(seen, 0);
+    expect(results(seen.text)).toEqual(["true"]);
+    // The terminal's own echo shows the key as `^[[D`; readline must not have been given it.
+    expect(seen.text).not.toContain("n\x1b[D");
   });
 
   for (const [how, command] of [
