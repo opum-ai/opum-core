@@ -7,7 +7,7 @@
 // with Node and nothing else (ADR section 2; the module launchers' pattern).
 const { join } = require("node:path");
 
-const { main, setupFolderGone } = require("../dist/cli.js");
+const { main, runUpdate, setupFolderGone } = require("../dist/cli.js");
 
 const failed = (error) => {
   const message = error instanceof Error ? error.message : String(error);
@@ -26,7 +26,9 @@ async function setup(args) {
 }
 
 try {
-  if (argv[0] === "setup") setup(argv.slice(1)).then((code) => (process.exitCode = code), failed);
+  // update waits for npm after Ctrl-C, so it answers later.
+  if (argv[0] === "update") runUpdate().then((code) => (process.exitCode = code), failed);
+  else if (argv[0] === "setup") setup(argv.slice(1)).then((code) => (process.exitCode = code), failed);
   else process.exitCode = main(argv);
 } catch (error) {
   failed(error);

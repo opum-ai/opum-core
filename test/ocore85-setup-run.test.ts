@@ -56,8 +56,14 @@ interface World {
   installs?: Record<string, AsyncStartResult["outcome"]>;
   /** By plugin name or `marketplace`; absent means done. */
   actions?: Record<string, ActionResult>;
-  /** After a stop, the version that is all there, by package. */
+  /** After a stop or an install, the version that is all there, by package. */
   whole?: Record<string, string>;
+  /** What the `opum` found first in PATH answers. */
+  opum?: string | null;
+  wholeVersion?: Probe["wholeVersion"];
+  linked?: boolean;
+  /** Packages that npm reports installed and whose command then doesn't answer. */
+  silent?: string[];
   /** Packages whose folder is there although they are not all there. */
   halfway?: string[];
   noNpm?: boolean;
@@ -101,10 +107,14 @@ async function setup(argv: string[], world: World = {}) {
       system: () => ({ platform: "linux", os: "Linux", arch: "x64", nodeVersion: "24.4.0", glibc: true, sudo: false, linuxIds: ["ubuntu", "debian"], ...world.system }),
       version: (command) => {
         world.during?.(`version ${command}`);
-        return command === "git" ? (world.git === undefined ? "2.51.0" : world.git) : command === "bun" ? (world.bun ?? null) : "11.21.3";
+        return command === "git" ? (world.git === undefined ? "2.51.0" : world.git) : command === "bun" ? (world.bun ?? null) : command === "opum" ? (world.opum === undefined ? "1.0.3" : world.opum) : "11.21.3";
       },
       onPath: (command) => command === "opum" || (command === "npm" && !world.noNpm),
-      wholeVersion: (_manager, _root, name) => world.whole?.[name] ?? (world.halfway?.includes(name) ? null : (world.installed?.[name] ?? null)),
+      linked: () => world.linked ?? false,
+      wholeVersion: world.wholeVersion ?? ((_manager, _root, name) => world.whole?.[name] ??
+        (!world.silent?.includes(name) && state.installs.some((spec) => spec.includes(`${name}@`) && (world.installs?.[name] ?? "done") === "done")
+          ? "1.0.2"
+          : world.halfway?.includes(name) ? null : (world.installed?.[name] ?? null))),
       present: (_root, name) => (world.halfway?.includes(name) ?? false) || world.installed?.[name] !== undefined,
       where: () => "/old/bin/bun",
       writable: () => !world.unwritable,
@@ -709,8 +719,12 @@ test.skipIf(process.platform === "win32")("a package is all there only with its 
     writeFileSync(join(folder, "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" } }));
     writeFileSync(join(base, "bin", "opum-tasks"), "");
     expect(whole()).toBeNull();
-    writeFileSync(join(folder, "cli.js"), "");
+    writeFileSync(join(base, "bin", "opum-tasks"), "#!/bin/sh\necho 1.0.2\n", { mode: 0o755 });
+    chmodSync(join(base, "bin", "opum-tasks"), 0o755);
     expect(whole()).toBe("1.0.2");
+    // The program itself comes in a package of its own for each platform.
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" }, optionalDependencies: { [`@opum-ai/tasks-${process.platform}-${process.arch}`]: "1.0.2" } }));
+    expect(whole()).toBeNull();
     rmSync(join(base, "bin", "opum-tasks"));
     expect(whole()).toBeNull();
   } finally {
@@ -851,72 +865,41 @@ test.skipIf(process.platform === "win32")("an install starts in Core's own folde
   }
 });
 
-test.skipIf(process.platform === "win32")("the real checks look at the files: package, command and platform program", async () => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "ocore85-native-")));
+test("the platform program is missing after npm ends with 0: the first run already says so", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ocore92-native-")));
   try {
     const root = join(base, "lib", "node_modules");
     const folder = join(root, "@opum-ai", "tasks");
-    const name = `@opum-ai/tasks-${process.platform}-${process.arch}`;
-    const probe = realProbe({ packageRoot: base });
-    const put = (file: string, text = "") => {
-      mkdirSync(join(file, ".."), { recursive: true });
-      writeFileSync(file, text);
-    };
-    const found = async () => {
-      const checked = await runChecks({
-        probe: { ...probe, system: () => ({ platform: "linux", os: "Linux", arch: "x64", nodeVersion: "24.4.0", glibc: true, sudo: false, linuxIds: [] }), version: () => "2.51.0", onPath: () => true, inProject: () => false, coreVersion: () => "1.0.3" },
-        installer: {
-          detect: () => ({ ok: true, manager: "npm" }),
-          globalRoot: () => root,
-          installedVersion: (_m, pkg) => (existsSync(join(root, pkg, "package.json")) ? "1.0.2" : null),
-          versionInfo: () => null,
-          detectPresence: () => (existsSync(join(base, "bin", "opum-tasks")) ? { command: "opum-tasks", path: join(base, "bin", "opum-tasks"), legacy: false } : null),
-        } as Partial<InstallerDeps> as InstallerDeps,
-        agents: { find: async () => ({ kind: "found", agents: [] }), state: async () => null, command: () => "", run: async () => ({ kind: "done" }) },
-      });
-      return checked.ok ? checked.facts.products[0]?.kind : checked;
-    };
-    const manifest = join(folder, "package.json");
-    const command = join(base, "bin", "opum-tasks");
-    const program = join(folder, "node_modules", name, "bin", "opum-tasks");
-    expect(await found()).toBe("missing");
-    put(command);
-    // A command left behind without its package is no other installation.
-    expect(await found()).toBe("missing");
-    put(manifest, JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" }, optionalDependencies: { [name]: "1.0.2" } }));
-    put(join(folder, "cli.js"));
-    expect(await found()).toBe("broken"); // no platform package
-    put(join(folder, "node_modules", name, "package.json"), "{}");
-    expect(await found()).toBe("broken"); // no program in it
-    put(program);
-    expect(await found()).toBe("installed");
-    rmSync(command);
-    expect(await found()).toBe("broken"); // no command file
-    put(command);
-    rmSync(manifest);
-    expect(await found()).toBe("broken"); // the folder without its manifest
-    // Beside the product, where a manager hoists it, is as good.
-    rmSync(join(folder, "node_modules"), { recursive: true });
-    put(manifest, JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" }, optionalDependencies: { [name]: "1.0.2" } }));
-    put(join(root, name, "package.json"), "{}");
-    put(join(root, name, "bin", "opum-tasks"));
-    expect(await found()).toBe("installed");
+    mkdirSync(folder, { recursive: true });
+    mkdirSync(join(base, "bin"));
+    const optionalDependencies = { [`@opum-ai/tasks-${process.platform}-${process.arch}`]: "1.0.2" };
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ version: "1.0.2", bin: { "opum-tasks": "cli.js" }, optionalDependencies }));
+    // The launcher itself answers, so only the look for the program can tell.
+    writeFileSync(join(base, "bin", process.platform === "win32" ? "opum-tasks.cmd" : "opum-tasks"), process.platform === "win32" ? "@echo 1.0.2\r\n" : "#!/bin/sh\necho 1.0.2\n");
+    chmodSync(join(base, "bin", process.platform === "win32" ? "opum-tasks.cmd" : "opum-tasks"), 0o755);
+    const real = realProbe({ packageRoot: base });
+    const run = await setup(["--yes"], { wholeVersion: (manager, _root, name) => real.wholeVersion(manager, root, name) });
+    expect(run.code).not.toBe(0);
+    expect(run.out).toContain("Opum Tasks: may not start now.");
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
 });
 
-test("a Bun-installed product that is not all there is put back with --force", async () => {
-  const bun = { ok: true, manager: "bun" } as const;
-  const world: World = { manager: bun, installed: { [PACKAGES.context]: "1.0.2" }, halfway: [PACKAGES.tasks] };
-  const run = await setup(["--dry-run", "--products", "tasks"], world);
-  expect(run.out).toContain("bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2");
-  // A product that was simply missing needs no force, but its repair after a stop does.
-  const fresh = await setup(["--dry-run", "--products", "tasks"], { manager: bun });
-  expect(fresh.out).not.toContain("--force");
-  const halfway: string[] = [];
-  const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
-  expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
+test("another opum first in PATH is named; this Core by any way is not", async () => {
+  const other = t.otherOpumFirst("1.0.3", "/old/bin/bun", "/g/bin");
+  for (const opum of ["0.9.0", null]) expect((await setup(["--yes"], { opum })).out).toContain(other);
+  expect((await setup(["--yes"], {})).out).not.toContain("another opum");
+});
+
+test("a linked product without its program is left alone and reported", async () => {
+  const run = await setup(["--yes"], { halfway: [PACKAGES.tasks], linked: true });
+  expect(run.installs.join()).not.toContain("@opum-ai/tasks@");
+  expect(run.out).toContain("Setup leaves it as it is.");
+});
+
+test("line and paragraph separators don't survive cleaning", () => {
+  expect(t.cleaned("\u2028\u2029")).toBe("");
 });
 
 test("a plugin that failed in an agent older than the marketplace asks for says so", async () => {
@@ -1014,4 +997,17 @@ test("names that can't be looked up in an unreadable list are still cleaned befo
   const shown = `a[31m${"b".repeat(35)}`;
   expect(run.out).toContain(`  ${shown}: ${t.skillsUnread}. To try again:\n    opum setup --skills ${shown}\n`);
   expect(t.noSuchName("\u2028x\u2029")).toBe('There is no skill "x". Please try again.\n');
+});
+
+test("a Bun-installed product that is not all there is put back with --force", async () => {
+  const bun = { ok: true, manager: "bun" } as const;
+  const world: World = { manager: bun, installed: { [PACKAGES.context]: "1.0.2" }, halfway: [PACKAGES.tasks] };
+  const run = await setup(["--dry-run", "--products", "tasks"], world);
+  expect(run.out).toContain("bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2");
+  // A product that was simply missing needs no force, but its repair after a stop does.
+  const fresh = await setup(["--dry-run", "--products", "tasks"], { manager: bun });
+  expect(fresh.out).not.toContain("--force");
+  const halfway: string[] = [];
+  const stop = await setup(["--yes", "--products", "tasks"], { manager: bun, installs: { [PACKAGES.tasks]: "stopped" }, halfway, during: (what) => void (what.startsWith("install") && halfway.push(PACKAGES.tasks)) });
+  expect(stop.out).toContain("  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n");
 });
