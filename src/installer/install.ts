@@ -574,25 +574,33 @@ export function updateAll(
     io.stderr.write(managerRefusalText(detection, "update", undefined, deps));
     return exitCodes.validationOrDrift;
   }
+  // One limit for all lookups together; the installs don't count against it.
+  let left = LOOKUPS_TIMEOUT_MS;
   let unread = false;
   const watched: InstallerDeps = {
     ...deps,
-    versionInfo: (...query) => {
-      const info = deps.versionInfo(...query);
+    versionInfo: (manager, packageName, version) => {
+      let info: VersionInfo | null = null;
+      if (left > 0) {
+        const began = Date.now();
+        info = deps.versionInfo(manager, packageName, version, Math.min(LOOKUP_TIMEOUT_MS, left));
+        left -= Date.now() - began;
+      }
       if (info === null) unread = true;
       return info;
     },
   };
   const code = updatePairs(detection.manager, io, watched, modules);
   // A registry that did not answer for a product is not asked about Core too.
-  if (!unread) noteNewerCore(detection.manager, io, deps);
+  if (!unread) noteNewerCore(detection.manager, io, watched);
   return code;
 }
 
 const CORE_PACKAGE = "@opum-ai/core";
 
-/** The line is an extra, so its lookup may not hold `opum update` up for longer. */
-const CORE_LOOKUP_TIMEOUT_MS = 10_000;
+/** What the version lookups of one `opum update` may take together, and one of them. */
+const LOOKUPS_TIMEOUT_MS = 15_000;
+const LOOKUP_TIMEOUT_MS = 10_000;
 
 /** The text of plan 2.14. */
 function coreBehind(
@@ -614,7 +622,7 @@ function coreBehind(
 function noteNewerCore(manager: UsableManager, io: InstallerIo, deps: InstallerDeps): void {
   const current = deps.installedVersion(manager, CORE_PACKAGE);
   if (current === null || !isExactVersion(current)) return;
-  const latest = deps.versionInfo(manager, CORE_PACKAGE, undefined, CORE_LOOKUP_TIMEOUT_MS);
+  const latest = deps.versionInfo(manager, CORE_PACKAGE);
   if (latest === null || latest.deprecated || !isExactVersion(latest.version)) return;
   if (isNewerVersion(latest.version, current)) {
     const platform = deps.platform ?? process.platform;
@@ -910,6 +918,10 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
           : manager === "npm"
             ? ["view", "-g", spec, "version", "deprecated", "--json"]
             : ["view", `--registry=${PUBLIC_REGISTRY}`, spec, "version", "deprecated", "--json"];
+      // npm then ends by itself, also where a wrapper or cmd.exe runs it and the
+      // limit reaches only that. A retry would start after the limit anyway.
+      if (manager === "npm" && timeoutMs !== undefined)
+        args.push("--fetch-retries=0", `--fetch-timeout=${timeoutMs}`);
       const executable = timeoutMs === undefined ? null : managerExecutable(manager, env);
       const result =
         executable === null
