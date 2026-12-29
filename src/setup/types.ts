@@ -1,0 +1,242 @@
+/**
+ * The interfaces between the parts of `opum setup` (plan section 3.1):
+ * run, options, checks, plan, questions, agents and skills. Types only.
+ *
+ * Who knows what: `questions.ts` knows the terminal and nothing of npm or the
+ * agents; `agents.ts` and `skills.ts` know the agents and the marketplace and
+ * write nothing to the terminal; `run.ts` puts them together and prints, with
+ * the words of `texts.ts`.
+ */
+import type { AddPlan, InstallerDeps, InstallerIo } from "../installer/install.js";
+import type { UsableManager } from "../installer/package-manager.js";
+import type { AsyncStartResult } from "../launcher/start-program.js";
+
+export type ProductId = "tasks" | "context" | "tracker";
+export type AgentId = "claude" | "codex";
+/** A manager that owns Core and that setup can't install with. */
+export type OtherTool = "pnpm" | "yarn" | "volta";
+
+// ---- options.ts ------------------------------------------------------------
+
+export interface SetupOptions {
+  readonly yes: boolean;
+  readonly dryRun: boolean;
+  readonly help: boolean;
+  /** `--products`; null when not given, empty for `none`. */
+  readonly products: readonly ProductId[] | null;
+  /** `--skills`; null when not given, empty for `none`. */
+  readonly skills: "all" | readonly string[] | null;
+  /** `--agents`; null when not given (every agent found), empty for `--no-agents`. */
+  readonly agents: readonly AgentId[] | null;
+}
+
+/** A wrong option ends with exit 2 and this line, and nothing is changed. */
+export type ParsedOptions =
+  | { readonly ok: true; readonly options: SetupOptions }
+  | { readonly ok: false; readonly message: string };
+
+// ---- checks.ts -------------------------------------------------------------
+
+export interface SystemFacts {
+  readonly platform: NodeJS.Platform;
+  /** The name a person reads: `macOS`, `Linux`, `Windows`. */
+  readonly os: string;
+  readonly arch: string;
+  readonly nodeVersion: string;
+}
+
+export type ProductState =
+  | { readonly id: ProductId; readonly kind: "missing" }
+  | { readonly id: ProductId; readonly kind: "installed"; readonly version: string }
+  | { readonly id: ProductId; readonly kind: "outdated"; readonly version: string; readonly latest: string }
+  /** It came from another tool; setup leaves it. */
+  | { readonly id: ProductId; readonly kind: "elsewhere"; readonly path: string };
+
+export interface AgentFound {
+  readonly id: AgentId;
+  /** Null when `--version` gave no exact version. */
+  readonly version: string | null;
+  /** The command found on PATH. */
+  readonly path: string;
+}
+
+export interface EarlierCommand {
+  readonly command: "lore" | "quest";
+  readonly version: string;
+}
+
+export interface Facts {
+  readonly system: SystemFacts;
+  readonly coreVersion: string;
+  readonly newerCore: string | null;
+  readonly manager:
+    | { readonly usable: true; readonly name: UsableManager; readonly version: string }
+    | { readonly usable: false; readonly name: OtherTool };
+  readonly gitVersion: string;
+  /** One per product, in the order they are asked about. */
+  readonly products: readonly ProductState[];
+  /** Null when there is no Bun. */
+  readonly bunVersion: string | null;
+  readonly agents: readonly AgentFound[];
+  readonly earlier: readonly EarlierCommand[];
+  /** The folder to add to PATH; null when `opum` is on PATH. */
+  readonly pathFolder: string | null;
+}
+
+/** A check that stops setup ends with exit 6 and its text. */
+export type CheckResult =
+  | { readonly ok: true; readonly facts: Facts }
+  | { readonly ok: false; readonly message: string };
+
+/** What the checks read from this machine. Stand-ins replace it in tests. */
+export interface Probe {
+  system(): SystemFacts & {
+    /** False on a Linux without glibc, such as Alpine. */
+    readonly glibc: boolean;
+    /** Started with sudo by a normal user. */
+    readonly sudo: boolean;
+    /** `ID` and `ID_LIKE` of /etc/os-release, empty elsewhere. */
+    readonly linuxIds: readonly string[];
+  };
+  /** The version a program on PATH names, or null when it isn't there. */
+  version(command: "git" | "npm" | "bun"): string | null;
+  onPath(command: string): boolean;
+  writable(folder: string): boolean;
+  /** True when the folder lies inside the project folder setup was started in. */
+  inProject(folder: string): boolean;
+}
+
+export interface CheckDeps {
+  readonly probe: Probe;
+  readonly installer: InstallerDeps;
+  readonly agents: Agents;
+}
+
+// ---- plan.ts ---------------------------------------------------------------
+
+/** What the person, `--yes` or the options chose. */
+export interface Choices {
+  readonly products: readonly ProductId[];
+  /** Tracker was chosen, Bun is missing or too old, and the answer was yes. */
+  readonly installBun: boolean;
+  /** Skill names. */
+  readonly skills: readonly string[];
+  readonly agents: readonly AgentId[];
+}
+
+/** `planAdd` for one product; its refusal is already written when it says no. */
+export type FindProduct = (id: ProductId) => AddPlan;
+
+export type Step =
+  /** `args` are for the manager, as `planAdd` gave them. */
+  | { readonly kind: "product"; readonly id: ProductId; readonly version: string; readonly args: readonly string[] }
+  | { readonly kind: "bun"; readonly args: readonly string[] }
+  | { readonly kind: "agent"; readonly agent: AgentId; readonly action: AgentAction };
+
+export interface Plan {
+  /** In the order they run. */
+  readonly steps: readonly Step[];
+  /** Chosen and already there. */
+  readonly right: readonly ProductState[];
+  /** Tracker without Bun. */
+  readonly leftOut: readonly ProductId[];
+  /** `planAdd` refused these; they count as not installed. */
+  readonly refused: readonly ProductId[];
+}
+
+// ---- questions.ts ----------------------------------------------------------
+
+export interface PickItem {
+  readonly name: string;
+  /** Keeps its number, and can't be chosen again. */
+  readonly installed: boolean;
+}
+
+/** Null means stopped: Ctrl-C, Ctrl-D, or the terminal closed. */
+export interface Questions {
+  /** Ask until the answer is y, yes, n, no or Enter (which is yes). */
+  confirm(question: string): Promise<boolean | null>;
+  /** Show `list`, then ask until numbers, names, `all` or Enter; gives the names. */
+  pick(list: string, items: readonly PickItem[]): Promise<readonly string[] | null>;
+  /**
+   * Must be called before any program is started: while the terminal is read,
+   * Ctrl-C is not a signal. The next question opens it again.
+   */
+  close(): void;
+}
+
+// ---- agents.ts -------------------------------------------------------------
+
+export type AgentAction =
+  | { readonly kind: "marketplace" }
+  /** A plugin of the `opum` marketplace, by its full name. */
+  | { readonly kind: "plugin"; readonly name: string };
+
+export type ActionResult =
+  | { readonly kind: "done" }
+  | { readonly kind: "failed"; readonly tries: number }
+  | { readonly kind: "timed-out"; readonly tries: number }
+  /** A marketplace named `opum` points elsewhere and is left alone. */
+  | { readonly kind: "elsewhere" }
+  | { readonly kind: "stopped" };
+
+export interface AgentState {
+  readonly marketplace: "added" | "missing" | "elsewhere";
+  /** Names of the installed plugins of the `opum` marketplace. */
+  readonly plugins: readonly string[];
+}
+
+export interface Agents {
+  find(): Promise<readonly AgentFound[]>;
+  /** Null when the lists can't be read; setup then just installs. */
+  state(agent: AgentFound): Promise<AgentState | null>;
+  /** The command a person would type: for `--dry-run` and to try again. */
+  command(agent: AgentId, action: AgentAction): string;
+  /** Run it. `slow` is called once when it takes longer than 15 seconds. */
+  run(agent: AgentFound, action: AgentAction, slow: () => void): Promise<ActionResult>;
+}
+
+// ---- skills.ts -------------------------------------------------------------
+
+export interface Skill {
+  readonly name: string;
+  readonly text: string;
+  readonly needs: string | null;
+  /** Where the lists and its entry both offer it. */
+  readonly agents: readonly AgentId[];
+  readonly notes: Partial<Readonly<Record<AgentId, string>>>;
+  /** Not offered yet, to anyone. */
+  readonly held: boolean;
+}
+
+export type SkillList =
+  | {
+      readonly kind: "read";
+      /** In the order they are numbered. Product plugins are not among them. */
+      readonly skills: readonly Skill[];
+      /** In the marketplace, with no entry or a wrong one. */
+      readonly withoutDetails: readonly string[];
+      readonly productNotes: Partial<Readonly<Record<ProductId, Partial<Readonly<Record<AgentId, string>>>>>>;
+    }
+  | { readonly kind: "unreadable" }
+  /** `schemaVersion` is newer than this Core knows. */
+  | { readonly kind: "core-too-old" };
+
+export type ReadSkills = () => Promise<SkillList>;
+
+// ---- run.ts ----------------------------------------------------------------
+
+export interface SetupIo extends InstallerIo {
+  /** True when input and output are both terminals, so setup may ask. */
+  readonly terminal: boolean;
+}
+
+export interface SetupDeps extends CheckDeps {
+  /**
+   * Plan the start of an npm or bun install, with its output shown. Planning
+   * may block, so all are planned before anything runs side by side.
+   */
+  prepareInstall(manager: UsableManager, args: readonly string[]): () => Promise<AsyncStartResult>;
+  readonly readSkills: ReadSkills;
+  openQuestions(): Questions;
+}

@@ -235,23 +235,24 @@ function installFix(
  * `install` is per-module because the two CLIs name the same plugin
  * differently (`plugin install` vs `plugin add`).
  */
-const AGENT_PLUGINS: readonly {
-  readonly command: string;
+export const AGENT_PLUGINS: readonly {
+  readonly command: "claude" | "codex";
   readonly displayName: string;
   readonly marketplace: string;
-  readonly install: (moduleId: string) => string;
+  /** The command that installs one plugin of the marketplace, by its full name. */
+  readonly plugin: (name: string) => string;
 }[] = Object.freeze([
   Object.freeze({
     command: "claude",
     displayName: "Claude Code",
     marketplace: "claude plugin marketplace add opum-ai/opum-marketplace",
-    install: (moduleId: string) => `claude plugin install opum-${moduleId}@opum`,
+    plugin: (name: string) => `claude plugin install ${name}@opum`,
   }),
   Object.freeze({
     command: "codex",
     displayName: "Codex",
     marketplace: "codex plugin marketplace add opum-ai/opum-marketplace",
-    install: (moduleId: string) => `codex plugin add opum-${moduleId}@opum`,
+    plugin: (name: string) => `codex plugin add ${name}@opum`,
   }),
 ]);
 
@@ -279,7 +280,7 @@ function printPluginCommands(
   for (const agent of AGENT_PLUGINS) {
     if (!deps.executableOnPath(agent.command)) continue;
     blocks.push(
-      `To use ${display} in ${agent.displayName}, run (skip this if the plugin is already installed):\n${agent.marketplace}\n${agent.install(module.id)}`,
+      `To use ${display} in ${agent.displayName}, run (skip this if the plugin is already installed):\n${agent.marketplace}\n${agent.plugin(`opum-${module.id}`)}`,
     );
   }
   if (blocks.length > 0) io.stdout.write(`${blocks.join("\n\n")}\n`);
@@ -364,7 +365,7 @@ function installArgs(manager: PackageManager, specs: readonly string[]): string[
 type ManagerRefusal = Extract<ManagerDetection, { ok: false }>;
 
 /** The tool's own global-install command prefix in a refusal text. */
-function installCommandName(tool: "pnpm" | "yarn" | "volta"): string {
+export function installCommandName(tool: "pnpm" | "yarn" | "volta"): string {
   if (tool === "volta") return "volta install";
   return tool === "pnpm" ? "pnpm add -g" : "yarn global add";
 }
