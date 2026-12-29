@@ -54,12 +54,15 @@ const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const { startProgramAsync } = require("./start-program.js");
 const spec = JSON.parse(process.argv[2]);
-const near = spawn(process.execPath, ["-e", "for(const s of ['SIGINT','SIGTERM','SIGHUP'])process.on(s,()=>{});setTimeout(()=>{},60000)"], { stdio: "ignore" });
-near.unref();
-fs.writeFileSync(spec.near, String(near.pid));
+const near = spawn(process.execPath, ["-e", "for(const s of ['SIGINT','SIGTERM','SIGHUP'])process.on(s,()=>{});setTimeout(()=>{},10000)"], { stdio: "ignore" });
 if (spec.exitAfter) setTimeout(() => process.exit(7), spec.exitAfter);
 Promise.all(spec.runs.map((r) => startProgramAsync(r.file, r.argv, r.options, r.env || {})))
-  .then((results) => console.log(JSON.stringify({ results, left: process.listenerCount("SIGINT") })));
+  // Asked while this driver runs: on Windows its own children end with it.
+  .then((results) => setTimeout(() => {
+    const nearLives = near.exitCode === null && near.signalCode === null;
+    near.kill("SIGKILL");
+    console.log(JSON.stringify({ results, nearLives, left: process.listenerCount("SIGINT") }));
+  }, 200));
 `;
 
 beforeAll(() => {
@@ -125,14 +128,13 @@ function run(mode: string, options: object = {}, more: { env?: object; path?: st
     mkdirSync(folder);
     return folder;
   });
-  const near = join(base, `near-${folders}`);
   const runs = made.map((folder) => ({
     file: process.platform === "win32" ? "node.exe" : "node",
     argv: [join(base, "stand-in.js"), "parent", folder, mode],
     options: { cwd: folder, timeoutMs: 8_000, graceMs: 300, ...options },
     env: more.env,
   }));
-  const driver = spawn("node", [join(base, "driver.js"), JSON.stringify({ near, runs, exitAfter: more.exitAfter })], {
+  const driver = spawn("node", [join(base, "driver.js"), JSON.stringify({ runs, exitAfter: more.exitAfter })], {
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "inherit"],
     env: { ...process.env, ...(more.path === undefined ? {} : { PATH: more.path }) },
@@ -141,11 +143,8 @@ function run(mode: string, options: object = {}, more: { env?: object; path?: st
   let out = "";
   driver.stdout.on("data", (chunk) => (out += chunk));
   const done = new Promise<number | null>((settle) => driver.on("close", settle)).then((code) => {
-    const nearPid = Number(readFileSync(near, "utf8"));
-    const nearLives = alive(nearPid);
-    end(nearPid);
-    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; left: number }) : null;
-    return { code, nearLives, results: parsed?.results ?? [], left: parsed?.left };
+    const parsed = code === 0 ? (JSON.parse(out) as { results: AsyncStartResult[]; nearLives: boolean; left: number }) : null;
+    return { code, nearLives: parsed?.nearLives, results: parsed?.results ?? [], left: parsed?.left };
   });
   return { folder: made[0] as string, folders: made, driver, done };
 }
