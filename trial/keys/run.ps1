@@ -88,6 +88,62 @@ try {
       Send-Line 'n'
       [void](Wait-Screen 'R=false close=closed' 30 'typed answer read')
     }
+    foreach ($begun in @(@('n', 'false'), @('y', 'true'))) {
+      Step "a begun $($begun[0]), Enter after the question" {
+        Start-Keys 'late'
+        if (Wait-Screen 'SLEEPING' 60 'busy') { Set-Front; [Win]::Text($begun[0]) }
+        [void](Wait-Screen $q1 30 'question')
+        Start-Sleep -Seconds 1
+        Note-Screen 'before Enter'
+        Assert-Screen 'R=(true|false)' $false 'the begun line answered nothing by itself'
+        Set-Front; [Win]::Enter()
+        [void](Wait-Screen "R=$($begun[1]) close=closed" 20 "a begun $($begun[0]) and Enter give $($begun[1])")
+      }
+    }
+    Step 'a begun n while the reader is closed' {
+      Start-Keys 'between'
+      if (Wait-Screen $q1 60 'question') { Send-Line 'y' }
+      if (Wait-Screen 'SLEEPING' 30 'busy') { Set-Front; [Win]::Text('n') }
+      [void](Wait-Screen $q2 30 'second question')
+      Start-Sleep -Seconds 1
+      Note-Screen 'before Enter'
+      Set-Front; [Win]::Enter()
+      [void](Wait-Screen 'R=false close=closed' 20 'a begun n and Enter give false')
+    }
+    Step 'Enter alone before the question' {
+      Start-Keys 'late'
+      if (Wait-Screen 'SLEEPING' 60 'busy') { Set-Front; [Win]::Enter() }
+      [void](Wait-Screen $q1 30 'question')
+      Start-Sleep -Seconds 3
+      Assert-Screen 'R=(true|false)' $false 'the early Enter answered nothing'
+      Send-Line 'n'
+      [void](Wait-Screen 'R=false close=closed' 20 'typed answer read')
+    }
+    Step 'npm: one press, it tidies up' {
+      Start-Keys 'npm'
+      if (Wait-Screen $q1 60 'question') { Send-Line 'y' }
+      if (Wait-Screen 'NPM_WORKING' 30 'npm runs') { Start-Sleep 1; Send-CtrlC }
+      [void](Wait-Screen 'NPM_TIDIED' 30 'npm got the press and finished')
+      Start-Sleep 2
+      Assert-Screen 'END stopped asked' $true 'Core waited, and ended as asked'
+      Assert-Screen 'Waiting for npm to finish cleanly' $true 'the waiting line'
+      Assert-Screen 'NPM_ASKED 2' $false 'npm was asked once'
+      Test-StillOpen '130'
+    }
+    Step 'npm: a second press forces' {
+      Start-Keys 'stubborn'
+      if (Wait-Screen $q1 60 'question') { Send-Line 'y' }
+      if (Wait-Screen 'NPM_WORKING' 30 'npm runs') { Start-Sleep 1; Send-CtrlC }
+      [void](Wait-Screen 'NPM_ASKED 1' 20 'first press reaches npm')
+      Start-Sleep 3
+      $alive = @(Get-Ours).Count
+      if ($alive -eq 2) { Write-Result "PASS $($script:W.Name) Core and npm both run after one press" }
+      else { $script:Fails++; Write-Result "FAIL $($script:W.Name) after one press $alive node run, expected 2" }
+      Send-CtrlC
+      Start-Sleep 3
+      Assert-Screen 'END stopped forced' $true 'Core forced and said so'
+      Test-StillOpen '130'
+    }
     Step 'programs started afterwards' {
       Start-Keys 'after'
       if (Wait-Screen $q1 60 'question') { Send-Line 'y' }

@@ -39,6 +39,14 @@ const list = T.skillList(items.map(({ name }) => ({ name, text: "About " + name,
     say("SLEEPING"); await sleep(4000);
     const b = await q.confirm(T.PRODUCT_QUESTIONS.context); if (stopped(b)) return;
     say("R=" + b + " close=" + q.close());
+  } else if (mode === "npm" || mode === "stubborn") {
+    // As setup runs npm: the question answered, the reader closed, then a start that is never forced.
+    const a = await ask(); if (stopped(a)) return;
+    say("FIRST=" + a + " close=" + q.close());
+    const result = await startProgramAsync(process.execPath, [path.join(__dirname, "child.cjs"), mode],
+      { cwd: __dirname, show: true, neverForce: { onFirstPress: () => say("Waiting for npm to finish cleanly.") } }, {});
+    say("END " + result.outcome + " " + result.ending);
+    if (result.outcome === "stopped") process.exitCode = 130;
   } else if (mode === "after") {
     const a = await ask(); if (stopped(a)) return;
     say("FIRST=" + a + " close=" + q.close());
