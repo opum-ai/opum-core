@@ -114,7 +114,9 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
     writeFileSync(join(core, "package.json"), JSON.stringify({ version: installed }));
     writeFileSync(join(core, "bin", "opum.cjs"), 'require("node:fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ tool: "setup", args: process.argv.slice(2) }) + "\\n");');
   }
-  const system = Object.fromEntries(["SystemRoot", "ComSpec", "PATHEXT", "TEMP", "TMP"].flatMap((k) => (process.env[k] ? [[k, process.env[k] as string]] : [])));
+  // The machine's own variables stay: with an empty LOCALAPPDATA each PowerShell process
+  // builds its module cache again. PATH and the home folder are replaced.
+  const system = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|opum_version|npm_config_.*|bun_install.*|stub_.*)$/i.test(key)));
   return {
     base,
     prefix,
@@ -123,7 +125,6 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
       PATH: [owner ? other : "", bin].filter(Boolean).join(windows ? ";" : ":"),
       HOME: base,
       USERPROFILE: base,
-      LOCALAPPDATA: base,
       STUB_LOG: join(base, "calls"),
       STUB_PREFIX: prefix,
       SCRIPT: script,
@@ -282,6 +283,8 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     let stopped: Result[] = [];
     let whole: Awaited<ReturnType<typeof cuts>>;
     let control: typeof whole;
+    let failedCode: number | null = null;
+    let fineCode: number | null = null;
 
     beforeAll(async () => {
       const jobs: (() => Promise<void>)[] = [
@@ -289,6 +292,9 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
         async () => void (control = await cuts(exe, oldForm)),
         ...Object.entries(cases).map(([name, [options, setup]]) => async () => void (got[name] = await run(exe, options, setup))),
         ...stops.map(([, options, setup], i) => async () => void (stopped[i] = await run(exe, options, setup))),
+        // The real exit code of powershell -Command, without the catching run() does.
+        async () => void (failedCode = (await shell(exe, `${RUN} --yes`, world({ env: { STUB_SETUP_EXIT: "7" } }).env)).code),
+        async () => void (fineCode = (await shell(exe, `${RUN} --yes`, world({}).env)).code),
       ];
       await Promise.all(Array.from({ length: 4 }, async () => {
         for (let job = jobs.shift(); job; job = jobs.shift()) await job();
@@ -330,13 +336,10 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       expect(got.pinned!.calls.filter((c) => c.args[0] === "view")).toEqual([]);
     });
 
-    test("keeps the code of a failed setup, and throws without a person", async () => {
+    test("keeps the code of a failed setup, and throws without a person", () => {
       expect([got.setupFails!.end, got.setupFails!.setups]).toEqual(["code=7 threw=True moved=False", ["setup --yes"]]);
-      const plain = world({ env: { STUB_SETUP_EXIT: "7" } });
-      expect((await shell(exe, `${RUN} --yes`, plain.env)).code).toBe(1);
-      const fine = world({});
-      expect((await shell(exe, `${RUN} --yes`, fine.env)).code).toBe(0);
-    }, 30_000);
+      expect([failedCode, fineCode]).toEqual([1, 0]);
+    });
 
     test("says when npm could not install Core, and starts no setup", () => {
       const r = got.installFails!;
