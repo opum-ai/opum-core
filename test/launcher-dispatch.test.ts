@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,6 +20,7 @@ import {
   parseNpmShimEntry,
   planLaunch,
 } from "../src/launcher/presence.js";
+import { startProgram } from "../src/launcher/start-program.js";
 
 /**
  * OCORE-5 AC5: real dispatch, stdio, exit-code and signal passthrough, proven
@@ -36,6 +38,7 @@ import {
 const integration = process.env.OPUM_LAUNCHER_INTEGRATION === "1";
 const runTest = integration ? test : test.skip;
 const isWindows = process.platform === "win32";
+const windowsTest = test.skipIf(!isWindows);
 const bin = join(__dirname, "..", "bin", "opum.cjs");
 
 // ---------------------------------------------------------------------------
@@ -689,4 +692,16 @@ test("in a folder with &, a shim that can't be read for certain is refused, neve
       else expect(() => planLaunch(shim, SAFE, WIN)).toThrow("has an & in its name");
     }
   }
+});
+
+windowsTest("on Windows, a shim's .exe in a folder with & really starts, with its arguments", () => {
+  const dir = join(fixtureDir(), "R&D");
+  const exe = join(dir, "node_modules", "x", "bin", "claude.exe");
+  mkdirSync(dirname(exe), { recursive: true });
+  copyFileSync(findExecutable("node") as string, exe);
+  writeFileSync(join(dir, "claude.cmd"), EXE_CMD.replace(/\n/g, "\r\n"));
+  const script = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+  const plan = planLaunch(join(dir, "claude.cmd"), ["-e", script, ...HOSTILE]);
+  const result = startProgram(plan.file, plan.argv, {}, {});
+  expect(JSON.parse(result.stdout)).toEqual(HOSTILE);
 });
