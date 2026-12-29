@@ -643,8 +643,8 @@ function beginUpdate(io: InstallerIo, deps: InstallerDeps, modules: readonly Kno
 export interface WaitingDeps {
   /** Everything that blocks happens here; the returned start is never ended by force on its own. */
   prepare(manager: UsableManager, args: readonly string[], watch: NeverForce): () => Promise<AsyncStartResult>;
-  /** Every command of the installed package, and npm's or Bun's link to it, is there. */
-  whole(manager: UsableManager, packageName: string): boolean;
+  /** The installed package is there: each of its commands answers `--version` with a version. */
+  answers(manager: UsableManager, packageName: string): boolean;
 }
 
 /**
@@ -671,14 +671,22 @@ export async function updateAllWaiting(
     const result = await start();
     const pair = plan[index]!;
     if (result.outcome === "stopped") {
-      io.stderr.write("Stopped.\n" + notTried(plan.slice(index + 1)) + afterStop(manager, platform, pair, deps));
+      io.stderr.write("Stopped.\n" + notTried(plan.slice(index + 1)) + repairs(manager, platform, pair, deps) + GO_ON);
       return INTERRUPTED;
     }
     const code = report({ status: result.status, stdout: result.stdout, stderr: result.stderr + (result.error === undefined ? "" : `${result.error}\n`) }, io);
     if (code !== 0) return finish(failedPair(io, manager, plan, index, result.stderr !== "", code));
+    // npm and Bun can say they worked and leave a command that doesn't start.
+    const broken = repairs(manager, platform, pair, deps);
+    if (broken !== "") {
+      io.stderr.write(notTried(plan.slice(index + 1)) + broken + GO_ON);
+      return finish(1);
+    }
   }
   return finish(0);
 }
+
+const GO_ON = "To go on, run: opum update\n";
 
 const INTERRUPTED = 130;
 
@@ -687,12 +695,17 @@ const waitingText = (manager: UsableManager, platform: NodeJS.Platform): string 
   `Waiting for ${manager === "bun" ? "Bun" : manager} to finish cleanly. This can take a few minutes. ` +
   `${platform === "win32" ? "Keep this window open. " : ""}Press Ctrl-C again to stop at once.\n`;
 
-/** The last lines: what may not start now and the command that repairs it (after setup's `stoppedBroken`). */
-function afterStop(manager: UsableManager, platform: NodeJS.Platform, pair: PlannedPair, deps: WaitingDeps): string {
+/** Each product of the pair that doesn't answer, with the command that repairs it (after setup's `stoppedBroken`). */
+function repairs(manager: UsableManager, platform: NodeJS.Platform, pair: PlannedPair, deps: WaitingDeps): string {
   const npm = platform === "win32" ? "npm.cmd" : "npm";
-  const command = `${manager === "bun" ? "bun" : npm} ${installArgs(manager, specsOf(pair)).join(" ")}`;
-  const broken = pair.members.filter((module) => !deps.whole(manager, module.packageName));
-  return broken.map((module) => `${productName(module)} may not start now. To repair it, run:\n  ${command}\n`).join("") + "To go on, run: opum update\n";
+  const args = installArgs(manager, specsOf(pair));
+  // Bun restores a lost file of an installed version only when forced.
+  if (manager === "bun") args.splice(2, 0, "--force");
+  const command = `${manager === "bun" ? "bun" : npm} ${args.join(" ")}`;
+  return pair.members
+    .filter((module) => !deps.answers(manager, module.packageName))
+    .map((module) => `${productName(module)} may not start now. To repair it, run:\n  ${command}\n`)
+    .join("");
 }
 
 const CORE_PACKAGE = "@opum-ai/core";
@@ -1057,16 +1070,25 @@ function managerEnv(options: RealInstallerOptions): ManagerEnv {
   };
 }
 
-// OCORE-92, the same look as `wholeVersion` of src/setup/checks.ts (OCORE-85): use one once that is here.
-function isWhole(manager: UsableManager, root: string, name: string, platform: NodeJS.Platform): boolean {
+const COMMAND_TIMEOUT_MS = 15_000;
+
+// OCORE-92, local until OCORE-85 lands: then its check of a product's commands.
+function commandsAnswer(manager: UsableManager, root: string, name: string, env: ManagerEnv): boolean {
+  const platform = env.platform ?? process.platform;
+  const links = manager === "bun" ? join(dirname(dirname(dirname(root))), "bin") : platform === "win32" ? dirname(root) : join(dirname(dirname(root)), "bin");
   try {
-    const folder = join(root, ...name.split("/"));
-    const manifest = JSON.parse(readFileSync(join(folder, "package.json"), "utf8")) as { bin?: Record<string, string> };
-    const commands = Object.entries(manifest.bin ?? {});
-    const links = manager === "bun" ? join(dirname(dirname(dirname(root))), "bin") : platform === "win32" ? dirname(root) : join(dirname(dirname(root)), "bin");
-    // Windows: npm writes `name.cmd` shims, Bun `name.exe`.
-    const linked = (command: string): boolean => (platform === "win32" ? [".cmd", ".exe"] : [""]).some((ext) => existsSync(join(links, command + ext)));
-    return commands.length > 0 && commands.every(([command, entry]) => existsSync(join(folder, entry)) && linked(command));
+    const manifest = JSON.parse(readFileSync(join(root, ...name.split("/"), "package.json"), "utf8")) as { bin?: Record<string, string> };
+    const commands = Object.keys(manifest.bin ?? {});
+    return (
+      commands.length > 0 &&
+      commands.every((command) => {
+        // By its full path, never by PATH. Windows: npm writes `name.cmd`, Bun `name.exe`.
+        const file = (platform === "win32" ? [".cmd", ".exe"] : [""]).map((ext) => join(links, command + ext)).find((path) => existsSync(path));
+        if (file === undefined) return false;
+        const result = runExecutable(file, ["--version"], env, COMMAND_TIMEOUT_MS);
+        return result.status === 0 && isExactVersion(trimTrailingNewline(result.stdout));
+      })
+    );
   } catch {
     return false;
   }
@@ -1093,9 +1115,9 @@ export function realInstallerDeps(options: RealInstallerOptions): InstallerDeps 
         return async () => failed(`opum: ${message}`);
       }
     },
-    whole: (manager, packageName) => {
+    answers: (manager, packageName) => {
       const root = globalRoot(manager, env);
-      return root !== null && isWhole(manager, root, packageName, env.platform ?? process.platform);
+      return root !== null && commandsAnswer(manager, root, packageName, env);
     },
     platform: env.platform,
     versionInfo: (manager, packageName, version, timeoutMs, notNetwork) => {

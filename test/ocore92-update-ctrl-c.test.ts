@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
@@ -33,7 +34,7 @@ const deps = {
     appendFileSync(__dirname + "/started", args.join(" ") + "\\n");
     return startProgramAsync(process.execPath, [__dirname + "/install.js", spec.mode], { cwd: __dirname, neverForce: watch }, {});
   },
-  whole: () => spec.whole,
+  answers: () => spec.whole,
 };
 const press = () => (process.platform === "win32" ? process.emit("SIGINT", "SIGINT") : process.kill(process.pid, "SIGINT"));
 let pressed = 0;
@@ -106,7 +107,7 @@ test("on Windows the window is to stay open and the repair names npm.cmd; Bun is
   expect(windows.out).toContain("  npm.cmd install -g --ignore-scripts @opum-ai/context@1.0.2");
   const bun = update("tidy", 1, { manager: "bun", whole: false });
   expect(bun.out).toStartWith(`\n${WAIT.replace("npm", "Bun")}`);
-  expect(bun.out).toContain("  bun add -g --ignore-scripts @opum-ai/context@1.0.2");
+  expect(bun.out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
 }, 90_000);
 
 test("without a press both pairs are installed, and a failure reads as before", () => {
@@ -116,6 +117,88 @@ test("without a press both pairs are installed, and a failure reads as before", 
   const failed = update("fail", 0);
   expect([failed.code, failed.started.length]).toEqual([3, 1]);
   expect(failed.out).toBe(`opum: Opum Context and Opum Tasks: npm ended with an error. To try again:\n    opum update\n${NOT_TRIED}`);
+}, 90_000);
+
+test("npm ends with 0 and a command doesn't answer: the product is named, nothing more starts", () => {
+  const got = update("ok", 0, { whole: false });
+  expect([got.code, got.started.length]).toEqual([1, 1]);
+  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const broken = (name: string) => `${name} may not start now. To repair it, run:\n${repair}`;
+  expect(got.out).toBe(`${NOT_TRIED}${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
+  expect(update("ok", 0, { whole: false, manager: "bun" }).out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
+}, 90_000);
+
+// The real npm and a local registry, on every system: a product whose launcher
+// finds no program for this platform, though npm says it installed it.
+test.each([
+  ["answers", 'console.log("1.0.1")', 0],
+  ["has no program for this platform", 'require("@opum-ai/tracker-no-such-platform")', 1],
+] as const)("opum update with the real npm, where the new product %s", async (_, launcher, code) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "ocore92-real-")));
+  const windows = !posix;
+  const npm = windows ? [node, join(dirname(node), "node_modules", "npm", "bin", "npm-cli.js")] : [Bun.which("npm")!];
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(path|npm_config_.*)$/i.test(key)));
+  const prefix = join(home, "prefix");
+  const system = windows ? [join(process.env.SystemRoot!, "System32")] : ["/usr/bin", "/bin"];
+  let tarball = Buffer.alloc(0);
+  const server = createServer((request, response) => {
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const name = decodeURIComponent(request.url!.slice(1).split("?")[0]!);
+    if (name.endsWith(".tgz")) return void response.end(tarball);
+    const version = name.endsWith("core") ? "1.0.3" : "1.0.1";
+    const dist = { tarball: `${url}/t.tgz`, shasum: createHash("sha1").update(tarball).digest("hex") };
+    const versions = { [version]: { name, version, bin: { "opum-tracker": "cli.js" }, dist } };
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ name, "dist-tags": { latest: version }, versions }));
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const env = {
+      ...inherited,
+      HOME: home,
+      USERPROFILE: home,
+      PATH: [dirname(node), dirname(npm[0]!), ...system].join(delimiter),
+      npm_config_prefix: prefix,
+      npm_config_cache: join(home, "cache"),
+      npm_config_userconfig: join(home, "npmrc"),
+      npm_config_registry: `http://127.0.0.1:${(server.address() as { port: number }).port}/`,
+      npm_config_update_notifier: "false",
+    };
+    writeFileSync(join(home, "npmrc"), "");
+    const run = (file: string, args: string[], cwd = home) =>
+      new Promise<{ status: number | null; out: string }>((resolve) => {
+        const child = spawn(file, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "";
+        child.stdout.on("data", (chunk) => (out += chunk));
+        child.stderr.on("data", (chunk) => (out += chunk));
+        child.on("close", (status) => resolve({ status, out }));
+      });
+    // Before anything is installed: npm's global folder is the temporary one.
+    const root = (await run(npm[0]!, [...npm.slice(1), "root", "-g"])).out.trim();
+    console.log(`npm ${npm.at(-1)}, global folder ${root}`);
+    expect(root.startsWith(prefix + sep)).toBe(true);
+
+    const source = join(home, "source");
+    mkdirSync(source);
+    writeFileSync(join(source, "package.json"), JSON.stringify({ name: "@opum-ai/tracker", version: "1.0.1", bin: { "opum-tracker": "cli.js" } }));
+    writeFileSync(join(source, "cli.js"), `#!/usr/bin/env node\n${launcher};\n`);
+    expect((await run(npm[0]!, [...npm.slice(1), "pack"], source)).status).toBe(0);
+    tarball = readFileSync(join(source, "opum-ai-tracker-1.0.1.tgz"));
+
+    const tracker = join(root, "@opum-ai", "tracker");
+    const core = join(root, "@opum-ai", "core");
+    mkdirSync(tracker, { recursive: true });
+    writeFileSync(join(tracker, "package.json"), JSON.stringify({ name: "@opum-ai/tracker", version: "1.0.0" }));
+    cpSync(join(repository, "bin"), join(core, "bin"), { recursive: true });
+    cpSync(base, join(core, "dist"), { recursive: true });
+    writeFileSync(join(core, "package.json"), JSON.stringify({ name: "@opum-ai/core", version: "1.0.3" }));
+    const got = await run(node, [join(core, "bin", "opum.cjs"), "update"]);
+    expect([got.status, got.out.includes("Opum Tracker may not start now.")]).toEqual([code, code === 1]);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 }, 90_000);
 
 // The command itself, with the real npm: its global folder, home, cache and
@@ -144,7 +227,7 @@ test.skipIf(!posix)("opum update with a stalled download: the first press waits,
     mkdirSync(join(scope, "tracker", "bin"), { recursive: true });
     mkdirSync(join(prefix, "bin"), { recursive: true });
     writeFileSync(join(scope, "tracker", "package.json"), JSON.stringify({ name: "@opum-ai/tracker", version: "1.0.0", bin: { "opum-tracker": "bin/t.js" } }));
-    writeFileSync(join(scope, "tracker", "bin", "t.js"), "");
+    writeFileSync(join(scope, "tracker", "bin", "t.js"), '#!/usr/bin/env node\nconsole.log("1.0.0");\n', { mode: 0o755 });
     symlinkSync(join(scope, "tracker", "bin", "t.js"), join(prefix, "bin", "opum-tracker"));
     cpSync(join(repository, "bin"), join(core, "bin"), { recursive: true });
     cpSync(base, join(core, "dist"), { recursive: true });
@@ -177,7 +260,8 @@ test.skipIf(!posix)("opum update with a stalled download: the first press waits,
     expect(await ended).toBe(130);
     expect(out).toContain("Stopped.\n");
     expect(out).toEndWith(GO_ON);
-    expect(existsSync(join(scope, "tracker", "bin", "t.js")) || out.includes("Opum Tracker may not start now.")).toBe(true);
+    // A product named as one that may not start is one whose command is gone.
+    expect(existsSync(join(scope, "tracker", "bin", "t.js"))).toBe(!out.includes("Opum Tracker may not start now."));
   } finally {
     server.closeAllConnections();
     server.close();
