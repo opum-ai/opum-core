@@ -6,8 +6,9 @@
  * readline is open, Ctrl-C is a key and not a signal, so nothing else hears it.
  *
  * Ctrl-C, the end of input, a closed terminal and a stop signal all answer null.
- * The caller says what is installed and ends with 130. Whether there is a person
- * to ask is the caller's to know.
+ * The caller says what is installed and ends with 130. A stop that comes while no
+ * question waits, such as Ctrl-C right after the last answer, is what `close()`
+ * reports. Whether there is a person to ask is the caller's to know.
  */
 import { createInterface, type Interface } from "node:readline";
 
@@ -64,7 +65,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     resolve?.(line);
   };
 
-  const close = (): void => {
+  const release = (): void => {
     const open = reader;
     reader = null;
     typedAhead.length = 0;
@@ -79,7 +80,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     // The caller's words begin on a line of their own.
     if (waiting !== null) output.write("\n");
     answer(null);
-    close();
+    release();
   }
 
   // Node asks for process.stderr when it closes any stream. Asked for the first time after the
@@ -94,7 +95,7 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
     const made = createInterface({ input, output });
     made.on("line", (line) => (waiting === null ? void typedAhead.push(line) : answer(line)));
     made.on("error", stop);
-    // Ctrl-C, Ctrl-D or the end of input; our own `close()` has let go of the reader first.
+    // Ctrl-C, Ctrl-D or the end of input; our own `release()` has let go of the reader first.
     made.on("close", () => {
       if (reader === made) stop();
     });
@@ -138,6 +139,9 @@ export function openQuestions(input: NodeJS.ReadableStream, output: NodeJS.Writa
         output.write("wrongNumber" in picked ? noSuchNumber(picked.wrongNumber) : noSuchName(picked.wrongName));
       }
     },
-    close,
+    close() {
+      release();
+      return stopped;
+    },
   };
 }

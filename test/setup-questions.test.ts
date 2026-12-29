@@ -27,7 +27,10 @@ const say = (line) => process.stdout.write("\\n" + line + "\\n");
 (async () => {
   const questions = openQuestions(process.stdin, process.stdout);
   for (const step of spec) {
-    if (step.close) { questions.close(); continue; }
+    if (step.close) {
+      if (!questions.close()) continue;
+      process.stdout.write("STOPPED\\n"); process.exitCode = 130; break;
+    }
     if (step.wait) { say("WAITING"); await new Promise((later) => setTimeout(later, step.wait)); continue; }
     if (step.child) {
       const { startProgramAsync } = require("./launcher/start-program.js");
@@ -364,6 +367,16 @@ describe.skipIf(!posix)("in a terminal", () => {
     );
     // Ended by the signal itself; Python counts that as minus its number.
     ended(seen, -2);
+  });
+
+  test("Ctrl-C that comes with the last answer is reported by close()", () => {
+    const seen = terminal(
+      [{ ask: TASKS }, { close: true }, { wait: 300 }],
+      [{ expect: ASKS }, { send: "y\r\x03" }],
+    );
+    ended(seen, 130);
+    expect(results(seen.text)).toEqual(["true"]);
+    expect(seen.text).not.toContain("WAITING");
   });
 
   test("a narrow window: a long question, a correction and an answer", () => {
