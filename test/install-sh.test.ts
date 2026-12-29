@@ -537,21 +537,21 @@ describe.skipIf(!posixHost)("install.sh and the folder it is started in", () => 
     }
   });
 
-  test.each(Object.entries(SHELLS))("in %s, no program of the project and no relative PATH entry runs", (_name, shell) => {
-    const planted = (fx: string) => {
+  test.each(Object.entries(SHELLS))("in %s, PATH entries of the project and relative ones are not used", (_name, shell) => {
+    const stray = (fx: string) => {
       for (const dir of ["project/node_modules/.bin", "project/tools", "project/sub"]) mkdirSync(join(fx, dir), { recursive: true });
       mkdirSync(join(fx, "project/.git"));
       for (const dir of ["project/node_modules/.bin", "project/tools", "project/sub"])
-        for (const name of ["npm", "node", "git", "uname"]) program(join(fx, dir, name), `echo "planted ${name}" >> "$STUB_LOG"; exit 9`);
+        for (const name of ["npm", "node", "git", "uname"]) program(join(fx, dir, name), `echo "stray ${name}" >> "$STUB_LOG"; exit 9`);
     };
     const m = machine({
       cwd: "project/sub",
-      setup: planted,
+      setup: stray,
       env: (fx) => ({ PATH: `.::tools:${fx}/project/node_modules/.bin:${fx}/project/tools:${fx}/bin` }),
     });
     writeFileSync(join(m.fx, "log"), "");
     expect(spawn(m, [...shell, "-s", "--", "--yes"], m.text).code).toBe(0);
-    expect(m.log().filter((line) => line.startsWith("planted"))).toEqual([]);
+    expect(m.log().filter((line) => line.startsWith("stray"))).toEqual([]);
     expect(installs(m)).toHaveLength(1);
   });
 

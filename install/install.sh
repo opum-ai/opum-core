@@ -236,8 +236,8 @@ opum_install() {
     done
   fi
 
-  # No program of a project may run: PATH loses relative entries, those inside the
-  # project, and the node_modules/.bin of this folder and of those above it.
+  # PATH keeps its full paths outside the project: relative entries, those inside it and
+  # the node_modules/.bin of this folder and of those above it are not used.
   opum_left=$PATH:
   opum_keep=''
   while [ -n "$opum_left" ]; do
