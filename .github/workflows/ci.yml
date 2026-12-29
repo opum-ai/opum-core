@@ -58,6 +58,12 @@ jobs:
       - name: ShellCheck the install script
         run: shellcheck install/install.sh && shellcheck --version
         shell: bash
+      - name: the install script stops at a folder its user can't write to (real npm, container)
+        run: |
+          docker run --rm --user node -e HOME=/home/node \
+            -v "$PWD/install:/i:ro" -v "$PWD/test/fixtures/installer/not-writable.sh:/check.sh:ro" \
+            node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 sh /check.sh
+        shell: bash
       - name: test
         run: bun test
         shell: bash

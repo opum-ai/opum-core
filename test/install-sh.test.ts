@@ -44,15 +44,16 @@ const npmStub = (fx: string, prefix: string) => `
 echo "npm:${prefix.slice(fx.length)} $* | cwd=$PWD" >> "$STUB_LOG"
 case "$1 $2" in
   "--version ") echo 11.21.3 ;;
-  "root -g") echo "${prefix}/lib/node_modules" ;;
-  "prefix -g") echo "${prefix}" ;;
-  "view @opum-ai/core") echo "\${STUB_LATEST-1.0.3}" ;;
+  "root -g") if [ -n "$STUB_ROOT_FAIL" ]; then exit 1; fi; printf '%b\\n' "\${STUB_ROOT-${prefix}/lib/node_modules}" ;;
+  "prefix -g") if [ -n "$STUB_PREFIX_FAIL" ]; then exit 1; fi; echo "\${STUB_PREFIX-${prefix}}" ;;
+  "view @opum-ai/core") if [ -n "$STUB_VIEW_FAIL" ]; then exit 1; fi; printf '%b\\n' "\${STUB_LATEST-1.0.3}" ;;
   "install -g")
     if [ -n "$STUB_FAIL" ]; then echo "npm error boom" >&2; exit 1; fi
     core="${prefix}/lib/node_modules/@opum-ai/core"
     /bin/mkdir -p "$core/bin"
     printf '{"version":"%s"}' "\${4##*@}" > "$core/package.json"
-    /bin/cp "${fixtures}/core.js" "$core/bin/opum.cjs" ;;
+    if [ -n "$STUB_BROKEN" ]; then echo 'not javascript (' > "$core/bin/opum.cjs"
+    elif [ -z "$STUB_NO_ENTRY" ]; then /bin/cp "${fixtures}/core.js" "$core/bin/opum.cjs"; fi ;;
 esac`;
 
 interface Machine {
@@ -62,6 +63,8 @@ interface Machine {
   env?: (fx: string) => Record<string, string>;
   osRelease?: string;
   setup?: (fx: string) => void;
+  /** The folder the script is started in; the home folder when not given. */
+  cwd?: string;
 }
 
 /** A machine in a temporary folder: Linux, Node 22, npm, Git, and no Core. */
@@ -88,7 +91,7 @@ function machine(options: Machine = {}) {
   // Two paths a test can't fake through PATH are pointed into the temporary folder.
   const text = script.replaceAll("/etc/os-release", `${fx}/os-release`).replaceAll("/usr/bin/git", `${fx}/bin/git`);
   const env = { PATH: `${fx}/bin`, HOME: `${fx}/home`, ZDOTDIR: `${fx}/home`, STUB_LOG: `${fx}/log`, TMPDIR: fx, ...options.env?.(fx) };
-  return { fx, env, text, log: () => readFileSync(join(fx, "log"), "utf8").split("\n").filter(Boolean) };
+  return { fx, env, text, cwd: join(fx, options.cwd ?? "home"), log: () => readFileSync(join(fx, "log"), "utf8").split("\n").filter(Boolean) };
 }
 type Fixture = ReturnType<typeof machine>;
 
@@ -106,15 +109,15 @@ function folders(fx: string): string[] {
     .sort();
 }
 
-function spawn(m: Fixture, argv: string[], input: string) {
-  const run = Bun.spawnSync(argv, { env: m.env, cwd: join(m.fx, "home"), stdin: Buffer.from(input) });
+function spawn(m: Fixture, argv: string[], input: string, env: Record<string, string> = m.env) {
+  const run = Bun.spawnSync(argv, { env, cwd: m.cwd, stdin: Buffer.from(input) });
   return { code: run.exitCode, out: run.stdout.toString(), err: run.stderr.toString() };
 }
 
 const checked = new Set<string>();
 /** Fails unless this shell, with this environment, sees only stand-ins and temporary folders. */
 function preflight(m: Fixture, shell: string[]) {
-  const seen = spawn(m, [...shell, "-c", "command -v npm; npm root -g; command -v bun; true"], "").out;
+  const seen = spawn(m, [...shell, "-c", "command -v npm; npm root -g; command -v bun; true"], "", Object.fromEntries(Object.entries(m.env).filter(([name]) => !name.startsWith("STUB_ROOT")))).out;
   const lines = seen.split("\n").filter(Boolean);
   for (const line of lines) expect(line.startsWith(`${m.fx}/`), `${shell.join(" ")} sees ${line}`).toBe(true);
   writeFileSync(join(m.fx, "log"), "");
@@ -142,7 +145,7 @@ async function cutsThatRan(m: Fixture, shell: string[], text: string, from: numb
       if (length === text.length) continue;
       await Bun.spawn([...shell, "-s", "--", ...CUT_ARGS], {
         env: { ...m.env, STUB_CUT: String(length) },
-        cwd: join(m.fx, "home"),
+        cwd: m.cwd,
         stdin: Buffer.from(text.slice(0, length)),
         stdout: "ignore",
         stderr: "ignore",
@@ -234,9 +237,9 @@ const STOPS: [string, Machine, string, string[]?][] = [
       `OPUM_VERSION must be a full version from 1.0.3 on, such as 1.0.3. It is "${version}".`,
     ],
   ),
-  ["Core of pnpm", otherCore("pnpm"), other("pnpm", "pnpm add -g @opum-ai/core@1.0.3")],
-  ["Core of Yarn", otherCore(".yarn/bin"), other("yarn", "yarn global add @opum-ai/core@1.0.3")],
-  ["Core of Volta", otherCore(".volta/bin"), other("volta", "volta install @opum-ai/core@1.0.3")],
+  ["Core of pnpm", otherCore("home/Library/pnpm"), other("pnpm", "pnpm add -g @opum-ai/core@1.0.3")],
+  ["Core of Yarn", otherCore("home/.yarn/bin"), other("yarn", "yarn global add @opum-ai/core@1.0.3")],
+  ["Core of Volta", otherCore("home/.volta/bin"), other("volta", "volta install @opum-ai/core@1.0.3")],
 ];
 
 describe.skipIf(!posixHost)("install.sh stops and changes nothing (S3, S6)", () => {
@@ -340,20 +343,6 @@ describe.skipIf(!posixHost)("install.sh installs and starts setup", () => {
     expect(install(machine({ env: () => ({ STUB_EXIT: "6" }) })).code).toBe(6);
   });
 
-  test("a failed install shows npm's message and the text, without 'Nothing was changed'", () => {
-    const m = machine({ env: () => ({ STUB_FAIL: "1" }) });
-    const run = install(m);
-    expect(run.err).toBe("npm error boom\nnpm could not install Opum Core. The message above says why.\nTo try again, run the same command.\n");
-    expect(run.code).toBe(1);
-    expect(calls(m).filter((line) => line.startsWith("core"))).toEqual([]);
-  });
-
-  test("a version the registry doesn't give stops before the install", () => {
-    const m = machine({ env: () => ({ STUB_LATEST: "" }) });
-    expect(install(m).code).toBe(1);
-    expect(installs(m)).toEqual([]);
-  });
-
   test("a folder for npm that doesn't exist yet is writable when its parent is", () => {
     const m = machine({ setup: (fx) => rmSync(join(fx, "npm-global"), { recursive: true }) });
     expect(install(m).code).toBe(0);
@@ -405,7 +394,7 @@ esac`,
   });
 
   test("a Core of pnpm that has setup is used as it is", () => {
-    const m = machine(otherCore("pnpm", true));
+    const m = machine(otherCore("home/Library/pnpm", true));
     const run = install(m);
     expect(run.out).toBe("Opum Core 1.0.2 is already installed.\n");
     expect(calls(m)).toEqual(["other setup --yes"]);
@@ -415,7 +404,7 @@ esac`,
     const m = machine({
       stubs: (fx) => ({
         npm: npmStub(fx, join(fx, "npm-global")).replace('/bin/cp "', 'true "'),
-        opum: 'echo "other $*" >> "$STUB_LOG"',
+        opum: 'case "$1" in --version) echo 1.0.3 ;; *) echo "other $*" >> "$STUB_LOG" ;; esac',
       }),
     });
     core(m, "1.0.2");
@@ -445,6 +434,165 @@ esac`,
     const changed = folders(m.fx).filter((entry) => !before.includes(entry));
     expect(changed.length).toBeGreaterThan(0);
     expect(changed.every((entry) => entry.startsWith("npm-second/"))).toBe(true);
+  });
+});
+
+const FAILED = (name: string) => `${name} could not install Opum Core. The message above says why.\nTo try again, run the same command.\n`;
+const UNCHANGED = `${FAILED("npm")}\nNothing was changed.\n`;
+const bunStub = (fail: string) => ({
+  without: ["npm"],
+  stubs: () => ({ bun: `case "$1" in --version) echo 1.3.14 ;; pm) ${fail === "pm" ? "exit 1" : "echo 1.0.3"} ;; add) exit ${fail === "add" ? 1 : 0} ;; esac` }),
+});
+const staleOpum = { stubs: () => ({ opum: 'case "$1" in --version) echo 1.0.2 ;; *) echo "other $*" >> "$STUB_LOG" ;; esac' }) };
+const env = (values: Record<string, string>): Machine => ({ env: () => values });
+
+/** Each way npm, Bun or setup can fail: the exit code is that of the failure, and the text says so. */
+const FAILURES: [string, Machine, number, string | RegExp][] = [
+  ["the version lookup fails", env({ STUB_VIEW_FAIL: "1" }), 1, UNCHANGED],
+  ["the version lookup answers nothing", env({ STUB_LATEST: "" }), 1, UNCHANGED],
+  ["the version lookup answers a page", env({ STUB_LATEST: "<html>" }), 1, UNCHANGED],
+  ["the version lookup answers two lines", env({ STUB_LATEST: "1.0.3\\n1.0.4" }), 1, UNCHANGED],
+  ["the global folder can't be asked", env({ STUB_ROOT_FAIL: "1" }), 1, UNCHANGED],
+  ["the global folder is empty", env({ STUB_ROOT: "" }), 1, UNCHANGED],
+  ["the global folder is not a full path", env({ STUB_ROOT: "lib/node_modules" }), 1, UNCHANGED],
+  ["the global folder is two lines", env({ STUB_ROOT: "/a\\n/b" }), 1, UNCHANGED],
+  ["the prefix can't be asked", env({ STUB_PREFIX_FAIL: "1" }), 1, UNCHANGED],
+  ["the prefix is empty", env({ STUB_PREFIX: "" }), 1, UNCHANGED],
+  ["the install fails", env({ STUB_FAIL: "1" }), 1, `npm error boom\n${FAILED("npm")}`],
+  ["the install ends with 0 and there is no program", env({ STUB_NO_ENTRY: "1" }), 1, FAILED("npm")],
+  ["the same, with an older opum on PATH", { ...staleOpum, ...env({ STUB_NO_ENTRY: "1" }) }, 1, FAILED("npm")],
+  ["the installed program doesn't start", env({ STUB_BROKEN: "1" }), 1, /SyntaxError/],
+  ["setup ends with 6", env({ STUB_EXIT: "6" }), 6, ""],
+  ["setup ends with 7", env({ STUB_EXIT: "7" }), 7, ""],
+  ["setup ends with 130", env({ STUB_EXIT: "130" }), 130, ""],
+  ["Bun's version lookup fails", bunStub("pm"), 1, `${FAILED("Bun")}\nNothing was changed.\n`],
+  ["Bun's install fails", bunStub("add"), 1, FAILED("Bun")],
+  ["Bun's install ends with 0 and there is no program", bunStub("none"), 1, FAILED("Bun")],
+];
+
+describe.skipIf(!posixHost)("install.sh when npm, Bun or setup fails", () => {
+  test.each(FAILURES)("%s", (_name, options, code, error) => {
+    const m = machine(options);
+    const run = install(m);
+    expect(run.code, run.err).toBe(code);
+    if (typeof error === "string") expect(run.err).toBe(error);
+    else expect(run.err).toMatch(error);
+    // Setup is started only where the program is there.
+    if (error !== "") expect(calls(m).filter((line) => /^(core|other) /.test(line))).toEqual([]);
+  });
+});
+
+const HELP = `Usage: opum setup [options]
+
+Installs Opum's products, and its plugins for Claude Code and Codex.
+It asks before it installs. You can run it again at any time.
+
+Options:
+  --yes               Don't ask. Installs Tasks, Context, and Tracker if Bun is there
+  --products <list>   tasks, context, tracker, or none
+  --skills <list>     Names of skills, all, or none
+  --agents <list>     claude, codex
+  --no-agents         Leave the coding agents alone
+  --dry-run           Show the steps, change nothing
+  --help              Print this help
+
+Lists are separated by commas: --products tasks,context
+`;
+
+/** A machine whose npm installs into `global`, started in `cwd`. */
+const at = (global: string, cwd: string, git = ""): Machine => ({
+  cwd,
+  stubs: (fx) => ({ npm: npmStub(fx, join(fx, global)) }),
+  setup: (fx) => {
+    for (const dir of [cwd, `${global}/lib/node_modules`, `${global}/bin`, git && `${git}/.git`])
+      if (dir) mkdirSync(join(fx, dir), { recursive: true });
+  },
+});
+
+describe.skipIf(!posixHost)("install.sh and the folder it is started in", () => {
+  test.each([
+    ["in a repository", at("project/npm-in", "project/sub", "project"), "npm's", "project"],
+    ["in a folder without .git", at("plain/npm-in", "plain"), "npm's", "plain"],
+    [
+      "with Bun",
+      { ...bunStub("none"), cwd: "plain", env: (fx: string) => ({ BUN_INSTALL: `${fx}/plain/bun` }), setup: (fx: string) => mkdirSync(join(fx, "plain")) },
+      "Bun's",
+      "plain",
+    ],
+  ] as [string, Machine, string, string][])("refuses a global folder inside the project: %s", (_name, options, whose, project) => {
+    const m = machine(options);
+    const run = install(m);
+    expect(run.err).toBe(
+      `${whose} global folder lies inside the project folder you are in:\n  ${m.fx}/${project}\nRun the command again from another folder, for example your home folder.${NOTHING}`,
+    );
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+  });
+
+  test("started in home, a global folder below home is fine", () => {
+    for (const options of [at("home/.npm-global", "home"), at("home/.npm-global", "home", "home"), at("npm-global", "elsewhere")]) {
+      const m = machine(options);
+      expect(install(m).code).toBe(0);
+      expect(installs(m)).toHaveLength(1);
+    }
+  });
+
+  test.each(Object.entries(SHELLS))("in %s, no program of the project and no relative PATH entry runs", (_name, shell) => {
+    const planted = (fx: string) => {
+      for (const dir of ["project/node_modules/.bin", "project/tools", "project/sub"]) mkdirSync(join(fx, dir), { recursive: true });
+      mkdirSync(join(fx, "project/.git"));
+      for (const dir of ["project/node_modules/.bin", "project/tools", "project/sub"])
+        for (const name of ["npm", "node", "git", "uname"]) program(join(fx, dir, name), `echo "planted ${name}" >> "$STUB_LOG"; exit 9`);
+    };
+    const m = machine({
+      cwd: "project/sub",
+      setup: planted,
+      env: (fx) => ({ PATH: `.::tools:${fx}/project/node_modules/.bin:${fx}/project/tools:${fx}/bin` }),
+    });
+    writeFileSync(join(m.fx, "log"), "");
+    expect(spawn(m, [...shell, "-s", "--", "--yes"], m.text).code).toBe(0);
+    expect(m.log().filter((line) => line.startsWith("planted"))).toEqual([]);
+    expect(installs(m)).toHaveLength(1);
+  });
+
+  test.each(Object.entries(SHELLS))("in %s, a home folder with spaces and other letters works", (_name, shell) => {
+    const home = "Jöse Ñ 名";
+    const m = machine({ ...at(`${home}/.npm-global`, home), env: (fx) => ({ HOME: `${fx}/${home}` }) });
+    const run = install(m, ["--yes"], shell);
+    expect(run.out).toContain(`Its global folder is ${m.fx}/${home}/.npm-global/lib/node_modules\n`);
+    expect(run.code, run.err).toBe(0);
+    expect(calls(m).at(-1)).toBe("core setup --yes | tty=false");
+  });
+
+  test.each(Object.entries(SHELLS))("in %s, only the ten digits make an OPUM_VERSION", (_name, shell) => {
+    for (const version of ["١.٠.٣", "１.0.3", "1.0.³", "1.0.99999999999999999999"]) {
+      const m = machine(env({ OPUM_VERSION: version, LC_ALL: "en_US.UTF-8" }));
+      expect(install(m, ["--yes"], shell).err).toContain("OPUM_VERSION must be");
+      expect(installs(m)).toEqual([]);
+    }
+  });
+
+  test("a folder that is only named volta, yarn or pnpm doesn't own opum", () => {
+    for (const folder of ["volta/bin", "yarn/global/bin", "home/pnpm"]) {
+      const m = machine(otherCore(folder));
+      expect(install(m).code, folder).toBe(0);
+      expect(installs(m)).toHaveLength(1);
+    }
+  });
+
+  test("--help and an unknown option are answered before anything is installed", () => {
+    const help = machine();
+    expect(install(help, ["--yes", "--help"])).toEqual({ code: 0, out: HELP, err: "" });
+    for (const option of ["--product", "tasks", "--json"]) {
+      const m = machine();
+      expect(install(m, ["--yes", option])).toEqual({ code: 2, out: "", err: `opum: unknown option ${option}. Run opum setup --help.\n` });
+      expect(m.log()).toEqual([]);
+    }
+    expect(help.log()).toEqual([]);
+    const all = ["--yes", "--products", "none", "--skills", "all", "--agents", "claude", "--no-agents"];
+    const m = machine();
+    expect(install(m, all).code).toBe(0);
+    expect(calls(m).at(-1)).toBe(`core setup ${all.join(" ")} | tty=false`);
   });
 });
 
@@ -497,9 +645,12 @@ describe("the text of install.sh", () => {
 
   // zsh holds `modules`, `path`, `status` and others: every variable has the script's prefix.
   test("sets only variables that start with opum_", () => {
-    const set = code.flatMap((line) => [...line.replace(/'[^']*'/g, "''").matchAll(/(?:^\s*|[;&|()]\s*|\bfor )([A-Za-z_]\w*)(?:=(?![=\s])| in "\$)/g)].map((match) => match[1]!));
+    // Quoted text, also a program over several lines, is not the shell's own.
+    const shellCode = code.join("\n").replaceAll("$opum_name's", "$opum_name").replace(/'[^']*'/g, "''");
+    const set = [...shellCode.matchAll(/(?:^[ \t]*|[;&|()][ \t]*|\bfor )([A-Za-z_]\w*)(?:=(?![=\s])| in "\$)/gm)].map((match) => match[1]!);
     expect(set.length).toBeGreaterThan(20);
-    expect(set.filter((name) => !name.startsWith("opum_"))).toEqual([]);
+    // PATH is the one the script cleans; CDPATH is emptied for one cd.
+    expect(set.filter((name) => !name.startsWith("opum_") && name !== "PATH" && name !== "CDPATH")).toEqual([]);
   });
 
   // S16. Only a text may name such a command.
@@ -520,6 +671,7 @@ test("CI runs the script's checks in jobs that are already required", () => {
   const runs = (job: string) => ci.jobs[job]!.steps.map((step) => `${step.if ?? "always"}: ${step.run ?? ""}`);
   expect(runs("source-gates").some((run) => run.startsWith("always: ") && run.includes("apt-get install -y zsh busybox"))).toBe(true);
   expect(runs("source-gates").some((run) => run.startsWith("always: shellcheck install/install.sh"))).toBe(true);
+  expect(runs("source-gates").some((run) => run.startsWith("always: docker run --rm --user node ") && run.includes("/check.sh"))).toBe(true);
   expect(runs("source-gates")).toContain("always: bun test");
   expect(runs("node-smoke")).toContain("runner.os == 'macOS': bun test ./test/install-sh.test.ts");
 });

@@ -100,23 +100,50 @@ opum_install() {
       "  $3" 'Then run:' '  opum setup'
   }
   text_failed() {
-    opum_say 'npm could not install Opum Core. The message above says why.' \
+    opum_say "$1 could not install Opum Core. The message above says why." \
       'To try again, run the same command.'
   }
   text_dry_run() {
     opum_say 'Nothing is changed. The script would run:' "  $1" '  opum setup' \
       'After Core is installed, opum setup --dry-run shows the rest.'
   }
+  # $1 "npm's" or "Bun's", $2 the project folder.
+  text_inside_project() {
+    opum_say "$1 global folder lies inside the project folder you are in:" "  $2" \
+      'Run the command again from another folder, for example your home folder.'
+  }
+  text_unknown_option() {
+    opum_say "opum: unknown option $1. Run opum setup --help."
+  }
+  text_help() {
+    opum_say 'Usage: opum setup [options]' \
+      '' \
+      "Installs Opum's products, and its plugins for Claude Code and Codex." \
+      'It asks before it installs. You can run it again at any time.' \
+      '' \
+      'Options:' \
+      "  --yes               Don't ask. Installs Tasks, Context, and Tracker if Bun is there" \
+      '  --products <list>   tasks, context, tracker, or none' \
+      '  --skills <list>     Names of skills, all, or none' \
+      '  --agents <list>     claude, codex' \
+      '  --no-agents         Leave the coding agents alone' \
+      '  --dry-run           Show the steps, change nothing' \
+      '  --help              Print this help' \
+      '' \
+      'Lists are separated by commas: --products tasks,context'
+  }
   # --- end of texts ---
 
+  # npm or Bun failed while installing: something may have changed.
   opum_fail() {
-    text_failed >&2
+    text_failed "$opum_name" >&2
     exit 1
   }
   # True for a full version such as 1.0.3.
+  # Digits are listed one by one: a range such as 0-9 follows the locale.
   opum_full_version() {
     case $1 in
-      *[!0-9.]* | .* | *. | *..* | *.*.*.*) return 1 ;;
+      *[!0123456789.]* | .* | *. | *..* | *.*.*.*) return 1 ;;
       *.*.*) return 0 ;;
       *) return 1 ;;
     esac
@@ -134,14 +161,102 @@ opum_install() {
     [ -w "$opum_dir" ]
   }
 
+  # The real path of a folder, as far as it exists.
+  opum_real() {
+    opum_dir=$1
+    opum_tail=''
+    while [ ! -d "$opum_dir" ]; do
+      case $opum_dir in
+        */?*) ;;
+        *) break ;;
+      esac
+      opum_tail=/${opum_dir##*/}$opum_tail
+      opum_dir=${opum_dir%/*}
+      if [ -z "$opum_dir" ]; then opum_dir=/; fi
+    done
+    if [ -d "$opum_dir" ]; then opum_dir=$(CDPATH='' cd "$opum_dir" 2>/dev/null && pwd -P); fi
+    printf '%s' "${opum_dir%/}$opum_tail"
+  }
+  # True when $1 is the folder $2 or lies inside it.
+  opum_inside() {
+    case ${1%/}/ in
+      "${2%/}"/*) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  # True for one line that is a full path.
+  opum_absolute() {
+    case $1 in
+      *"$opum_newline"*) return 1 ;;
+      /*) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  opum_newline='
+'
+
   opum_yes=''
   opum_dry=''
+  opum_skip=''
   for opum_arg in "$@"; do
+    if [ -n "$opum_skip" ]; then
+      opum_skip=''
+      continue
+    fi
     case $opum_arg in
       --yes) opum_yes=1 ;;
       --dry-run) opum_dry=1 ;;
+      --no-agents) ;;
+      --products | --skills | --agents) opum_skip=1 ;;
+      --help)
+        text_help
+        exit 0
+        ;;
+      *)
+        text_unknown_option "$opum_arg" >&2
+        exit 2
+        ;;
     esac
   done
+
+  # The project folder, by the rule of Core's src/launcher/start-program.ts: none in home,
+  # above it or in /; else the nearest folder with .git below home, else this folder.
+  opum_start=$(pwd -P)
+  opum_home=$(opum_real "${HOME:-/}")
+  opum_project=''
+  if [ "$opum_start" != / ] && ! opum_inside "$opum_home" "$opum_start"; then
+    opum_project=$opum_start
+    opum_up=$opum_start
+    while [ -n "$opum_up" ]; do
+      if [ -e "$opum_up/.git" ]; then
+        opum_inside "$opum_home" "$opum_up" || opum_project=$opum_up
+        break
+      fi
+      opum_up=${opum_up%/*}
+    done
+  fi
+
+  # No program of a project may run: PATH loses relative entries, those inside the
+  # project, and the node_modules/.bin of this folder and of those above it.
+  opum_left=$PATH:
+  opum_keep=''
+  while [ -n "$opum_left" ]; do
+    opum_one=${opum_left%%:*}
+    opum_left=${opum_left#*:}
+    case $opum_one in
+      /*) ;;
+      *) continue ;;
+    esac
+    opum_at=$(opum_real "$opum_one")
+    if [ -n "$opum_project" ] && opum_inside "$opum_at" "$opum_project"; then continue; fi
+    case $opum_at in
+      */node_modules/.bin)
+        if opum_inside "$opum_start" "${opum_at%/node_modules/.bin}"; then continue; fi
+        ;;
+    esac
+    opum_keep=${opum_keep:+$opum_keep:}$opum_one
+  done
+  PATH=$opum_keep
 
   opum_os=$(uname -s)
   case $opum_os in
@@ -191,7 +306,7 @@ opum_install() {
       case $opum_listed in
         *'Version: '*)
           opum_major=${opum_listed#*Version: }
-          opum_major=${opum_major%%[!0-9:]*}
+          opum_major=${opum_major%%[!0123456789:]*}
           opum_major=${opum_major#*:}
           if [ -n "$opum_major" ] && [ "$opum_major" -ge 22 ]; then
             opum_command='sudo apt install nodejs npm'
@@ -252,7 +367,7 @@ opum_install() {
 
   opum_want=${OPUM_VERSION-}
   if [ -n "$opum_want" ]; then
-    if ! opum_full_version "$opum_want"; then opum_stop text_bad_version "$opum_want"; fi
+    if [ "${#opum_want}" -gt 20 ] || ! opum_full_version "$opum_want"; then opum_stop text_bad_version "$opum_want"; fi
     opum_minor=${opum_want#*.}
     opum_patch=${opum_minor#*.}
     opum_minor=${opum_minor%%.*}
@@ -264,25 +379,32 @@ opum_install() {
 
   # From here on, npm and Bun run in the root folder, so that no project's settings are read.
   if [ "$opum_tool" = npm ]; then
-    opum_root=$(cd / && "$opum_bin" root -g </dev/null) || opum_fail
+    opum_root=$(cd / && "$opum_bin" root -g </dev/null) || opum_stop text_failed "$opum_name"
   elif [ -n "${BUN_INSTALL_GLOBAL_DIR-}" ]; then
     opum_root=$BUN_INSTALL_GLOBAL_DIR/node_modules
   else
     opum_root=${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules
   fi
+  opum_absolute "$opum_root" || opum_stop text_failed "$opum_name"
+  if [ -n "$opum_project" ] && opum_inside "$(opum_real "$opum_root")" "$opum_project"; then
+    opum_stop text_inside_project "$opum_name's" "$opum_project"
+  fi
   if [ -z "$opum_want" ]; then
     if [ "$opum_tool" = npm ]; then
-      opum_want=$(cd / && "$opum_bin" view @opum-ai/core version </dev/null) || opum_fail
+      opum_want=$(cd / && "$opum_bin" view @opum-ai/core version </dev/null) || opum_stop text_failed "$opum_name"
     else
       # Bun asks a registry only from a folder with a package.json: an empty one of our own.
-      opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || opum_fail
-      printf '{}\n' >"$opum_dir/package.json" || opum_fail
-      opum_want=$(cd "$opum_dir" && "$opum_bin" pm view @opum-ai/core version </dev/null) || opum_fail
+      opum_dir=$(mktemp -d "${TMPDIR:-/tmp}/opum.XXXXXX") || opum_stop text_failed "$opum_name"
+      printf '{}\n' >"$opum_dir/package.json" || opum_stop text_failed "$opum_name"
+      opum_want=$(cd "$opum_dir" && "$opum_bin" pm view @opum-ai/core version </dev/null) ||
+        opum_stop text_failed "$opum_name"
     fi
-    opum_full_version "$opum_want" || opum_fail
+    opum_full_version "$opum_want" || opum_stop text_failed "$opum_name"
   fi
+  # A Core without its command file is not there.
+  opum_entry=$opum_root/@opum-ai/core/bin/opum.cjs
   opum_have=''
-  if [ -f "$opum_root/@opum-ai/core/package.json" ]; then
+  if [ -f "$opum_root/@opum-ai/core/package.json" ] && [ -f "$opum_entry" ]; then
     opum_have=$("$opum_node" -p 'require(process.argv[1]).version' "$opum_root/@opum-ai/core/package.json" </dev/null)
   fi
 
@@ -290,7 +412,11 @@ opum_install() {
   opum_other=$(command -v opum)
   opum_owner=''
   if [ -z "$opum_have" ] && [ -n "$opum_other" ]; then
-    opum_owner=$("$opum_node" -e 'var fs=require("fs"),a=process.argv[1],r=a,t="";try{r=fs.realpathSync(a);if(fs.statSync(r).size<8192)t=fs.readFileSync(r,"utf8")}catch(e){}var s=[a,r,t].join(" ");process.stdout.write(/[\/.]volta\/|volta-shim|\/tools\/image\/packages\//.test(s)?"volta":/\.pnpm|\/pnpm\/|\/store\/v\d+\/links/.test(s)?"pnpm":/\/\.?yarn\/(bin|global|data\/global)/.test(s)?"yarn":"")' "$opum_other" </dev/null)
+    opum_owner=$("$opum_node" -e 'var fs=require("fs"),e=process.env,a=process.argv[1],r=a,t="";try{r=fs.realpathSync(a);if(fs.statSync(r).size<8192)t=fs.readFileSync(r,"utf8")}catch(x){}
+var under=d=>Boolean(d)&&(a.startsWith(d+"/")||r.startsWith(d+"/"));
+process.stdout.write(under(e.VOLTA_HOME||e.HOME+"/.volta")||/\/volta-shim$/.test(r)||r.includes("/tools/image/packages/")?"volta"
+:under(e.PNPM_HOME)||under(e.HOME+"/Library/pnpm")||under(e.HOME+"/.local/share/pnpm")||/\/\.pnpm\/|\/store\/v\d+\/links\//.test(r+" "+t)?"pnpm"
+:under(e.HOME+"/.yarn/bin")||/\/(\.config\/yarn|\.yarn|yarn\/data)\/global\//.test(r)?"yarn":"")' "$opum_other" </dev/null)
   fi
 
   if [ -n "$opum_owner" ]; then
@@ -310,7 +436,8 @@ opum_install() {
     set -- "$opum_other" setup "$@"
   else
     if [ "$opum_have" != "$opum_want" ] && [ "$opum_tool" = npm ]; then
-      opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || opum_fail
+      opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || opum_stop text_failed "$opum_name"
+      opum_absolute "$opum_prefix" || opum_stop text_failed "$opum_name"
       if ! opum_writable "$opum_root" || ! opum_writable "$opum_prefix/bin"; then
         opum_stop text_not_writable "$opum_root"
       fi
@@ -333,10 +460,13 @@ opum_install() {
       fi
       (cd / && "$opum_bin" "$opum_add" -g --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_fail
     fi
-    if [ -f "$opum_root/@opum-ai/core/bin/opum.cjs" ]; then
-      set -- "$opum_node" "$opum_root/@opum-ai/core/bin/opum.cjs" setup "$@"
-    else
+    # Volta keeps what npm installs elsewhere. An opum of another version is not the one.
+    if [ -f "$opum_entry" ]; then
+      set -- "$opum_node" "$opum_entry" setup "$@"
+    elif [ "$(cd / && opum --version 2>/dev/null </dev/null)" = "$opum_want" ]; then
       set -- opum setup "$@"
+    else
+      opum_fail
     fi
   fi
 
