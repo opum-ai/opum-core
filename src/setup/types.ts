@@ -16,6 +16,14 @@ export type AgentId = "claude" | "codex";
 /** A manager that owns Core and that setup can't install with. */
 export type OtherTool = "pnpm" | "yarn" | "volta";
 
+/**
+ * A stop (Ctrl-C) that one part saw and has to pass on. On this result run.ts
+ * starts nothing new and ends with 130.
+ */
+export interface Stopped {
+  readonly kind: "stopped";
+}
+
 // ---- options.ts ------------------------------------------------------------
 
 export interface SetupOptions {
@@ -86,7 +94,9 @@ export interface Facts {
 /** A check that stops setup ends with exit 6 and its text. */
 export type CheckResult =
   | { readonly ok: true; readonly facts: Facts }
-  | { readonly ok: false; readonly message: string };
+  | { readonly ok: false; readonly message: string }
+  /** run.ts starts nothing new and ends with 130. */
+  | ({ readonly ok: false } & Stopped);
 
 /** What the checks read from this machine. Stand-ins replace it in tests. */
 export interface Probe {
@@ -160,9 +170,10 @@ export interface Questions {
   pick(list: string, items: readonly PickItem[]): Promise<readonly string[] | null>;
   /**
    * Must be called before any program is started: while the terminal is read,
-   * Ctrl-C is not a signal. The next question opens it again.
+   * Ctrl-C is not a signal. The next question opens it again. "stopped" says a
+   * stop came after the last answer: run.ts starts nothing new and ends with 130.
    */
-  close(): void;
+  close(): "closed" | "stopped";
 }
 
 // ---- agents.ts -------------------------------------------------------------
@@ -178,7 +189,7 @@ export type ActionResult =
   | { readonly kind: "timed-out"; readonly tries: number }
   /** A marketplace named `opum` points elsewhere and is left alone. */
   | { readonly kind: "elsewhere" }
-  | { readonly kind: "stopped" };
+  | Stopped;
 
 export interface AgentState {
   readonly marketplace: "added" | "missing" | "elsewhere";
@@ -187,9 +198,13 @@ export interface AgentState {
 }
 
 export interface Agents {
-  find(): Promise<readonly AgentFound[]>;
-  /** Null when the lists can't be read; setup then just installs. */
-  state(agent: AgentFound): Promise<AgentState | null>;
+  /** On "stopped" run.ts starts nothing new and ends with 130. */
+  find(): Promise<{ readonly kind: "found"; readonly agents: readonly AgentFound[] } | Stopped>;
+  /**
+   * Null when the lists can't be read; setup then just installs. On "stopped"
+   * run.ts starts nothing new and ends with 130.
+   */
+  state(agent: AgentFound): Promise<AgentState | null | Stopped>;
   /** The command a person would type: for `--dry-run` and to try again. */
   command(agent: AgentId, action: AgentAction): string;
   /** Run it. `slow` is called once when it takes longer than 15 seconds. */
@@ -220,7 +235,9 @@ export type SkillList =
     }
   | { readonly kind: "unreadable" }
   /** `schemaVersion` is newer than this Core knows. */
-  | { readonly kind: "core-too-old" };
+  | { readonly kind: "core-too-old" }
+  /** run.ts starts nothing new and ends with 130. */
+  | Stopped;
 
 export type ReadSkills = () => Promise<SkillList>;
 
