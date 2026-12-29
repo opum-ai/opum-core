@@ -214,7 +214,7 @@ export interface Agents {
   /** On "stopped" run.ts starts nothing new and ends with 130. */
   find(): Promise<{ readonly kind: "found"; readonly agents: readonly AgentFound[] } | Stopped>;
   /**
-   * Null when the lists can't be read; setup then just installs. On "stopped"
+   * Null when the list of marketplaces can't be read; setup then touches nothing in that agent. On "stopped"
    * run.ts starts nothing new and ends with 130.
    */
   state(agent: AgentFound): Promise<AgentState | null | Stopped>;
