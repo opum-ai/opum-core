@@ -552,6 +552,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       const [, , code, said, setups] = failures[i]!;
       for (const result of [failed[i * 2]!, failed[i * 2 + 1]!]) {
         expect([result.end, result.setups.length]).toEqual([`code=${code} threw=True moved=False`, setups]);
+        expect(result.why).toBe(`The Opum installer stopped with code ${code}.`);
         if (typeof said === "string") expect(result.said).toEndWith(said);
         else expect(result.said).toMatch(said);
         expect(result.said).not.toContain("already installed");
