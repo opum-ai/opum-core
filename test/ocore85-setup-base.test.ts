@@ -3,11 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createAgents } from "../src/setup/agents.js";
-import { runChecks } from "../src/setup/checks.js";
-import { parseOptions } from "../src/setup/options.js";
-import { makePlan } from "../src/setup/plan.js";
 import { openQuestions } from "../src/setup/questions.js";
-import { runSetup } from "../src/setup/run.js";
 import { createSkillReader } from "../src/setup/skills.js";
 import * as t from "../src/setup/texts.js";
 
@@ -178,16 +174,15 @@ test("2.9 to 2.11, --dry-run, help and wrong options", () => {
   ));
 });
 
-test("the parts not built yet throw, and the opum command reaches none of src/setup", async () => {
+test("the parts not built yet throw", () => {
   const nothing = undefined as never;
-  const now = [
-    () => parseOptions([]), () => makePlan(nothing, nothing, nothing), () => openQuestions(nothing, nothing),
-    () => createAgents(nothing), () => createSkillReader(nothing),
-  ];
+  const now = [() => openQuestions(nothing, nothing), () => createAgents(nothing), () => createSkillReader(nothing)];
   for (const call of now) expect(call).toThrow("is not built yet");
-  await expect(runChecks(nothing)).rejects.toThrow("is not built yet");
-  await expect(runSetup([], nothing, nothing)).rejects.toThrow("is not built yet");
+});
+
+test("the opum command reaches no part of setup but its texts", () => {
   const read = (file: string) => readFileSync(join(__dirname, "..", file), "utf8");
-  for (const file of ["bin/opum.cjs", "src/cli.ts", "src/index.ts"]) expect(read(file)).not.toContain("setup/");
-  expect(read("src/cli.ts")).toContain("./installer/");
+  for (const file of ["bin/opum.cjs", "src/cli.ts", "src/index.ts"])
+    expect(read(file).match(/setup\/[a-z]+/g)?.filter((part) => part !== "setup/texts") ?? []).toEqual([]);
+  expect(read("src/cli.ts")).toContain("./setup/texts.js");
 });

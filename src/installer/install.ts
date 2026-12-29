@@ -383,7 +383,7 @@ function otherFolders(refusal: Extract<ManagerRefusal, { kind: "other" }>): stri
  * command (never the legacy alias) when that prints one exact version, and is
  * never invented when it does not.
  */
-function managerRefusalText(
+export function managerRefusalText(
   refusal: ManagerRefusal,
   operation: "add" | "update",
   moduleId: string | undefined,

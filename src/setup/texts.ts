@@ -101,7 +101,7 @@ export const TITLE = "Opum setup\n\n";
 const fact = (label: string, value: string): string => `${label.padEnd(10)}${value}\n`;
 
 export const checked = (os: string, arch: string, node: string, manager: string, managerVersion: string, git: string): string =>
-  fact("Checked", `${os} ${arch}, Node ${node}, ${manager} ${managerVersion}, Git ${git}`);
+  fact("Checked", `${os} ${arch}, Node ${node}, ${manager}${managerVersion === "" ? "" : ` ${managerVersion}`}, Git ${git}`);
 
 export function found(agents: readonly { readonly id: AgentId; readonly version: string | null }[]): string {
   if (agents.length === 0) return fact("Found", "no coding agent (looked for the commands claude and codex)");
@@ -283,6 +283,9 @@ export const managerFailed = (manager: "npm" | "bun"): string => `${manager} end
 export const versionRefused = "no version could be installed (the message is above)";
 export const marketplaceElsewhere = "a marketplace named opum that points somewhere else is there, and setup leaves it alone";
 export const skillsUnread = "setup couldn't read the list of skills";
+export const needsBun = "it needs Bun";
+export const noAgentForIt = "setup uses no coding agent that it works in";
+export const cantInstallWith = (tool: OtherTool): string => `setup can't install with ${tool}`;
 
 // ---- 2.6, Ctrl-C ------------------------------------------------------------
 

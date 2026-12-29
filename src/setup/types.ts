@@ -78,6 +78,8 @@ export interface Facts {
   /** Null when there is no Bun. */
   readonly bunVersion: string | null;
   readonly agents: readonly AgentFound[];
+  /** What each found agent already has; null when its lists can't be read. */
+  readonly states: Partial<Readonly<Record<AgentId, AgentState | null>>>;
   readonly earlier: readonly EarlierCommand[];
   /** The folder to add to PATH; null when `opum` is on PATH. */
   readonly pathFolder: string | null;
@@ -104,6 +106,7 @@ export interface Probe {
   writable(folder: string): boolean;
   /** True when the folder lies inside the project folder setup was started in. */
   inProject(folder: string): boolean;
+  coreVersion(): string;
 }
 
 export interface CheckDeps {
@@ -119,8 +122,7 @@ export interface Choices {
   readonly products: readonly ProductId[];
   /** Tracker was chosen, Bun is missing or too old, and the answer was yes. */
   readonly installBun: boolean;
-  /** Skill names. */
-  readonly skills: readonly string[];
+  readonly skills: readonly Skill[];
   readonly agents: readonly AgentId[];
 }
 
@@ -233,7 +235,7 @@ export interface SetupIo extends InstallerIo {
 
 export interface SetupDeps extends CheckDeps {
   /**
-   * Plan the start of an npm or bun install, with its output shown. Planning
+   * Plan the start of an npm or bun install, its output kept. Planning
    * may block, so all are planned before anything runs side by side.
    */
   prepareInstall(manager: UsableManager, args: readonly string[]): () => Promise<AsyncStartResult>;

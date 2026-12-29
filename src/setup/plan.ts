@@ -1,6 +1,66 @@
-/** Not built yet (step 6b). Not reachable from the opum command. */
-import type { Choices, Facts, FindProduct, Plan } from "./types.js";
+/** Choices plus facts give the steps of `opum setup`, in order. Nothing is changed here. */
+import { bunSuffices, PRODUCT_ORDER } from "./checks.js";
+import { BUN_INSTALL_ARGS } from "./texts.js";
+import type { AgentAction, AgentId, Choices, Facts, FindProduct, Plan, ProductId, ProductState, Step } from "./types.js";
 
-export function makePlan(_facts: Facts, _choices: Choices, _find: FindProduct): Plan {
-  throw new Error("plan is not built yet");
+/** The plugin of a product, where the marketplace has one. */
+export const PRODUCT_PLUGINS: Partial<Readonly<Record<ProductId, string>>> = { tasks: "opum-tasks", context: "opum-context" };
+
+export function makePlan(facts: Facts, choices: Choices, find: FindProduct): Plan {
+  const steps: Step[] = [];
+  const right: ProductState[] = [];
+  const leftOut: ProductId[] = [];
+  const refused: ProductId[] = [];
+  /** Chosen and there after the run, so their plugins are wanted. */
+  const present: ProductId[] = [];
+
+  for (const id of PRODUCT_ORDER) {
+    if (!choices.products.includes(id)) continue;
+    const state = facts.products.find((product) => product.id === id) as ProductState;
+    if (state.kind !== "missing") {
+      right.push(state);
+      present.push(id);
+      continue;
+    }
+    // Another tool owns Core: the person runs its command, and the plugins follow now.
+    if (!facts.manager.usable) {
+      present.push(id);
+      continue;
+    }
+    const needsBun = id === "tracker" && !bunSuffices(facts.bunVersion);
+    if (needsBun && !choices.installBun) {
+      leftOut.push(id);
+      continue;
+    }
+    const found = find(id);
+    if (!found.ok) {
+      refused.push(id);
+      continue;
+    }
+    if (needsBun) steps.push({ kind: "bun", args: BUN_INSTALL_ARGS });
+    steps.push({ kind: "product", id, version: found.version, args: found.args });
+    present.push(id);
+  }
+
+  for (const agent of choices.agents) {
+    const names = [
+      ...present.flatMap((id) => PRODUCT_PLUGINS[id] ?? []),
+      ...choices.skills.filter((skill) => skill.agents.includes(agent)).map((skill) => skill.name),
+    ];
+    steps.push(...agentSteps(facts, agent, names));
+  }
+  return { steps, right, leftOut, refused };
+}
+
+/** The marketplace first, then what the agent doesn't have yet. */
+function agentSteps(facts: Facts, agent: AgentId, names: readonly string[]): Step[] {
+  const state = facts.states[agent] ?? null;
+  if (state?.marketplace === "elsewhere") return [];
+  const step = (action: AgentAction): Step => ({ kind: "agent", agent, action });
+  const missing = names.filter((name) => !state?.plugins.includes(name));
+  if (missing.length === 0) return [];
+  return [
+    ...(state?.marketplace === "added" ? [] : [step({ kind: "marketplace" })]),
+    ...missing.map((name) => step({ kind: "plugin", name })),
+  ];
 }
