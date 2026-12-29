@@ -8,23 +8,23 @@ permissions:
   contents: read
 
 jobs:
-  keys:
-    name: real keys (${{ matrix.set }})
+  close:
+    name: window closed (${{ matrix.set }})
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        set: [two]
+        set: [download, extract, second, update]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      # dev with #113 and #115.
+      # The head of opum-core#111.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          ref: 52256b84626ab59343c6d5c04626da75966ab49c
+          ref: 23e142d579afdd3fa51f5fe82680307306f64cbe
           path: core
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -32,32 +32,26 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
-      - name: build
+      - name: build and pack, with the trial's starter in place of the command
         working-directory: core
         shell: bash
         run: |
+          git log -1 --format='core %H %cI %s'
           bun install --frozen-lockfile --ignore-scripts
           bun run build
-      - name: drive a real console window
+          cp ../trial/setup/starter.cjs bin/opum.cjs
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          node --version; npm --version
+      - name: close a real console window during an install
         shell: pwsh
-        timeout-minutes: 14
+        timeout-minutes: 24
         run: |
-          $env:CORE = "$env:GITHUB_WORKSPACE\core"
-          ./trial/keys/run.ps1 -Results "$env:RUNNER_TEMP\keys" -Set ${{ matrix.set }}
-      # A step of its own, so that the results are shown even when the driver is ended.
+          $tgz = (Get-ChildItem "$env:RUNNER_TEMP\opum-ai-core-*.tgz").FullName
+          ./trial/setup/run.ps1 -Results "$env:RUNNER_TEMP\results" -Set ${{ matrix.set }} -CoreTgz $tgz
       - name: results
         if: always()
         shell: pwsh
         run: |
-          Get-Content "$env:RUNNER_TEMP\keys\${{ matrix.set }}.log" -Encoding UTF8 -ErrorAction SilentlyContinue
-          # A window that is still open belongs to a driver that did not finish: show what its user would see.
-          . ./trial/keys/drive.ps1
-          foreach ($file in Get-ChildItem "$env:RUNNER_TEMP\keys" -Filter *.pid -ErrorAction SilentlyContinue) {
-            $id = [uint32](Get-Content -LiteralPath $file.FullName)
-            if (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { continue }
-            "LEFT-OPEN $($file.BaseName) window shell pid=$id"
-            Get-CimInstance Win32_Process -Filter "Name='node.exe'" | ForEach-Object { "  PROC pid=$($_.ProcessId) parent=$($_.ParentProcessId) $($_.CommandLine)" }
-            $window = [IntPtr]::Zero
-            $screen = [Win]::Read($id, [ref]$window)
-            "$screen" -split "`n" | Where-Object { $_ } | Select-Object -Last 14 | ForEach-Object { "  | $_" }
-          }
+          Get-Content "$env:RUNNER_TEMP\results\${{ matrix.set }}.log" -Encoding UTF8 -ErrorAction SilentlyContinue
+          "--- registry"
+          Get-Content "$env:RUNNER_TEMP\results\${{ matrix.set }}-registry.log" -ErrorAction SilentlyContinue
