@@ -49,6 +49,15 @@ jobs:
       - name: typecheck
         run: bun run typecheck
         shell: bash
+      # OCORE-83: the shells install.sh must work in, and ShellCheck on it.
+      - name: install the shells the install script is tested in
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh busybox
+        shell: bash
+      - name: ShellCheck the install script
+        run: shellcheck install/install.sh && shellcheck --version
+        shell: bash
       - name: test
         run: bun test
         shell: bash
@@ -105,6 +114,10 @@ jobs:
           log="$RUNNER_TEMP/manager-detection/npm12.log"
           node scripts/prove-manager-detection.mjs --core "$RUNNER_TEMP/manager-detection/opum-ai-core-$version.tgz" --npm "$npm12" | tee "$log"
           grep -E '^MANAGER DETECTION: ALL [1-9][0-9]* PASS' "$log"
+        shell: bash
+      - name: install script in this system's shells, bash 3.2 and zsh
+        if: runner.os == 'macOS'
+        run: bun test ./test/install-sh.test.ts
         shell: bash
       - name: run the published bin under plain Node
         run: node bin/opum.cjs --version
