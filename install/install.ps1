@@ -59,6 +59,7 @@ Lists are separated by commas: --products tasks,context
         Hidden = "{0} is only found inside the folder you are in:`n  {1}`nRun the command again from another folder, for example your home folder."
         NoFolder = "{0} did not name its global folder.`nRun {1} to see why, then run the Opum command again."
         Missing = "This file of Opum Core is missing:`n  {0}`nInstall Core again with:`n  {1}@opum-ai/core@{2}`nThen run the Opum command again."
+        NoAnswer = "The command of Opum Core does not answer:`n  {0}`nInstall Core again with:`n  {1}@opum-ai/core@{2}`nThen run this script again."
     }
 
     # PowerShell turns tasks,context into a list; join it again.
@@ -73,10 +74,10 @@ Lists are separated by commas: --products tasks,context
         $global:LASTEXITCODE = $code
         if ($code -ne 0 -and $unattended) { throw (($text.Stopped -f $code) + $(if ($said) { $text.SeeAbove })) }
     }
-    function Show-Stop([string]$message) {
+    function Show-Stop([string]$message, [bool]$said = $true) {
         Write-Host $message
         Write-Host $text.Unchanged
-        Complete-Install 1
+        Complete-Install 1 $said
     }
     function Find-Program([string]$name) {
         Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
@@ -129,6 +130,7 @@ Lists are separated by commas: --products tasks,context
             FileName = $file
             Arguments = $arguments
             UseShellExecute = $false
+            RedirectStandardInput = $true
             RedirectStandardOutput = $true
             StandardOutputEncoding = $utf8
             WorkingDirectory = $folder
@@ -139,6 +141,7 @@ Lists are separated by commas: --products tasks,context
         }
         try {
             $process = [Diagnostics.Process]::Start($info)
+            $process.StandardInput.Close()
             $printed = $process.StandardOutput.ReadToEndAsync()
             $errors = if ($limit -gt 0) { $process.StandardError.ReadToEndAsync() }
             if (-not $process.WaitForExit($limit)) {
@@ -151,6 +154,20 @@ Lists are separated by commas: --products tasks,context
         } catch {
             return @{ Code = -1; Text = ''; Errors = "$_" }
         }
+    }
+
+    # What a command answers to --version, or nothing: it is missing, fails, does
+    # not end in time or says no version. Core counts as installed only if it answers.
+    function Get-Answer([string]$command) {
+        if (-not ($command -and (Test-Path -LiteralPath $command -PathType Leaf))) { return }
+        $answer = Read-Program $command '--version' -limit 15000
+        if ($answer.Code -eq 0 -and $answer.Text -match '^[0-9]+\.[0-9]+\.[0-9]+\z') { $answer.Text }
+    }
+    # The opum in a folder, by its full path.
+    function Get-CommandFile([string]$folder, [string[]]$files) {
+        if (-not $folder) { return }
+        $found = $files | ForEach-Object { Join-Path $folder $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($found) { $found } else { Join-Path $folder $files[0] }
     }
 
     # What was typed, as it is shown: no control characters, at most 40.
@@ -203,6 +220,7 @@ Lists are separated by commas: --products tasks,context
     # Set here, so that no variable of the person's own session is read.
     $ready = $false
     $entry = $null
+    $broken = $false
     $wanted = $env:OPUM_VERSION
     if ($wanted -and -not ($wanted -match '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z' -and [version]$wanted -ge [version]'1.0.3')) {
         return Show-Stop ($text.BadVersion -f $wanted)
@@ -269,6 +287,8 @@ Lists are separated by commas: --products tasks,context
             else { Join-Path $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }) '.bun' }
             $globalDir = if ($env:BUN_INSTALL_GLOBAL_DIR) { $env:BUN_INSTALL_GLOBAL_DIR } elseif ($bunHome) { Join-Path $bunHome 'install/global' }
             $root = if ($globalDir) { Join-Path $globalDir 'node_modules' } else { '' }
+            $commandFolder = if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) { $bin.Text } elseif ($bunHome) { Join-Path $bunHome 'bin' }
+            $commandFiles = 'opum.exe', 'opum.cmd', 'opum'
             $asked = 'bun pm bin -g'
             $view = 'pm view @opum-ai/core version'
             $shown = 'bun add -g --ignore-scripts '
@@ -278,6 +298,8 @@ Lists are separated by commas: --products tasks,context
             $install = 'install', '-g', '--ignore-scripts', '--fetch-timeout=120000', '--fetch-retries=1'
             $version = "$(& $npm --version)".Trim()
             $root = if ($npmRoot.Code -eq 0) { $npmRoot.Text } else { '' }
+            $commandFolder = if (Test-Folder $root) { Split-Path -Parent $root }
+            $commandFiles = @('opum.cmd')
             $asked = 'npm.cmd root -g'
             $view = 'view @opum-ai/core version --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=500 --fetch-timeout=7000'
             $shown = 'npm.cmd install -g --ignore-scripts '
@@ -296,10 +318,14 @@ Lists are separated by commas: --products tasks,context
             # A manifest that can't be read, or a Core without its command file, counts as no install.
             $entry = Join-Path $core 'bin/opum.cjs'
             $installed = try { (Get-Content -LiteralPath (Join-Path $core 'package.json') -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { $null }
-            if ($root -and -not (Test-Path -LiteralPath $entry)) { $installed = $null }
             if ($root -and (Test-InProject $root $start)) {
                 Write-Host ($text.Using -f $name, $version, $manager, $root)
                 return Show-Stop ($text.InProject -f $name, $root)
+            }
+            # Installed means: the files are there and the command answers.
+            if ($installed) {
+                $installed = if (Test-Path -LiteralPath $entry) { Get-Answer (Get-CommandFile $commandFolder $commandFiles) }
+                $broken = -not $installed
             }
             # A dry run without Core prints only what the script would run.
             if ($installed -or $options -notcontains '--dry-run') { Write-Host ($text.Using -f $name, $version, $manager, $root) }
@@ -340,7 +366,7 @@ Lists are separated by commas: --products tasks,context
                     Write-Host $answer.Errors
                     return Show-Stop ($text.Failed -f $name)
                 }
-                return Show-Stop ($text.FailedSilently -f $name)
+                return Show-Stop ($text.FailedSilently -f $name) $false
             }
             $wanted = $answer.Text
             # The number goes on a command line, so nothing but a number passes.
@@ -376,6 +402,8 @@ Lists are separated by commas: --products tasks,context
             } else {
                 if ($installed) { Write-Host ($text.Replacing -f $installed, $wanted) }
                 else { Write-Host ($text.Installing -f $wanted) }
+                # Bun restores a lost file of the same version only when forced.
+                if ($broken -and $name -eq 'Bun') { $install = $install + '--force' }
                 $global:LASTEXITCODE = -1
                 # Ctrl-C ends this script here; the finally block still says what repairs it.
                 $installing = $true
@@ -390,12 +418,15 @@ Lists are separated by commas: --products tasks,context
                     return Complete-Install 1
                 }
             }
-            # Volta keeps what npm installs elsewhere; then its own opum is the one.
-            if (-not (Test-Path -LiteralPath $entry)) {
-                $opum = 'opum.exe', 'opum.cmd', 'opum' | ForEach-Object { if ($voltaBin) { Join-Path $voltaBin $_ } } |
-                    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-                if (-not $opum -or "$(& $opum --version)".Trim() -ne $wanted) {
-                    Write-Host ($text.Missing -f $entry, $shown, $wanted)
+            # Asked again after npm or Bun has said it worked. Volta keeps what npm
+            # installs elsewhere; then its own opum is the one.
+            $command = if ($installed -ne $wanted) { Get-CommandFile $commandFolder $commandFiles }
+            if ($installed -ne $wanted -and -not ((Test-Path -LiteralPath $entry) -and (Get-Answer $command) -eq $wanted)) {
+                $opum = Get-CommandFile $voltaBin 'opum.exe', 'opum.cmd', 'opum'
+                if ((Get-Answer $opum) -ne $wanted) {
+                    $lost = if (-not (Test-Path -LiteralPath $entry)) { $entry } elseif (-not (Test-Path -LiteralPath $command)) { $command }
+                    if ($lost) { Write-Host ($text.Missing -f $lost, $shown, $wanted) }
+                    else { Write-Host ($text.NoAnswer -f $command, $shown, $wanted) }
                     return Complete-Install 1
                 }
                 $entry = $null

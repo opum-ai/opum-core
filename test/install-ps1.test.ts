@@ -32,6 +32,9 @@ test("install.ps1 asks for no elevation, changes no profile or setting, removes 
   expect(["Start-Process x -Verb RunAs", "Remove-Item x", "Invoke-WebRequest x"].map((bad, i) => refused[i]!.test(bad))).toEqual([true, true, true]);
   // Both streams decide whether a person is there; only the global exit code is read.
   expect(source).toContain("$redirected = [Console]::IsInputRedirected -or [Console]::IsOutputRedirected\n");
+  // A stopped install says how to repair it (what a key press shows was measured on Windows, not here).
+  expect(source).toContain("if ($installing) { Write-Host $text.Interrupted }");
+  expect(source).toContain("Interrupted = 'The install was stopped. If Opum Core does not start, run the same command again.'");
   expect(source.match(/::Delete\([^)]*\)/g)).toEqual(["::Delete($probe)", "::Delete($temporary, $true)"]);
 });
 
@@ -73,8 +76,23 @@ if (tool === "node") {
     const at = path.join(root, "@opum-ai", "core");
     fs.mkdirSync(path.join(at, "bin"), { recursive: true });
     fs.writeFileSync(path.join(at, "package.json"), JSON.stringify({ version: args.at(-1).split("@").at(-1) }));
+    if (!env.STUB_NO_COMMAND) {
+      // As npm and Bun leave it: a command file that finds its parts from its own folder.
+      const dir = tool === "npm" ? env.STUB_PREFIX : path.join(env.STUB_PREFIX, "bin");
+      const windows = process.platform === "win32";
+      const file = path.join(dir, tool === "npm" ? "opum.cmd" : windows ? "opum.cmd" : "opum");
+      const run = '"' + process.execPath + '" "' + (windows ? "%~dp0" : "\${0%/*}/") + path.relative(dir, __filename) + '" command-' + tool;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(file, windows ? "@" + run + " %*\\r\\n" : "#!/bin/sh\\nexec " + run + ' "$@"\\n', { mode: 0o755 });
+    }
     if (!env.STUB_NO_ENTRY) fs.writeFileSync(path.join(at, "bin", "opum.cjs"), env.STUB_CRASH ? "syntax error (" : core);
   }
+} else if (tool === "command-npm" || tool === "command-bun") {
+  const folder = tool === "command-npm" ? path.join(env.STUB_PREFIX, "node_modules") : path.join(env.BUN_INSTALL_GLOBAL_DIR || path.join(env.STUB_PREFIX, "install", "global"), "node_modules");
+  if (env.STUB_COMMAND === "fail") process.exit(1);
+  if (env.STUB_COMMAND !== "silent") out(JSON.parse(fs.readFileSync(path.join(folder, "@opum-ai", "core", "package.json"), "utf8")).version);
+} else if (tool === "hang") {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
 } else if (tool === "pnpm" || tool === "yarn" || tool === "bun-owner") {
   out(env.STUB_TOOL_BIN);
 } else if (tool === "opum") {
@@ -116,13 +134,15 @@ interface World {
   repo?: string;
   /** The installed Core has lost its command file. */
   broken?: boolean;
+  /** Its opum command: not there, one that exits 1, or one that never ends. */
+  command?: "missing" | "fails" | "hangs";
   /** An opum in Volta's own folder, which is not on PATH. */
   volta?: boolean;
   /** npm's folder refuses new files. */
   readOnly?: boolean;
 }
 
-function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, readOnly, at = "prefix", start = "", repo, name = "", path = [], probe, broken, volta }: World) {
+function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, readOnly, at = "prefix", start = "", repo, name = "", path = [], probe, broken, volta, command }: World) {
   // By its real name, as the script compares the start folder with npm's folder by name.
   const base = mkdtempSync(join(realpathSync.native(tmpdir()), `opum ps1 ${name}`));
   made.push(base);
@@ -172,10 +192,21 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
     locked.push(prefix);
   }
   if (installed) {
-    const core = join(prefix, "node_modules", "@opum-ai", "core");
+    const core = join(prefix, ...(tools.includes("npm") ? [] : ["install", "global"]), "node_modules", "@opum-ai", "core");
     mkdirSync(join(core, "bin"), { recursive: true });
     writeFileSync(join(core, "package.json"), JSON.stringify({ version: installed }));
     if (!broken) writeFileSync(join(core, "bin", "opum.cjs"), 'require("node:fs").appendFileSync(process.env.STUB_LOG, JSON.stringify({ tool: "setup", args: process.argv.slice(2) }) + "\\n");');
+  }
+  if (installed && command !== "missing") {
+    const bunLayout = !tools.includes("npm");
+    const dir = bunLayout ? join(prefix, "bin") : prefix;
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, bunLayout && !windows ? "opum" : "opum.cmd");
+    const stub = relative(dir, join(base, "stub.cjs"));
+    const run = `"${process.execPath}" ${windows ? `"%~dp0${stub}"` : `"\${0%/*}/${stub}"`} ${command === "hangs" ? "hang" : bunLayout ? "command-bun" : "command-npm"}`;
+    const body = command === "fails" ? (windows ? "@exit /b 1\r\n" : "#!/bin/sh\nexit 1\n") : windows ? `@${run} %*\r\n` : `#!/bin/sh\nexec ${run} "$@"\n`;
+    writeFileSync(file, body);
+    chmodSync(file, 0o755);
   }
   // The machine's own variables stay, as PowerShell keeps its module cache in one of
   // their folders. PATH and the home folder are replaced.
@@ -304,6 +335,13 @@ const cases: Record<string, [string, World]> = {
   dryThere: ["--dry-run", { installed: "1.0.3" }],
   broken: ["--yes", { installed: "1.0.3", broken: true }],
   voltaFirst: ["--yes", { volta: true, env: { STUB_NO_ENTRY: "1", STUB_OPUM_VERSION: "1.0.3" } }],
+  commandGone: ["--yes", { installed: "1.0.3", command: "missing" }],
+  commandFails: ["--yes", { installed: "1.0.3", command: "fails" }],
+  commandHangs: ["--yes", { installed: "1.0.3", command: "hangs" }],
+  stillNoCommand: ["--yes", { env: { STUB_NO_COMMAND: "1" } }],
+  stillFails: ["--yes", { env: { STUB_COMMAND: "fail" } }],
+  stillSilent: ["--yes", { env: { STUB_COMMAND: "silent" } }],
+  bunBroken: ["--yes", { tools: ["node", "git", "bun"], installed: "1.0.3", at: "prefix", command: "fails" }],
   voltaOld: ["--yes", { volta: true, env: { STUB_NO_ENTRY: "1" } }],
   binOfHome: ["--yes", { path: ["node_modules/.bin"] }],
   binAbove: ["--yes", { path: ["work/node_modules/.bin"], start: "work/sub" }],
@@ -599,6 +637,8 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     test("ends a version lookup that never answers, after about 15 seconds", () => {
       expect([hung.end, hung.installs]).toEqual([STOPPED, []]);
       expect(hung.said).toEndWith("npm could not install Opum Core.\nTo try again, run the same command.\n\nNothing was changed.");
+      // Nothing above says why, so the stop doesn't point there.
+      expect(hung.why).toBe("The Opum installer stopped with code 1.");
     });
 
     test("works with a Bun that has installed nothing yet, and leaves no temporary folder", () => {
@@ -619,6 +659,23 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
     test("installs below a home with letters outside ASCII, on any code page and without a console", () => {
       expect(foreign.map((r) => [r.end, r.installs.length, r.setups, r.end === OK ? "" : r.why])).toEqual(Array(consoleless ? 5 : 4).fill([OK, expect.any(Number), ["setup --yes"], ""]));
       expect(foreign.map((r) => r.installs.length).sort()).toEqual(consoleless ? [0, 1, 1, 1, 1] : [1, 1, 1, 1]);
+    });
+
+    test("installs again where the command is missing, fails or never answers", () => {
+      for (const r of [got.commandGone!, got.commandFails!, got.commandHangs!]) {
+        expect([r.end, r.installs.length, r.setups]).toEqual([OK, 1, ["setup --yes"]]);
+        expect(r.said).not.toContain("already installed");
+      }
+    });
+
+    test("ends with 1 when npm says it worked and the command still does not answer", () => {
+      for (const r of [got.stillNoCommand!, got.stillFails!, got.stillSilent!]) expect([r.end, r.setups]).toEqual([STOPPED, []]);
+      expect(got.stillNoCommand!.said).toContain(`This file of Opum Core is missing:\n  ${join(got.stillNoCommand!.prefix, "opum.cmd")}\n`);
+      for (const r of [got.stillFails!, got.stillSilent!]) expect(r.said).toContain(`The command of Opum Core does not answer:\n  ${join(r.prefix, "opum.cmd")}\nInstall Core again with:\n  npm.cmd install -g --ignore-scripts @opum-ai/core@1.0.3\nThen run this script again.`);
+    });
+
+    test("forces Bun where its package is there and the command fails", () => {
+      expect([got.bunBroken!.end, got.bunBroken!.installs, got.bunBroken!.setups]).toEqual([OK, ["bun add -g --ignore-scripts --force @opum-ai/core@1.0.3"], ["setup --yes"]]);
     });
 
     test("installs again a Core that has lost its command file", () => {
