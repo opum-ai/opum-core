@@ -76,6 +76,7 @@ jobs:
           done
 
       - name: what every step below runs
+        id: ready
         run: |
           agents="$RUNNER_TEMP/agents"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -90,32 +91,40 @@ jobs:
             if [ "$RUNNER_OS" = Windows ]; then file="$(cygpath -w "$file")"; fi
             args="$args --core $file"
           fi
-          { echo "CHECK=$args"; echo "CLAUDE=$claude"; } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/logs"
+          logs="$RUNNER_TEMP/logs"
+          if [ "$RUNNER_OS" = Windows ]; then logs="$(cygpath -w "$logs")"; fi
+          { echo "CHECK=$args"; echo "CLAUDE=$claude"; echo "CHECK_LOGS=$logs"; } >> "$GITHUB_ENV"
 
       # Runner paths have no spaces, so $CHECK is split into its words.
       - name: broken on purpose, a product that doesn't exist
-        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only broken
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only broken 2>&1 | tee "$RUNNER_TEMP/logs/broken.log"
 
       - name: install, agents, stalled download, update, typed answers
-        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE"
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" 2>&1 | tee "$RUNNER_TEMP/logs/checks.log"
 
       - name: the scripts on opum.ai are the repository's
-        if: env.SOURCE == 'npm'
-        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only site
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.SOURCE == 'npm' }}
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only site 2>&1 | tee "$RUNNER_TEMP/logs/site.log"
 
       - name: Tracker with Bun from npm
-        if: matrix.os == 'ubuntu-24.04'
-        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only tracker
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.os == 'ubuntu-24.04' }}
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only tracker 2>&1 | tee "$RUNNER_TEMP/logs/tracker.log"
 
       - name: the same install with npm 11 and 12
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Linux' }}
         run: |
+          failed=0
           for major in 11 12; do
-            node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only yes --npm "$RUNNER_TEMP/npm$major/bin"
+            node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only yes --npm "$RUNNER_TEMP/npm$major/bin" 2>&1 |
+              tee "$RUNNER_TEMP/logs/npm$major.log" || failed=1
           done
+          exit $failed
 
       - name: which Claude Code is the oldest we name
-        if: matrix.os == 'ubuntu-24.04'
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.os == 'ubuntu-24.04' }}
         id: oldest
         run: |
           found="$(curl -fsSL https://raw.githubusercontent.com/opum-ai/opum-marketplace/main/installer.json |
@@ -128,9 +137,19 @@ jobs:
 
       # Shown as skipped, never as passed, while there is no version to install.
       - name: install with the oldest Claude Code we name
-        if: matrix.os == 'ubuntu-24.04' && steps.oldest.outputs.version != ''
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && steps.oldest.outputs.version != '' }}
         env:
           OLDEST: ${{ steps.oldest.outputs.version }}
         run: |
           npm install -g --prefix "$RUNNER_TEMP/agents/oldest" "@anthropic-ai/claude-code@$OLDEST"
-          node scripts/installer-check/run.mjs $CHECK --claude "$RUNNER_TEMP/agents/oldest/bin" --only yes
+          node scripts/installer-check/run.mjs $CHECK --claude "$RUNNER_TEMP/agents/oldest/bin" --only yes 2>&1 |
+            tee "$RUNNER_TEMP/logs/oldest-claude.log"
+
+      # What the checks printed and who called ssh; no environment is written.
+      - name: keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-check-${{ matrix.os }}
+          path: ${{ runner.temp }}/logs/
+          if-no-files-found: warn

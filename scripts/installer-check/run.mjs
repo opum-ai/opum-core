@@ -7,7 +7,7 @@
 // Every check prints what it compared. A run without a check is a failure.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -25,8 +25,19 @@ const PUBLIC = "https://registry.npmjs.org/";
 /** The first releases people may still have, for the update. */
 const OLDEST = { core: "1.0.0", context: "1.0.1", tasks: "1.0.1", tracker: "1.0.0" };
 
+// The newest agents are what their vendors published that day, so a run says
+// which they were in its first line, and again where it fails.
+function agentVersion(folder, name) {
+  const file = join(folder ?? "", WINDOWS ? "" : join("..", "lib"), "node_modules", name, "package.json");
+  return folder && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).version : "unknown";
+}
+const VERSIONS = `Claude Code ${agentVersion(AGENTS.claude, "@anthropic-ai/claude-code")}, ` +
+  `Codex ${agentVersion(AGENTS.codex, "@openai/codex")}, Node ${process.versions.node}`;
+console.log(VERSIONS);
+
 let failures = 0;
 let checks = 0;
+let probes = 0;
 function report(ok, what, compared, shown = "") {
   checks += 1;
   if (!ok) failures += 1;
@@ -37,20 +48,50 @@ const same = (what, got, expected, shown) => report(got === expected, what, `got
 const holds = (what, text, part) =>
   report(text.includes(part), what, `looked for "${part}" in ${text.length} characters`, text);
 
+/**
+ * An empty home doesn't keep ssh from a real key, and Claude Code runs ssh by
+ * itself. This one records who called it with what, and always fails.
+ */
+function standIn(base) {
+  const folder = join(base, "no-ssh");
+  mkdirSync(folder, { recursive: true });
+  const log = join(folder, "calls");
+  // Git on Windows starts its ssh command with its own shell.
+  const shell = join(folder, WINDOWS ? "git-ssh" : "ssh");
+  const script = [
+    "#!/bin/sh",
+    `printf '%s\t%s\n' "$(ps -o command= -p $PPID 2>/dev/null | tr '\t\n' '  ')" "$*" >> '${log.replaceAll("\\", "/")}'`,
+    "exit 1",
+  ];
+  writeFileSync(shell, `${script.join("\n")}\n`, { mode: 0o755 });
+  const onPath = WINDOWS ? join(folder, "ssh.cmd") : shell;
+  if (WINDOWS) writeFileSync(onPath, `@>>"${log}" echo unknown\t%*\r\n@exit /b 1\r\n`);
+  return { log, onPath, forGit: shell.replaceAll("\\", "/") };
+}
+
+// A plain `ssh -T git@github.com` is Claude Code asking; the install has to work
+// although it fails. Anything else is red: Git fetching, one of our
+// repositories, or a call by our installer itself.
+const PROBE = /^(-o ?\S+ |-T )*git@github\.com *$/;
+const allowed = ([parent, args]) =>
+  PROBE.test(args) && /(^| )-T /.test(args) && !/opum/i.test(args) && !/opum\.cjs|install\.(sh|ps1)/.test(parent);
+const callsIn = (logs) => logs.filter((log) => existsSync(log))
+  .flatMap((log) => readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean).map((line) => line.split("\t")));
+const sshLogs = [];
+
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
 function world(agents) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "opum-check-")));
   const home = join(base, "home");
   const prefix = join(base, "prefix");
   for (const folder of [home, prefix, join(base, "tmp"), join(base, "no-ssh")]) mkdirSync(folder);
-  // An empty home doesn't keep ssh from a real key, and Claude Code runs ssh by itself.
-  writeFileSync(join(base, "no-ssh", "ssh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const ssh = standIn(base);
   const bin = WINDOWS ? prefix : join(prefix, "bin");
   const system = WINDOWS
     ? [`${process.env.SystemRoot}\\System32`, `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0`,
         dirname(where("git")), dirname(where("pwsh"))]
     : ["/usr/bin", "/bin"];
-  const path = [!WINDOWS && join(base, "no-ssh"), bin, value("--npm"), ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)),
+  const path = [join(base, "no-ssh"), bin, value("--npm"), ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)),
     ...system];
   const env = {
     PATH: path.filter(Boolean).join(delimiter),
@@ -63,7 +104,8 @@ function world(agents) {
     ...(source === "pack" && { npm_config_registry: `${server}/` }),
     TMPDIR: join(base, "tmp"),
     TERM: "xterm",
-    GIT_SSH_COMMAND: "false",
+    // Git's own calls go to the stand-in too, so that they are seen.
+    GIT_SSH_COMMAND: `"${ssh.forGit}"`,
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_GLOBAL: WINDOWS ? "NUL" : "/dev/null",
     ...(WINDOWS && {
@@ -73,10 +115,15 @@ function world(agents) {
     }),
   };
   const at = { base, home, prefix, env, agents, earlier: new Set(processes().map(([id]) => id)) };
-  if (!WINDOWS && where("ssh", env) !== join(base, "no-ssh", "ssh")) {
-    console.log(`ssh in this world is "${where("ssh", env)}", not the stand-in; stopping`);
+  // Every ssh on the path: the stand-in first, and on Windows no ssh.exe at all,
+  // which a program would start in place of a .cmd file.
+  const found = spawnSync(WINDOWS ? "where.exe" : "which", WINDOWS ? ["ssh"] : ["-a", "ssh"], { env, encoding: "utf8" })
+    .stdout.split(/\r?\n/).filter(Boolean);
+  if (realpathLike(found[0] ?? "") !== realpathLike(ssh.onPath) || (WINDOWS && found.some((one) => /\.exe$/i.test(one)))) {
+    console.log(`ssh in this world is ${found.join(", ") || "not found"}, not only the stand-in; stopping`);
     process.exit(1);
   }
+  sshLogs.push(ssh.log);
   // No agent of the machine's own may be found, only the ones installed for this run.
   for (const name of ["claude", "codex"]) {
     const found = where(name, env);
@@ -273,6 +320,16 @@ const withProducts = ["--yes", "--products", PRODUCTS];
 const scenarios = {
   // Broken on purpose, to see that a refusal is one.
   broken() {
+    // Two made-up calls, one of each kind, through the stand-in itself.
+    for (const [what, args, red] of [["a plain ssh -T", ["-T", "git@github.com"], 0],
+      ["a call that names our repository", ["git@github.com", "git-upload-pack 'opum-ai/opum-marketplace.git'"], 1]]) {
+      const made = standIn(mkdtempSync(join(tmpdir(), "opum-ssh-")));
+      const [file, argv] = WINDOWS ? [process.env.ComSpec, ["/d", "/c", made.onPath, ...args]] : [made.onPath, args];
+      same(`${what}: exit code of the stand-in`, spawnSync(file, argv).status, 1);
+      const calls = callsIn([made.log]);
+      same(`${what}: calls recorded`, calls.length, 1);
+      same(`${what}: red calls`, calls.filter((call) => !allowed(call)).length, red, calls.join("; "));
+    }
     const present = (at, id) => existsSync(join(at.prefix, WINDOWS ? "" : "lib", "node_modules", "@opum-ai", id));
     // The script itself stops at an option it doesn't know, before it installs.
     const option = world(["claude"]);
@@ -383,14 +440,34 @@ const EVERYWHERE = ["yes", "agents", "stalled", "update", "typed"];
 // The server is a process of its own: the checks above wait without it.
 const served = spawn(process.execPath, [join(here, "registry.mjs"), "--repo", repo,
   ...(source === "pack" ? ["--core", value("--core")] : [])], { stdio: ["ignore", "pipe", "inherit"] });
+// Also when a check stops the run: the server left behind would hold the step open.
+process.on("exit", () => served.kill());
 const server = await new Promise((ready) => served.stdout.once("data", (line) => ready(String(line).trim())));
 try {
   for (const name of value("--only", EVERYWHERE.join(",")).split(",")) {
     console.log(`\n== ${name}`);
-    await scenarios[name]();
+    // A scenario that breaks is one failure; the others still report.
+    try {
+      await scenarios[name]();
+    } catch (error) {
+      report(false, `${name} ran to its end`, error.message, error.stack);
+    }
   }
 } finally {
+  // Every call any world made to ssh, also after a failure.
+  const calls = callsIn(sshLogs);
+  const lines = calls.map(([parent, args]) => `ssh called${allowed([parent, args]) ? "" : " (RED)"}: ${args} (by ${parent})`);
+  for (const line of lines) console.log(line);
+  // For the workflow's upload: command lines only, no environment.
+  if (process.env.CHECK_LOGS)
+    appendFileSync(join(process.env.CHECK_LOGS, "ssh-calls.txt"), [`run ${process.argv.slice(2).join(" ")}`, ...lines, ""].join("\n"));
+  const red = lines.filter((line) => line.startsWith("ssh called (RED)"));
+  probes = calls.length - red.length;
+  same(`ssh calls that are red, of ${calls.length} in ${sshLogs.length} worlds`, red.length, 0, red.join("\n"));
   served.kill();
 }
-console.log(`\nINSTALLER CHECK: ${checks - failures} of ${checks} PASS`);
+console.log(`\nINSTALLER CHECK: ${checks - failures} of ${checks} PASS, ${probes} allowed ssh probes (${VERSIONS})`);
+// On GitHub, at the top of the run's page.
+if (process.env.GITHUB_ACTIONS && (failures > 0 || checks === 0))
+  console.log(`::error title=installer check::${VERSIONS}: ${failures} of ${checks} checks failed`);
 process.exit(checks > 0 && failures === 0 ? 0 : 1);
