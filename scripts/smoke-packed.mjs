@@ -121,10 +121,14 @@ const ALLOWED_SPECIFIERS = Object.freeze([
   "node:fs",
   "node:os",
   "node:path",
+  "node:readline",
+  "node:util",
   "child_process",
   "fs",
   "os",
   "path",
+  "readline",
+  "util",
 ]);
 
 /** The one hashbang the packed bin may carry. */

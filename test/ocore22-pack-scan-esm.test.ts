@@ -85,7 +85,7 @@ function jsFilesUnder(dir: string): string[] {
 
 test("a fixture of exactly EXPECTED_FILES is the clean control for the file-list check", () => {
   // AC1: the positive control the OCORE-16 test lacked (it only proved refusal).
-  expect(assertNodeOnlyTree(exactPackage())).toBe(12);
+  expect(assertNodeOnlyTree(exactPackage())).toBe(21);
 });
 
 test("the same exact fixture with one extra file is refused", () => {
@@ -216,7 +216,7 @@ test("identifier escapes are decoded, so an escaped require is still a load", ()
 });
 
 test("only the built-ins the shipped dist loads are allowed", () => {
-  for (const allowed of ["node:fs", "fs", "node:path", "path"])
+  for (const allowed of ["node:fs", "fs", "node:path", "path", "node:readline", "readline"])
     expect(() =>
       scanPackedTree(packageWith(`require("${allowed}");\n`)),
     ).not.toThrow();
