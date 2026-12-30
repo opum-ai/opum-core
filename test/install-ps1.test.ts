@@ -189,7 +189,7 @@ exit $ret
 } as const;
 type NpmShimVersion = keyof typeof NPM_SHIMS;
 type NpmShimName = "opum" | "opum.cmd" | "opum.ps1";
-type ForeignKind = "file" | "link" | "broken" | "folder";
+type ForeignKind = "file" | "link" | "broken" | "folder" | "npm-form";
 const SHIM_NAMES: NpmShimName[] = ["opum", "opum.cmd", "opum.ps1"];
 
 /** A Core entry point that runs one of the stand-in's commands with the same arguments. */
@@ -475,6 +475,12 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
     } else if (foreign.kind === "folder") {
       mkdirSync(target);
       writeFileSync(join(target, "keep"), "keep");
+    } else if (foreign.kind === "npm-form") {
+      const formVersion = shims ?? "10";
+      const formPreamble = npmLayout ? testPreamble(base, coreEntry) : "";
+      const form = foreign.name === "opum" ? NPM_SHIMS[formVersion].sh : foreign.name === "opum.cmd" ? formPreamble + NPM_SHIMS[formVersion].cmd : NPM_SHIMS[formVersion].ps1;
+      writeFileSync(target, form.replaceAll("@opum-ai/core", "@opum-ai/other"));
+      chmodSync(target, 0o755);
     } else if (foreign.kind === "link") {
       const dest = join(base, "elsewhere.cjs");
       // A valid npm shim elsewhere still belongs to another program because it is a link.
@@ -582,6 +588,11 @@ const OCORE98: [string, string, World][] = [
     ),
   ),
   ["--dry-run with a foreign opum.cmd", "--dry-run", { shims: "10", foreign: { name: "opum.cmd", kind: "file" } }],
+  ...SHIM_NAMES.map((name, i): [string, string, World] => [
+    `npm's own form at ${name} pointing outside Core`,
+    "--yes",
+    { shims: i % 2 === 0 ? "10" : "12", foreign: { name, kind: "npm-form" } },
+  ]),
 ];
 
 const HIDDEN = (what: string) => `${what} is only found inside the folder you are in:\n  @FOLDER@\nRun the command again from another folder, for example your home folder.`;
@@ -1165,6 +1176,11 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
       const base = dirname(r.prefix);
       if (kind === "file") {
         expect(readFileSync(path, "utf8")).toBe(foreignFileBody(shim, join(r.prefix, "foreign-ran")));
+      } else if (kind === "npm-form") {
+        const formVersion = setup.shims ?? "10";
+        const formPreamble = testPreamble(base, join(r.prefix, "node_modules", "@opum-ai", "core", "bin", "opum.cjs"));
+        const form = shim === "opum" ? NPM_SHIMS[formVersion].sh : shim === "opum.cmd" ? formPreamble + NPM_SHIMS[formVersion].cmd : NPM_SHIMS[formVersion].ps1;
+        expect(readFileSync(path, "utf8")).toBe(form.replaceAll("@opum-ai/core", "@opum-ai/other"));
       } else if (kind === "folder") {
         expect(lstatSync(path).isDirectory()).toBe(true);
         expect(readFileSync(join(path, "keep"), "utf8")).toBe("keep");
