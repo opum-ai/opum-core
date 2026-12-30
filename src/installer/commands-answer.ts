@@ -40,6 +40,12 @@ function saidBunFolder(env: ManagerEnv): string | null {
   return said.status === 0 ? said.stdout.trim().split(/\r?\n/).pop() || null : null;
 }
 
+/** Where the manager's global commands lie, the way `answeringVersion` finds them: Bun is asked. */
+export function commandFolderWhere(manager: UsableManager, root: string, env: ManagerEnv): string {
+  const said = manager === "bun" ? saidBunFolder(env) : null;
+  return said ?? commandFolder(manager, root, env.platform ?? process.platform);
+}
+
 /**
  * The installed version of a package whose every command answers it, each run by
  * its full path from the manager's own folder and never looked up on PATH; else

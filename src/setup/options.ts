@@ -19,7 +19,7 @@ export function parseOptions(argv: readonly string[]): ParsedOptions {
     const option = argv[index] as string;
     if (option === "--yes") yes = true;
     else if (option === "--dry-run") dryRun = true;
-    else if (option === "--help") help = true;
+    else if (option === "--help" || option === "-h") help = true;
     else if (option === "--no-agents") noAgents = true;
     else if (option === "--products" || option === "--skills" || option === "--agents") {
       const value = argv[(index += 1)] ?? "";

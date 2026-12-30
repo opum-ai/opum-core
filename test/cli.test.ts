@@ -112,6 +112,41 @@ test("--version and -v print the package version and exit 0", () => {
   }
 });
 
+// OCORE-95: update and add have their own help, answered before anything starts.
+const UPDATE_HELP = "Usage: opum update\n\nMoves each installed product to its latest version. It doesn't update Opum Core itself;\nit names the command for that when a newer Core is out.\n";
+const ADD_HELP = "Usage: opum add <module>\n\nInstalls a module. The modules: context, tasks, tracker\n";
+
+test("opum update --help and -h print the help and end 0; any other argument ends 2, before anything starts", () => {
+  const never = fakeInstaller({
+    detect: () => {
+      throw new Error("update with arguments must not start anything");
+    },
+  });
+  for (const argv of [["update", "--help"], ["update", "-h"]]) {
+    const io = memoryIo();
+    expect(main(argv, io, fakeDeps(), never)).toBe(0);
+    expect([io.out, io.err]).toEqual([UPDATE_HELP, ""]);
+  }
+  for (const argv of [["update", "--dry-run"], ["update", "x"]]) {
+    const io = memoryIo();
+    expect(main(argv, io, fakeDeps(), never)).toBe(2);
+    expect([io.out, io.err]).toEqual(["", "opum: opum update takes no arguments.\nopum: usage: opum update\n"]);
+  }
+});
+
+test("opum add --help and -h print the help and end 0, before anything starts", () => {
+  const never = fakeInstaller({
+    detect: () => {
+      throw new Error("add with help must not start anything");
+    },
+  });
+  for (const argv of [["add", "--help"], ["add", "-h"]]) {
+    const io = memoryIo();
+    expect(main(argv, io, fakeDeps(), never)).toBe(0);
+    expect([io.out, io.err]).toEqual([ADD_HELP, ""]);
+  }
+});
+
 test("bare opum lists Core-known modules and other opum-* under a separate heading (AC2)", () => {
   const io = memoryIo();
   const deps = fakeDeps({

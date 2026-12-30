@@ -125,6 +125,12 @@ export interface Probe {
   where(command: "bun" | "opum"): string | null;
   /** The package's folder is there, whole or not. */
   present(root: string, name: string): boolean;
+  /**
+   * Where the manager's global commands lie, as the installer finds it (Bun is
+   * asked); null when it can't be told. The real probe knows; a stand-in that
+   * leaves it out gets the usual place by the shape of the root.
+   */
+  commandFolder?(manager: UsableManager, root: string): string | null;
   /** The folder is a link, as `npm link` makes it. */
   linked?(folder: string): boolean;
   /**
@@ -214,6 +220,11 @@ export type ActionResult =
   | { readonly kind: "elsewhere" }
   /** The agent's marketplaces can't be listed, so nothing was done in it. */
   | { readonly kind: "unreadable" }
+  /**
+   * The add of the marketplace failed or timed out, and the list read again
+   * shows no marketplace of ours: setup asks for no plugin of this agent.
+   */
+  | { readonly kind: "no-marketplace"; readonly timedOut: boolean; readonly tries: number }
   | Stopped;
 
 export interface AgentState {

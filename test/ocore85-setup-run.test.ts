@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 
@@ -65,7 +65,7 @@ interface World {
   /** Whether `opum` is on PATH; absent means yes. */
   opumOnPath?: boolean;
   /** The manager's global root the installer reports; absent means the usual stand-in. */
-  globalRoot?: string;
+  globalRoot?: string | null;
   wholeVersion?: Probe["wholeVersion"];
   linked?: boolean;
   /** Packages that npm reports installed and whose command then doesn't answer. */
@@ -91,7 +91,7 @@ async function setup(argv: string[], world: World = {}) {
   };
   const installer: InstallerDeps = {
     detect: () => world.manager ?? { ok: true, manager: "npm" },
-    globalRoot: () => world.globalRoot ?? "/g/lib/node_modules",
+    globalRoot: () => (world.globalRoot === undefined ? "/g/lib/node_modules" : world.globalRoot),
     run: () => {
       throw new Error("setup starts its installs itself");
     },
@@ -231,6 +231,8 @@ test("S13: each option is read, and each wrong value is refused with exit 2", as
   expect([other.code, other.err]).toEqual([2, t.skillForOneAgent("one-agent", "claude", "codex")]);
   const help = await setup(["--help"]);
   expect([help.code, help.out]).toEqual([0, t.HELP]);
+  const short = await setup(["-h"]);
+  expect([short.code, short.out]).toEqual([0, t.HELP]);
 });
 
 test("S6: without a terminal and without --yes, nothing changes and the --yes command is shown", async () => {
@@ -251,6 +253,9 @@ test("S7: --yes installs the products and their plugins, and leaves Tracker out 
     "Checked   Linux x64, Node 24.4.0, npm 11.21.3, Git 2.51.0",
     "Found     Claude Code 2.1.358, Codex 0.180.0",
     "Core      1.0.3",
+    "",
+    "Setup also adds the plugins to Claude Code and Codex. To choose, stop here and",
+    "run opum setup --agents claude (or codex), or opum setup --no-agents.",
     "",
     "Tracker was left out, because it needs Bun.",
     "  npm install -g --allow-scripts=bun bun",
@@ -786,10 +791,11 @@ test("a list reader that throws for a failed plugin's reason leaves the ordinary
   expect(run.out).not.toContain("or newer");
 });
 
-test("a product that is not all there is installed again, without a question", async () => {
+test("a product that is not all there is installed again, without a product question", async () => {
   const installed = { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2" };
   const run = await setup(["--products", "tasks,context"], { terminal: true, installed, halfway: [PACKAGES.tasks] });
-  expect([run.code, run.installs, run.asked]).toEqual([0, ["@opum-ai/tasks@1.0.2"], []]);
+  // No product was asked for; the repair alone brings the one Continue question.
+  expect([run.code, run.installs, run.asked]).toEqual([0, ["@opum-ai/tasks@1.0.2"], [t.CONTINUE]]);
   expect(run.out).toContain("Installed: Tasks.\n");
   expect(run.out).not.toContain(t.alreadyInstalled("tasks", "1.0.2"));
   // Its folder alone, without a manifest, is the same: not a question either.
@@ -892,8 +898,76 @@ test("the platform program is missing after npm ends with 0: the first run alrea
   }
 });
 
+// OCORE-95: an install the manager calls done is "Installed" only when the
+// version that is all there is the step's, and the global folder can be read.
+test("another version after a done install is never Installed, and its plugins aren't asked for", async () => {
+  const run = await setup(["--yes"], { whole: { [PACKAGES.tasks]: "1.0.0" }, agents: [CLAUDE] });
+  expect([run.code, run.installs]).toEqual([6, BOTH]);
+  expect(run.actions).toEqual(["claude marketplace", "claude opum-context"]);
+  expect(run.out).toContain(screen(
+    "Not installed:",
+    "  Opum Tasks: is still 1.0.0, not 1.0.2. To repair it, run:",
+    "    npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+  ));
+  expect(run.out).not.toContain("Installed: Tasks");
+  expect(run.out).toContain("Installed: Context.\n");
+});
+
+test("a global folder that can't be read any more: may not start, never Installed", async () => {
+  const run = await setup(["--yes"], { globalRoot: null });
+  expect([run.code, run.installs]).toEqual([6, BOTH]);
+  expect(run.out).toContain(screen(
+    "Not installed:",
+    "  Opum Tasks: may not start now. To repair it, run:",
+    "    npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+  ));
+  expect(run.out).not.toContain("Installed: Tasks");
+});
+
+// OCORE-95: after a failed add of the marketplace the list still shows none of
+// ours: no plugin is asked for, and each is named with the add command first.
+test("no marketplace after a failed add: no plugin is asked for, each is named", async () => {
+  for (const noMarket of [{ kind: "no-marketplace" as const, timedOut: false, tries: 2 }, { kind: "no-marketplace" as const, timedOut: true, tries: 2 }]) {
+    const run = await setup(["--yes"], { agents: [CLAUDE], actions: { marketplace: noMarket } });
+    expect([run.code, run.installs, run.actions]).toEqual([6, BOTH, ["claude marketplace"]]);
+    const why = noMarket.timedOut ? t.noAnswer(3, 2) : t.agentFailed("claude", 2);
+    expect(run.out).toContain(screen(
+      "Not installed:",
+      `  opum-tasks in Claude Code: ${why}. To try again:`,
+      "    claude add marketplace",
+      "    claude add opum-tasks",
+      `  opum-context in Claude Code: ${why}. To try again:`,
+      "    claude add marketplace",
+      "    claude add opum-context",
+    ));
+  }
+});
+
+test("a failed marketplace add in an agent older than the marketplace asks for is named by version", async () => {
+  const skills = { ...SKILLS, oldest: { claude: "2.1.400" } };
+  const run = await setup(["--yes"], { agents: [CLAUDE], actions: { marketplace: { kind: "no-marketplace", timedOut: false, tries: 2 } }, skills });
+  expect([run.code, run.actions]).toEqual([6, ["claude marketplace"]]);
+  expect(run.out).toContain(screen(
+    "Not installed:",
+    "  opum-tasks in Claude Code: it needs Claude Code 2.1.400 or newer; you have 2.1.358. To update:",
+    "    claude update",
+    "  Then try again:",
+    "    claude add marketplace",
+    "    claude add opum-tasks",
+    "  opum-context in Claude Code: it needs Claude Code 2.1.400 or newer; you have 2.1.358. To update:",
+    "    claude update",
+    "  Then try again:",
+    "    claude add marketplace",
+    "    claude add opum-context",
+  ));
+  // A timeout keeps the ordinary reason: there is no answer to compare with.
+  const slow = await setup(["--yes"], { agents: [CLAUDE], actions: { marketplace: { kind: "no-marketplace", timedOut: true, tries: 2 } }, skills });
+  expect(slow.out).toContain("  opum-tasks in Claude Code: no answer after 3 minutes, tried twice. To try again:");
+  expect(slow.out).not.toContain("or newer");
+});
+
 test("another opum first in PATH is named; this Core by any way is not", async () => {
-  const other = t.otherOpumFirst("1.0.3", "/old/bin/bun", "/g/bin");
+  const other = t.wrap(t.otherOpumFirst("1.0.3", "/old/bin/bun", "/g/bin"));
   for (const opum of ["0.9.0", null]) expect((await setup(["--yes"], { opum })).out).toContain(other);
   expect((await setup(["--yes"], {})).out).not.toContain("another opum");
 });
@@ -1057,5 +1131,244 @@ test("OCORE-93: win32, opum not on PATH, opum.cmd in the manager's folder: the l
     expect(run.out).toEndWith(`${t.stoppedAtQuestion("1.0.3")}\n${t.POWERSHELL}\n`);
   } finally {
     rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+// ---- OCORE-95: the line, the one question, and the repair with Bun ----------
+
+const ALL = { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2", [PACKAGES.tracker]: "1.0.2" };
+const LINE_BOTH = t.wrap(
+  "Setup also adds the plugins to Claude Code and Codex. To choose, stop here and run opum setup --agents claude (or codex), or opum setup --no-agents.\n",
+);
+const LINE_ONE = t.wrap("Setup also adds the plugins to Claude Code. To leave it out, stop here and run opum setup --no-agents.\n");
+
+test("the line names the agents setup will change, and only where something can change", async () => {
+  const run = await setup(["--yes"], { agents: [CLAUDE, CODEX] });
+  expect(run.out).toContain(`Core      1.0.3\n\n${LINE_BOTH}\n`);
+  const one = await setup(["--yes"], { agents: [CLAUDE] });
+  expect(one.out).toContain(LINE_ONE);
+  // One of two with everything already in: only the other is named, and --agents is the way out.
+  const full = { claude: { marketplace: "added" as const, plugins: ["opum-tasks", "opum-context"] } };
+  const half = await setup(["--yes"], { agents: [CLAUDE, CODEX], states: full });
+  expect(half.out).toContain(t.wrap("Setup also adds the plugins to Codex. To leave it out, stop here and run opum setup --agents claude.\n"));
+  expect(half.out).not.toContain("Setup also adds the plugins to Claude Code");
+  // An agent whose marketplace can't be read is not named either.
+  const unread = await setup(["--yes"], { states: { claude: { marketplace: "unreadable" as const, plugins: [] } }, agents: [CLAUDE, CODEX] });
+  expect(unread.out).toContain(t.wrap("Setup also adds the plugins to Codex. To leave it out, stop here and run opum setup --agents claude.\n"));
+  expect(unread.out).not.toContain("Setup also adds the plugins to Claude Code");
+  // --agents and --no-agents leave the line out; --dry-run too.
+  const chosen = await setup(["--yes", "--agents", "codex"], { agents: [CLAUDE, CODEX] });
+  expect(chosen.out).not.toContain("Setup also adds");
+  const none = await setup(["--yes", "--no-agents"], { agents: [CLAUDE, CODEX] });
+  expect(none.out).not.toContain("Setup also adds");
+  const dry = await setup(["--dry-run"], { agents: [CLAUDE, CODEX] });
+  expect(dry.out).not.toContain("Setup also adds");
+  // Nothing to change anywhere: no line.
+  const right = await setup(["--yes"], { installed: ALL, states: full, agents: [CLAUDE] });
+  expect(right.out).not.toContain("Setup also adds");
+  // When setup asks, the line stands right after the header, before the questions.
+  const asked = await setup([], { terminal: true, agents: [CLAUDE], answers: [false, false, false] });
+  expect(asked.out).toContain(`Core      1.0.3\n\n${LINE_ONE}\n`);
+});
+
+test("with only Tracker chosen there is no plugin, so no agent is named", async () => {
+  const run = await setup(["--yes", "--products", "tracker"], { installed: { [PACKAGES.tracker]: "1.0.2" }, agents: [CLAUDE] });
+  expect([run.code, run.installs, run.actions]).toEqual([0, [], []]);
+  expect(run.out).not.toContain("Setup also adds");
+  expect(run.out).toContain("Done. Nothing had to be changed.");
+});
+
+test("the line names an agent when a named skill or a wanted plugin is missing there, and only then", async () => {
+  // Skills named with --skills are plugins too, also without a product that has one.
+  for (const products of ["tracker", "none"]) {
+    const skills = await setup(["--yes", "--products", products, "--skills", "all"], { agents: [CLAUDE] });
+    expect(skills.actions.length).toBeGreaterThan(1);
+    expect(skills.out).toContain("Setup also adds");
+  }
+  // Every product is there, but only the named ones get a plugin.
+  for (const products of ["tracker", "none"]) {
+    const none = await setup(["--yes", "--products", products], { installed: ALL, agents: [CLAUDE] });
+    expect([none.code, none.installs, none.actions]).toEqual([0, [], []]);
+    expect(none.out).not.toContain("Setup also adds");
+  }
+  const states = { claude: { marketplace: "added" as const, plugins: ["opum-tasks"] } };
+  const other = await setup(["--yes", "--products", "tasks"], { installed: ALL, states, agents: [CLAUDE] });
+  expect([other.code, other.actions]).toEqual([0, []]);
+  expect(other.out).not.toContain("Setup also adds");
+});
+
+test("Continue is asked once right before changes no one asked about; No changes nothing", async () => {
+  const states = { claude: { marketplace: "added" as const, plugins: ["opum-tasks"] } };
+  const argv = ["--products", "tasks,context,tracker", "--skills", "none"];
+  const yes = await setup(argv, { terminal: true, installed: ALL, states, agents: [CLAUDE], answers: [true] });
+  expect([yes.code, yes.installs, yes.actions, yes.asked]).toEqual([0, [], ["claude marketplace", "claude opum-context"], [t.CONTINUE]]);
+  const no = await setup(argv, { terminal: true, installed: ALL, states, agents: [CLAUDE], answers: [false] });
+  expect([no.code, no.installs, no.actions, no.asked]).toEqual([0, [], [], [t.CONTINUE]]);
+  expect(no.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+  const stopped = await setup(argv, { terminal: true, installed: ALL, states, agents: [CLAUDE], answers: [null] });
+  expect([stopped.code, stopped.installs, stopped.actions]).toEqual([130, [], []]);
+  expect(stopped.out).toEndWith(t.stoppedAtQuestion("1.0.3"));
+  // Everything already in: no line, no question, nothing started.
+  const full = { claude: { marketplace: "added" as const, plugins: ["opum-tasks", "opum-context"] } };
+  const quiet = await setup(argv, { terminal: true, installed: ALL, states: full, agents: [CLAUDE] });
+  expect([quiet.code, quiet.installs, quiet.actions, quiet.asked]).toEqual([0, [], [], []]);
+  expect(quiet.out).not.toContain("Setup also adds");
+  expect(quiet.out).not.toContain(t.CONTINUE);
+  // A fresh machine asks the product questions and the skill list, and no Continue.
+  const fresh = await setup([], { terminal: true, agents: [CLAUDE], answers: [true, false, false] });
+  expect(fresh.asked.slice(0, 3)).toEqual([t.PRODUCT_QUESTIONS.tasks, t.PRODUCT_QUESTIONS.context, t.PRODUCT_QUESTIONS.tracker]);
+  expect(fresh.asked).not.toContain(t.CONTINUE);
+  // A repair with npm asks Continue too, and says nothing about Bun.
+  const broken = await setup([], { terminal: true, installed: { [PACKAGES.context]: "1.0.2", [PACKAGES.tracker]: "1.0.2" }, halfway: [PACKAGES.tasks] });
+  expect([broken.code, broken.installs, broken.asked]).toEqual([0, ["@opum-ai/tasks@1.0.2"], [t.CONTINUE]]);
+  expect(broken.out).not.toContain("Repairing with Bun");
+});
+
+const BUN: ManagerDetection = { ok: true, manager: "bun" };
+const SENTENCE = t.wrap(t.BUN_FORCE);
+
+test("a repair with Bun says the sentence and asks once; No leaves it out and goes on", async () => {
+  const world: World = { terminal: true, manager: BUN, installed: { [PACKAGES.tracker]: "1.0.2" }, halfway: [PACKAGES.tasks] };
+  const yes = await setup([], { ...world, answers: [true, true] });
+  expect([yes.code, yes.installs]).toEqual([0, ["@opum-ai/tasks@1.0.2", "@opum-ai/context@1.0.2"]]);
+  expect(yes.asked).toEqual([t.PRODUCT_QUESTIONS.context, t.CONTINUE]);
+  expect(yes.out.indexOf(SENTENCE)).toBeLessThan(yes.out.indexOf("Installing"));
+  const no = await setup([], { ...world, answers: [true, false] });
+  expect([no.code, no.installs]).toEqual([6, ["@opum-ai/context@1.0.2"]]);
+  expect(no.out).toContain(t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"));
+  expect(no.out).toContain("Installed: Context.\n");
+  // With only the repair to do, No leaves nothing: the run ends with 0.
+  const only = await setup([], { terminal: true, manager: BUN, installed: ALL, halfway: [PACKAGES.tasks], answers: [false] });
+  expect([only.code, only.installs]).toEqual([0, []]);
+  expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+  // --yes prints the sentence and goes on without asking.
+  const auto = await setup(["--yes"], { manager: BUN, installed: { [PACKAGES.tracker]: "1.0.2" }, halfway: [PACKAGES.tasks] });
+  expect([auto.code, auto.installs, auto.asked]).toEqual([0, ["@opum-ai/tasks@1.0.2", "@opum-ai/context@1.0.2"], []]);
+  expect(auto.out).toContain(SENTENCE);
+  // Without a terminal and without --yes nothing runs at all: exit 2, nothing printed.
+  const pipe = await setup([], { manager: BUN, installed: ALL, halfway: [PACKAGES.tasks] });
+  expect([pipe.code, pipe.err, pipe.out, pipe.installs]).toEqual([2, t.NO_TERMINAL, "", []]);
+  // --dry-run: the sentence stands under the step.
+  const dry = await setup(["--dry-run", "--products", "tasks"], { manager: BUN, installed: { [PACKAGES.context]: "1.0.2" }, halfway: [PACKAGES.tasks] });
+  expect(dry.out).toContain(`  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n${t.bunForceUnderStep()}\n`);
+});
+
+test("No at Continue leaves a product and its plugin out together; without an earlier question it ends everything", async () => {
+  // Claude Code is there and has neither plugin.
+  const states = { claude: { marketplace: "missing" as const, plugins: [] } };
+  // A product question came before (Context was asked for): the other steps go
+  // on, but neither the repair of Tasks nor its plugin is installed.
+  const asked = await setup([], {
+    terminal: true,
+    manager: BUN,
+    installed: { [PACKAGES.tracker]: "1.0.2" },
+    halfway: [PACKAGES.tasks],
+    states,
+    agents: [CLAUDE],
+    answers: [true, false],
+  });
+  expect([asked.code, asked.installs, asked.actions]).toEqual([6, ["@opum-ai/context@1.0.2"], ["claude marketplace", "claude opum-context"]]);
+  expect(asked.out).toContain(t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"));
+  // Nothing was asked before (all products are there): No at the one Continue
+  // question ends everything, in no agent either.
+  const only = await setup(["--products", "tasks,context,tracker", "--skills", "none"], {
+    terminal: true,
+    manager: BUN,
+    installed: ALL,
+    halfway: [PACKAGES.tasks],
+    states,
+    agents: [CLAUDE],
+    answers: [false],
+  });
+  expect([only.code, only.installs, only.actions, only.asked]).toEqual([0, [], [], [t.CONTINUE]]);
+  expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+});
+
+test("No with nothing left to do still lists what isn't installed", async () => {
+  // Context was refused in its question, so the person was asked; No to the
+  // repair of Tasks leaves no step, and the left-out product is named.
+  const run = await setup([], {
+    terminal: true,
+    manager: BUN,
+    installed: { [PACKAGES.tracker]: "1.0.2" },
+    halfway: [PACKAGES.tasks],
+    states: { claude: { marketplace: "added" as const, plugins: ["opum-tasks", "opum-context"] } },
+    agents: [CLAUDE],
+    answers: [false, false],
+  });
+  expect([run.code, run.installs, run.actions]).toEqual([0, [], []]);
+  expect(run.out).toContain(t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"));
+  expect(run.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+});
+
+test("an agent too old for its marketplaces is named by version, not by the unreadable list", async () => {
+  const states = { claude: { marketplace: "unreadable" as const, plugins: [] } };
+  const skills = { ...SKILLS, oldest: { claude: "2.1.400" } };
+  const old = await setup(["--yes"], { states, skills, agents: [CLAUDE] });
+  expect(old.code).toBe(6);
+  expect(old.out).toContain(t.wrap(t.agentTooOld("claude", "2.1.400", "2.1.358")));
+  expect(old.out).not.toContain(t.wrap(t.marketplacesUnread("claude")));
+  // Without a known version the ordinary words stay.
+  const blind = await setup(["--yes"], { states, skills, agents: [{ ...CLAUDE, version: null }] });
+  expect(blind.code).toBe(6);
+  expect(blind.out).toContain(t.wrap(t.marketplacesUnread("claude")));
+  expect(blind.out).not.toContain("or newer");
+  // A list of skills that can't be read: the ordinary words, as today.
+  const noList = await setup(["--yes"], { states, skillsThrow: true, agents: [CLAUDE] });
+  expect(noList.out).toContain(t.wrap(t.marketplacesUnread("claude")));
+});
+
+test("a leftover command in the manager's folder is not elsewhere, however the folder is written", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "ocore95-leftover-")));
+  try {
+    // The command folder reached behind a link, written with a slash at the end.
+    const real = join(base, "real");
+    mkdirSync(real);
+    symlinkSync(real, join(base, "bin"), "dir");
+    mkdirSync(join(base, "lib", "node_modules"), { recursive: true });
+    writeFileSync(join(real, "opum-tasks"), "");
+    const check = (platform: NodeJS.Platform, folder: string, found: string, root: string) =>
+      runChecks({
+        probe: {
+          system: () => ({ platform, os: "X", arch: "x64", nodeVersion: "22.0.0", glibc: true, sudo: false, linuxIds: [] }),
+          version: () => "2.51.0",
+          onPath: () => false,
+          writable: () => true,
+          inProject: () => false,
+          coreVersion: () => "1.0.3",
+          wholeVersion: () => null,
+          present: () => false,
+          where: () => null,
+          commandFolder: () => folder,
+        },
+        installer: {
+          detect: () => ({ ok: true, manager: "npm" }),
+          globalRoot: () => root,
+          installedVersion: () => null,
+          versionInfo: () => null,
+          detectPresence: (id) => (id === "tasks" ? { command: "opum-tasks", path: found, legacy: false } : null),
+        } as Partial<InstallerDeps> as InstallerDeps,
+        agents: { find: async () => ({ kind: "found", agents: [] }), state: async () => null, command: () => "", run: async () => ({ kind: "done" }) },
+      });
+    const missing = { kind: "missing" };
+    expect(await check("linux", `${join(base, "bin")}/`, join(real, "opum-tasks"), join(base, "lib", "node_modules"))).toMatchObject({
+      ok: true,
+      facts: { products: [missing, missing, missing] },
+    });
+    // A command of ours that lies in another place stays elsewhere.
+    mkdirSync(join(base, "other"));
+    expect(await check("linux", `${join(base, "bin")}/`, join(base, "other", "opum-tasks"), join(base, "lib", "node_modules"))).toMatchObject({
+      ok: true,
+      facts: { products: [{ kind: "elsewhere" }, missing, missing] },
+    });
+    // On Windows the capitals don't matter; the real folder is written another way.
+    mkdirSync(join(base, "win", "bin"), { recursive: true });
+    writeFileSync(join(base, "win", "bin", "opum-tasks"), "");
+    expect(await check("win32", `${join(base, "win", "BIN")}/`, join(base, "win", "bin", "opum-tasks"), join(base, "win", "lib", "node_modules"))).toMatchObject({
+      ok: true,
+      facts: { products: [missing, missing, missing] },
+    });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

@@ -19,8 +19,9 @@ opum setup
 
 `opum setup` checks the computer, asks before it installs, installs the products
 and, if Claude Code or Codex is there, their plugins and the skills you choose.
-You can run it again at any time. `--yes` doesn't ask, `--dry-run` shows the
-steps and changes nothing, and `opum setup --help` lists the options.
+It also adds the plugins to every Claude Code and Codex it finds; `--agents`
+chooses. You can run it again at any time. `--yes` doesn't ask, `--dry-run`
+shows the steps and changes nothing, and `opum setup --help` lists the options.
 
 To install a single product instead:
 
