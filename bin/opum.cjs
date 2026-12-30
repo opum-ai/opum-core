@@ -27,7 +27,7 @@ async function setup(args) {
 
 try {
   // update waits for npm after Ctrl-C, so it answers later.
-  if (argv[0] === "update") runUpdate().then((code) => (process.exitCode = code), failed);
+  if (argv[0] === "update") runUpdate(argv.slice(1)).then((code) => (process.exitCode = code), failed);
   else if (argv[0] === "setup") setup(argv.slice(1)).then((code) => (process.exitCode = code), failed);
   else process.exitCode = main(argv);
 } catch (error) {

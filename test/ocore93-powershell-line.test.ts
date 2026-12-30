@@ -186,7 +186,7 @@ async function update(pairs: boolean, isOpumCmd: () => boolean, platform: NodeJS
     prepare: () => async () => ({ outcome: "stopped", status: null, stdout: "", stderr: "", ending: "own", tries: 1 }),
     answers: () => false,
   };
-  const code = await runUpdate(io, launcher, installer, isOpumCmd);
+  const code = await runUpdate([], io, launcher, installer, isOpumCmd);
   return { code, out, err };
 }
 

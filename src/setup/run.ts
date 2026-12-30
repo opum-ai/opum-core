@@ -16,7 +16,7 @@ import {
 import { isNewerVersion } from "../installer/install.js";
 import { opumCmdInManagerFolder, watchOpum } from "../installer/powershell.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
-import { managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
+import { installEnv, managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
 import { exitCodes } from "../contract/exit-codes.js";
 import { LaunchRefusedError, planLaunch } from "../launcher/presence.js";
 import { startProgramAsync, type AsyncStartResult } from "../launcher/start-program.js";
@@ -31,8 +31,10 @@ import type {
   AgentId,
   Facts,
   OtherTool,
+  PickItem,
   Plan,
   ProductId,
+  Questions,
   SetupDeps,
   SetupIo,
   SetupOptions,
@@ -62,6 +64,8 @@ interface Marketplaces {
   readonly elsewhere: Set<AgentId>;
   /** The list of marketplaces couldn't be read, and something was chosen for the agent. */
   readonly unread: Set<AgentId>;
+  /** The agent is too old for the marketplace: what to say instead of `marketplacesUnread`. */
+  readonly tooOld: Map<AgentId, string>;
   /** Something chosen for the agent isn't there and has no line under `Not installed`. */
   readonly unmet: Set<AgentId>;
 }
@@ -102,6 +106,8 @@ interface Selection {
   bunless: boolean;
   /** Lines under `Not installed`. */
   readonly missing: string[];
+  /** Whether a question was put to the person while the choices were made. */
+  asked: boolean;
 }
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
@@ -189,8 +195,18 @@ async function checkAndInstall(
   const refusal = wrongSkill(options, list, agents);
   if (refusal !== null) return complain(refusal, exitCodes.usage);
 
-  if (!options.dryRun) say(header(facts, options.agents?.length !== 0));
-  const chosen = await choose(options, ask, facts, agents, list, deps, say);
+  const questions = ask ? deps.openQuestions() : null;
+  if (!options.dryRun) {
+    say(header(facts, options.agents?.length !== 0));
+    // Rule 1 (OCORE-95): right after the header, the line that says what setup
+    // will change in the agents that were neither chosen nor left out.
+    const changed = changeableAgents(facts, agents, options, list);
+    if (changed.length > 0) {
+      say(texts.agentsLine(changed, agents));
+      say("\n");
+    }
+  }
+  const chosen = await choose(options, facts, agents, list, deps, say, questions);
   if (chosen === null) return stoppedEarly();
 
   // After one unread answer no further product is planned, once its message has been said.
@@ -201,7 +217,7 @@ async function checkAndInstall(
     told = !planned.ok && lookups.dead();
     return planned;
   };
-  const plan = makePlan(facts, { ...chosen, agents }, find);
+  let plan = makePlan(facts, { ...chosen, agents }, find);
   if (plan.outOfStep.length > 0) {
     const members = plan.outOfStep.map(({ id }) => KNOWN_MODULES.find((module) => module.id === id) as (typeof KNOWN_MODULES)[number]);
     io.stderr.write(texts.wrap(outOfStep(members, plan.outOfStep.map(({ version }) => version))));
@@ -219,6 +235,58 @@ async function checkAndInstall(
       if (state?.marketplace === "elsewhere") say(texts.pointsElsewhere(id, unmet));
     }
     return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
+  }
+
+  // OCORE-95: before the first change, the Bun `--force` repairs are said, and one
+  // Continue question asks, when no earlier question covered what the plan changes.
+  const forcedSteps = plan.steps.filter(
+    (step): step is Extract<Step, { kind: "product" }> => step.kind === "product" && step.args.includes("--force"),
+  );
+  if (forcedSteps.length > 0) say(texts.BUN_FORCE);
+  if (questions !== null) {
+    // The repair with Bun is asked about also when questions were asked before;
+    // everything else is asked about only when nothing was.
+    if (forcedSteps.length > 0 || (!chosen.asked && planChanges(facts, plan))) {
+      const answer = await questions.confirm(texts.CONTINUE);
+      // Ctrl-C right after the answer is close()'s to report; either way nothing starts.
+      const late = questions.close() === "stopped";
+      if (answer === null || late) return stoppedEarly();
+      if (!answer) {
+        // The repairs with Bun are left out and the other steps go on when an
+        // earlier question covered them (OCORE-95). Without one, Continue was
+        // the only question the person got, and No ends everything.
+        if (forcedSteps.length > 0 && chosen.asked) {
+          for (const step of forcedSteps)
+            chosen.missing.push(
+              texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[step.id]}`, texts.bunRepairLeftOut, `bun ${step.args.join(" ")}`),
+            );
+          const dropped = new Set<Step>(forcedSteps);
+          // The plugin of a left-out product isn't installed either, as after
+          // a failed install; an agent's marketplace step goes too when no
+          // plugin step of that agent is left.
+          const names = new Set(forcedSteps.flatMap((step) => (PRODUCT_PLUGINS[step.id] === undefined ? [] : [PRODUCT_PLUGINS[step.id] as string])));
+          for (const step of plan.steps)
+            if (step.kind === "agent" && step.action.kind === "plugin" && names.has(step.action.name)) dropped.add(step);
+          for (const step of plan.steps)
+            if (
+              step.kind === "agent" &&
+              step.action.kind === "marketplace" &&
+              !plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin" && !dropped.has(later))
+            )
+              dropped.add(step);
+          plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
+          if (plan.steps.length === 0) {
+            if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
+            say(texts.NOTHING_CHANGED);
+            return exitCodes.success;
+          }
+        } else {
+          if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
+          say(texts.NOTHING_CHANGED);
+          return exitCodes.success;
+        }
+      }
+    }
   }
 
   const installed = await installProducts(facts, plan, chosen, deps, io, ask, stopped);
@@ -294,14 +362,23 @@ async function installProducts(
       }
       return null;
     }
-    // npm and Bun can say they worked and leave a command that doesn't answer.
-    const root = result.outcome === "done" && step.kind === "product" ? deps.installer.globalRoot(tool) : null;
-    if (step.kind === "product" && root !== null && deps.probe.wholeVersion(tool, root, packageName(step.id)) === null) {
-      say("\n");
-      chosen.missing.push(texts.mayNotStart(name, repair));
-      without.add(PRODUCT_PLUGINS[step.id] ?? "");
+    // npm and Bun can say they worked and leave another version, none, or a
+    // command that doesn't answer (OCORE-95): none of that is ever "Installed".
+    if (step.kind === "product" && result.outcome === "done") {
+      const root = deps.installer.globalRoot(tool);
+      const whole = root === null ? null : deps.probe.wholeVersion(tool, root, packageName(step.id));
+      if (whole === null || whole !== step.version) {
+        say("\n");
+        chosen.missing.push(
+          whole === null ? texts.mayNotStart(name, repair) : texts.stillAt(name, whole, step.version, repair),
+        );
+        without.add(PRODUCT_PLUGINS[step.id] ?? "");
+      } else {
+        say(`${step.version}\n`);
+        done.push(short);
+      }
     } else if (result.outcome === "done") {
-      say(step.kind === "product" ? `${step.version}\n` : texts.DONE_STEP);
+      say(texts.DONE_STEP);
       done.push(short);
       if (step.kind === "bun") olderBun = olderBunThan(deps);
     } else {
@@ -360,6 +437,47 @@ function wantedPlugins(chosen: Selection, agent: AgentId, without: ReadonlySet<s
   ];
 }
 
+/** Rule 1 (OCORE-95): is the product named, or may it still be chosen? A product that is there but not named with --products gets no plugin. */
+function thereOrChosen(options: SetupOptions, facts: Facts, id: ProductId): boolean {
+  return facts.products.some((product) => product.id === id) && (options.products === null || options.products.includes(id));
+}
+
+/**
+ * Rule 1 (OCORE-95): the agents setup will change something in, without being
+ * asked. An agent whose marketplace can't be read or points elsewhere is not
+ * among them: setup changes nothing there.
+ */
+function changeableAgents(facts: Facts, agents: readonly AgentId[], options: SetupOptions, list: List | null): readonly AgentId[] {
+  if (options.agents !== null || agents.length === 0) return [];
+  const wanted = new Set(PRODUCT_ORDER.filter((id) => thereOrChosen(options, facts, id)).flatMap((id) => PRODUCT_PLUGINS[id] ?? []));
+  const named = options.skills;
+  const skills = list?.kind === "read" && named !== null ? list.skills.filter((skill) => !skill.held && (named === "all" || named.includes(skill.name))) : [];
+  return agents.filter((id) => {
+    const state = facts.states[id] ?? null;
+    if (state?.marketplace === "elsewhere" || state?.marketplace === "unreadable") return false;
+    // A plugin of a wanted product, or a skill named with --skills, is missing.
+    const names = [...wanted, ...skills.filter((skill) => skill.agents.includes(id)).map((skill) => skill.name)];
+    return names.some((name) => !state?.plugins.includes(name));
+  });
+}
+
+/** Rule 2 (OCORE-95): what the one Continue question is asked for. */
+function planChanges(facts: Facts, plan: Plan): boolean {
+  return plan.steps.some((step) => {
+    if (step.kind === "agent") {
+      if (step.action.kind === "plugin") return true;
+      // A marketplace that is there would only be refreshed, and today's run
+      // refreshes it only when a plugin of the agent is to be installed.
+      if (facts.states[step.agent]?.marketplace === "added")
+        return plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin");
+      return true;
+    }
+    if (step.kind === "product")
+      return facts.products.some((state) => state.id === step.id && state.kind === "broken");
+    return false;
+  });
+}
+
 /** The agents side by side; within one, one step after another. */
 async function installPlugins(
   facts: Facts,
@@ -373,7 +491,7 @@ async function installPlugins(
   signalled: () => Promise<boolean>,
 ): Promise<{ readonly stopped: Halt | null; readonly outcomes: ReadonlyMap<AgentId, readonly string[]>; readonly marketplaces: Marketplaces }> {
   const outcomes = new Map<AgentId, string[]>();
-  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), unmet: new Set() };
+  const marketplaces: Marketplaces = { updated: new Set(), stale: new Set(), elsewhere: new Set(), unread: new Set(), tooOld: new Map(), unmet: new Set() };
   let stopped: Halt | null = null;
   let asked = list === null ? undefined : Promise.resolve<SkillList>(list);
   /** Why an agent failed, when it is older than the marketplace asks for. The list is read now if it wasn't. */
@@ -423,6 +541,27 @@ async function installPlugins(
         if (result.kind === "elsewhere") return pointsAway(steps.slice(at));
         if (action.kind === "marketplace") {
           if (result.kind === "done" && result.alsoUpdated) marketplaces.updated.add(id);
+          if (result.kind === "no-marketplace") {
+            // The add didn't take and the list still shows no marketplace of
+            // ours: no plugin is asked for, and each is not installed, with
+            // the add command first (OCORE-95). An agent older than the
+            // marketplace asks for is named by its version, as for a plugin.
+            const old = result.timedOut ? null : await tooOld(id, agent.version);
+            // `tooOld` can read the list of skills, which takes seconds: a
+            // stop in that time is not lost, even when this was the last step.
+            if (!result.timedOut && (await signalled())) {
+              stopped ??= { underWay: null };
+              return;
+            }
+            const why = old ?? (result.timedOut ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries));
+            const add = `${again}\n    `;
+            for (const later of steps.slice(at + 1))
+              if (later.action.kind === "plugin")
+                chosen.missing.push(
+                  texts.notInstalled(texts.pluginIn(later.action.name, id), why, `${add}${deps.agents.command(id, later.action)}`),
+                );
+            return;
+          }
           unrefreshed = result.kind === "failed" || result.kind === "timed-out";
           if (unrefreshed && !refresh) addFirst = `${again}\n    `;
           continue;
@@ -453,7 +592,17 @@ async function installPlugins(
     if (state.marketplace === "elsewhere") {
       marketplaces.elsewhere.add(id);
       for (const name of absent) chosen.missing.push(texts.notInstalled(texts.pluginIn(name, id), texts.marketplaceElsewhere));
-    } else if (absent.length > 0) marketplaces.unread.add(id);
+    } else if (absent.length > 0) {
+      // OCORE-95: an agent too old for the marketplace is named by its version.
+      const old = await tooOld(id, facts.agents.find((found) => found.id === id)?.version ?? null);
+      // `tooOld` can read the list of skills: a stop in that time is not lost.
+      if (await signalled()) {
+        stopped ??= { underWay: null };
+        break;
+      }
+      marketplaces.unread.add(id);
+      if (old !== null) marketplaces.tooOld.set(id, old);
+    }
     if (absent.length > 0) marketplaces.unmet.add(id);
   }
   return { stopped, outcomes, marketplaces };
@@ -483,18 +632,35 @@ function header(facts: Facts, looked: boolean): string {
   );
 }
 
-/** The products and skills, from the options or the answers. Null when stopped. */
+/**
+ * The products and skills, from the options or the answers. Null when stopped.
+ * `questions` was opened by the caller, which asks the Continue question later;
+ * the wrapper here also records that a question was put to the person.
+ */
 async function choose(
   options: SetupOptions,
-  ask: boolean,
   facts: Facts,
   agents: readonly AgentId[],
   list: List | null,
   deps: SetupDeps,
   say: (text: string) => void,
+  questions: Questions | null,
 ): Promise<Selection | null> {
-  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [] };
-  const questions = ask ? deps.openQuestions() : null;
+  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [], asked: false };
+  const ask =
+    questions === null
+      ? null
+      : {
+          confirm: async (question: string): Promise<boolean | null> => {
+            chosen.asked = true;
+            return questions.confirm(question);
+          },
+          pick: async (listText: string, items: readonly PickItem[]): Promise<readonly string[] | null> => {
+            chosen.asked = true;
+            return questions.pick(listText, items);
+          },
+          close: () => questions.close(),
+        };
   /** A stop can come after the last answer and before close(). */
   let late = false;
   try {
@@ -504,8 +670,8 @@ async function choose(
       // `--dry-run` lists what is there under "Already right".
       if (!options.dryRun) say(productLine(state));
       let wanted = true;
-      if (state.kind === "missing" && options.products === null && questions !== null) {
-        const answer = await questions.confirm(texts.PRODUCT_QUESTIONS[id]);
+      if (state.kind === "missing" && options.products === null && ask !== null) {
+        const answer = await ask.confirm(texts.PRODUCT_QUESTIONS[id]);
         if (answer === null) return null;
         wanted = answer;
       }
@@ -517,8 +683,8 @@ async function choose(
     if (chosen.products.includes("tracker") && wantsTracker && !bunSuffices(facts.bunVersion)) {
       // Setup installs Bun only with a manager it can use.
       const noNpm = facts.manager.usable && facts.manager.name === "bun" && !deps.probe.onPath("npm");
-      const asked = facts.manager.usable && !noNpm ? questions : null;
-      const answer = asked === null ? false : await asked.confirm(texts.bunQuestion(facts.bunVersion));
+      const bunAsked = facts.manager.usable && !noNpm ? ask : null;
+      const answer = bunAsked === null ? false : await bunAsked.confirm(texts.bunQuestion(facts.bunVersion));
       if (answer === null) return null;
       chosen.installBun = answer;
       if (!answer) {
@@ -531,7 +697,7 @@ async function choose(
           say(texts.BUN_WITHOUT_NPM);
         } else if (options.products !== null)
           chosen.missing.push(texts.notInstalled("Opum Tracker", texts.needsBun, `${texts.npmCommand(platform)} ${texts.BUN_INSTALL_ARGS.join(" ")}\n    opum add tracker`));
-        else say(asked === null ? texts.bunLeftOut(platform) : texts.bunRefused(platform));
+        else say(bunAsked === null ? texts.bunLeftOut(platform) : texts.bunRefused(platform));
       }
     }
 
@@ -549,17 +715,17 @@ async function choose(
         for (const name of names) chosen.missing.push(texts.notInstalled(name, texts.skillsUnread, `opum setup --skills ${name}`));
       }
       if (list !== null && list.kind !== "read") say(unreadable(list, facts));
-    } else if (questions !== null && list !== null) {
+    } else if (ask !== null && list !== null) {
       if (list.kind !== "read") say(unreadable(list, facts));
       else {
-        const picked = await pickSkills(list, facts, agents, questions, say);
+        const picked = await pickSkills(list, facts, agents, ask, say);
         if (picked === null) return null;
         chosen.skills.push(...picked);
       }
     }
   } finally {
     // While the terminal is read, Ctrl-C is not a signal.
-    late = questions?.close() === "stopped";
+    late = ask?.close() === "stopped";
   }
   return late ? null : chosen;
 }
@@ -606,11 +772,14 @@ async function pickSkills(
 function dryRun(facts: Facts, plan: Plan, deps: SetupDeps): string {
   const manager = facts.manager.usable && facts.manager.name === "bun" ? "bun" : texts.npmCommand(facts.system.platform);
   const npm = texts.npmCommand(facts.system.platform);
-  const commands = plan.steps.map((step) =>
-    step.kind === "agent"
-      ? deps.agents.command(step.agent, step.action)
-      : `${step.kind === "bun" ? npm : manager} ${step.args.join(" ")}`,
-  );
+  const commands = plan.steps.map((step) => {
+    const command =
+      step.kind === "agent"
+        ? deps.agents.command(step.agent, step.action)
+        : `${step.kind === "bun" ? npm : manager} ${step.args.join(" ")}`;
+    // Rule 3 (OCORE-95): under a Bun `--force` step the sentence stands there.
+    return step.kind === "product" && step.args.includes("--force") ? `${command}\n${texts.bunForceUnderStep()}` : command;
+  });
   const right = plan.right.map((state) =>
     state.kind === "elsewhere" ? `Opum ${texts.PRODUCT_NAMES[state.id]} at ${state.path}` : `Opum ${texts.PRODUCT_NAMES[state.id]}${"version" in state ? ` ${state.version}` : ""}`,
   );
@@ -698,7 +867,7 @@ function lastScreen(
     if (plugged.includes("codex") && paned.length > 0) text += texts.codexPanes(paned);
   }
   for (const id of agents) {
-    if (marketplaces.unread.has(id)) text += texts.marketplacesUnread(id);
+    if (marketplaces.unread.has(id)) text += marketplaces.tooOld.get(id) ?? texts.marketplacesUnread(id);
     if (marketplaces.elsewhere.has(id)) text += texts.pointsElsewhere(id, marketplaces.unmet.has(id));
     if (marketplaces.stale.has(id)) text += texts.refreshFailed(id, outcomes.get(id) ?? []);
     if (marketplaces.updated.has(id)) text += texts.alsoUpdated(id);
@@ -747,7 +916,7 @@ export function realSetupDeps(packageRoot: string, lookup: Partial<ManagerEnv> =
         const planned = planLaunch(file, manager === "npm" ? [...args, ...NPM_INSTALL_LIMITS] : args, env);
         const windowsVerbatimArguments = planned.windowsVerbatimArguments ?? false;
         // Core's own folder, so that a project's .npmrc can't redirect it.
-        return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, neverForce: watch, windowsVerbatimArguments }, env);
+        return () => startProgramAsync(planned.file, planned.argv, { cwd: packageRoot, neverForce: watch, windowsVerbatimArguments }, installEnv(manager, env));
       } catch (error) {
         if (!(error instanceof LaunchRefusedError)) throw error;
         const { message } = error;

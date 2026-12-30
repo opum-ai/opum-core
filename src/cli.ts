@@ -14,6 +14,7 @@ import {
 } from "./launcher/presence.js";
 import { startFolderGone, startProgram } from "./launcher/start-program.js";
 import {
+  acceptedSet,
   addModule,
   listInstalled,
   realInstallerDeps,
@@ -74,6 +75,17 @@ Commands:
 Options:
   --version        Print the version
   --help           Print this help
+`;
+
+const ADD_HELP = `Usage: opum add <module>
+
+Installs a module. The modules: ${acceptedSet()}
+`;
+
+const UPDATE_HELP = `Usage: opum update
+
+Moves each installed product to its latest version. It doesn't update Opum Core itself;
+it names the command for that when a newer Core is out.
 `;
 
 /** The version in this package's own package.json, read at run time. */
@@ -137,17 +149,36 @@ const defaultInstallerDeps: InstallerDeps & WaitingDeps = realInstallerDeps({
 });
 
 /**
+ * `opum update`'s own arguments, before anything starts (OCORE-95): `--help`
+ * and `-h` print the help, any other argument is refused. Null means: update.
+ */
+export function updateArgs(args: readonly string[], io: CliIo): number | null {
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+    io.stdout.write(UPDATE_HELP);
+    return 0;
+  }
+  if (args.length > 0) {
+    io.stderr.write("opum: opum update takes no arguments.\nopum: usage: opum update\n");
+    return 2;
+  }
+  return null;
+}
+
+/**
  * The `opum update` of the command: it waits for npm after Ctrl-C, so it answers later (OCORE-92).
  * OCORE-93: the PowerShell line ends the run when it printed an `opum` command and the
  * installed `opum` is a .cmd file; exit codes stay as they are. `isOpumCmd` is the
  * made-up-lookups seam for tests; the real one is {@link installedOpumIsCmd}.
  */
 export async function runUpdate(
+  args: readonly string[] = [],
   io: CliIo = { stdout: process.stdout, stderr: process.stderr },
   deps: LauncherDeps = defaultDeps,
   installer: InstallerDeps & WaitingDeps = defaultInstallerDeps,
   isOpumCmd: () => boolean = () => installedOpumIsCmd(installer.platform ?? process.platform, installer),
 ): Promise<number> {
+  const asked = updateArgs(args, io);
+  if (asked !== null) return asked;
   if (folderIsGone(io, deps)) return 1;
   const watched = watchOpum(io, installer.platform ?? process.platform, isOpumCmd);
   try {
@@ -169,7 +200,7 @@ export function setupFolderGone(
   io: CliIo = { stdout: process.stdout, stderr: process.stderr },
   deps: LauncherDeps = defaultDeps,
 ): boolean {
-  return !args.includes("--help") && folderIsGone(io, deps);
+  return !args.includes("--help") && !args.includes("-h") && folderIsGone(io, deps);
 }
 
 /**
@@ -185,7 +216,7 @@ export function main(
   installer: InstallerDeps = defaultInstallerDeps,
 ): number {
   const [command, ...rest] = argv;
-  if (!/^(--help|-h|--version|-v)$/.test(command ?? "") && folderIsGone(io, deps)) return 1;
+  if (!/^(--help|-h|--version|-v|update)$/.test(command ?? "") && folderIsGone(io, deps)) return 1;
   switch (command) {
     case undefined:
       return listModules(io, deps);
@@ -201,14 +232,22 @@ export function main(
       return listInstalled(io, installer);
     case "add": {
       const [id, ...extra] = rest;
+      if ((id === "--help" || id === "-h") && extra.length === 0) {
+        io.stdout.write(ADD_HELP);
+        return 0;
+      }
       if (id === undefined || extra.length > 0) {
         io.stderr.write("opum: usage: opum add <module>\n");
         return 2;
       }
       return addModule(id, io, installer);
     }
-    case "update":
+    case "update": {
+      const asked = updateArgs(rest, io);
+      if (asked !== null) return asked;
+      if (folderIsGone(io, deps)) return 1;
       return updateAll(io, installer);
+    }
     case "setup":
       // Setup waits for answers and downloads, and this function answers at once (plan 3.2).
       io.stderr.write(NOT_FROM_MAIN);

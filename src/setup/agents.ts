@@ -164,7 +164,13 @@ export function createAgents(options: ProgramOptions): Agents {
     return [agent, ...args].join(" ");
   };
 
-  const outcome = (result: AsyncStartResult): ActionResult =>
+  /** What a finished call ends in; a stopped one throws before it gets here. */
+  type CallOutcome =
+    | { readonly kind: "done" }
+    | { readonly kind: "failed"; readonly tries: number }
+    | { readonly kind: "timed-out"; readonly tries: number };
+
+  const outcome = (result: AsyncStartResult): CallOutcome =>
     result.outcome === "done"
       ? { kind: "done" }
       : { kind: result.outcome === "timed-out" ? "timed-out" : "failed", tries: result.tries };
@@ -180,7 +186,16 @@ export function createAgents(options: ProgramOptions): Agents {
   const refresh = async (agent: AgentFound): Promise<ActionResult> => {
     const where = await marketplace(agent.id, agent.path);
     if (where === "elsewhere" || where === "unreadable") return { kind: where };
-    if (where === "missing") return outcome(await call(agent.path, ADD, download));
+    if (where === "missing") {
+      const added = outcome(await call(agent.path, ADD, download));
+      if (added.kind === "done") return added;
+      // The add can have taken despite its answer: the list is read again, and
+      // only a marketplace that now shows ours lets the plugins go on (OCORE-95).
+      const again = await marketplace(agent.id, agent.path);
+      return again === "added"
+        ? { kind: "done" }
+        : { kind: "no-marketplace", timedOut: added.kind === "timed-out", tries: added.tries };
+    }
     const before = await installed(agent.id, agent.path);
     const updated = outcome(await call(agent.path, UPDATE[agent.id], { timeoutMs: LIST_LIMIT_MS }));
     if (updated.kind !== "done") return updated;
