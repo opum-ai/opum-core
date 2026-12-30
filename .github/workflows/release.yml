@@ -218,6 +218,13 @@ jobs:
         if: inputs.candidate_run_id == ''
         shell: bash
         run: node scripts/assert-npm-stage.mjs
+      # OCORE-102: the test suite starts install.sh in these shells; ci.yml installs them the same way.
+      - name: Install the shells the install script is tested in
+        if: inputs.candidate_run_id == ''
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh busybox
       - name: Install, typecheck, test and build on dev's own manifest
         if: inputs.candidate_run_id == ''
         shell: bash
@@ -379,6 +386,12 @@ jobs:
       - name: Assert the pinned npm is the installed toolchain (G2)
         shell: bash
         run: node scripts/assert-npm-stage.mjs
+      # OCORE-102: the test suite starts install.sh in these shells; ci.yml installs them the same way.
+      - name: Install the shells the install script is tested in
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh busybox
       - name: Install, typecheck, test and build on the committed manifest
         shell: bash
         run: |

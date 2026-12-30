@@ -1731,6 +1731,25 @@ describe("the text of install.sh", () => {
   });
 });
 
+// OCORE-102: the candidate of 1.0.3 was red because release.yml ran the suite on a machine without zsh.
+test("every job that runs the whole test suite installs the shells first, under the same condition", () => {
+  const folder = join(root, ".github/workflows");
+  const suites: string[] = [];
+  for (const file of readdirSync(folder)) {
+    const { jobs } = Bun.YAML.parse(readFileSync(join(folder, file), "utf8")) as {
+      jobs: Record<string, { steps?: { run?: string; if?: string }[] }>;
+    };
+    for (const [name, { steps = [] }] of Object.entries(jobs)) {
+      const suite = steps.findIndex((step) => /^\s*bun (run )?test\s*$/m.test(step.run ?? ""));
+      if (suite < 0) continue;
+      suites.push(`${file} ${name}`);
+      const shells = steps.findIndex((step) => step.run === "sudo apt-get update\nsudo apt-get install -y zsh busybox\n");
+      expect({ file, name, before: shells >= 0 && shells < suite, if: steps[shells]?.if }).toEqual({ file, name, before: true, if: steps[suite]!.if });
+    }
+  }
+  expect(suites.sort()).toEqual(["ci.yml source-gates", "release.yml candidate", "release.yml package"]);
+});
+
 test("CI runs the script's checks in jobs that are already required", async () => {
   const ci = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as {
     jobs: Record<string, { steps: { run?: string; if?: string }[] }>;

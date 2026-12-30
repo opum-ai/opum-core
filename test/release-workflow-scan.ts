@@ -169,6 +169,8 @@ export const PROOF_RUN = "gh api \"repos/$REPO/actions/workflows/ci.yml/runs?hea
 export const PROOF_ENV = { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", SHA: "${{ github.sha }}" };
 /** OCORE-40: the candidate job's run texts, pinned byte for byte so `|| true` cannot soften a check. */
 export const CANDIDATE_HEAD_RUN = 'test "$(git rev-parse HEAD)" = "$PROVEN"\ntest "$PROVEN" = "$GITHUB_SHA"\n';
+/** OCORE-102: the shells the test suite starts install.sh in, installed before it as in ci.yml. */
+export const TEST_SHELLS_RUN = "sudo apt-get update\nsudo apt-get install -y zsh busybox\n";
 export const CANDIDATE_BUILD_RUN = "bun install --frozen-lockfile --ignore-scripts\nbun run typecheck\nbun test\nbun run build\nnode scripts/check-package.mjs\n";
 export const CANDIDATE_PREPARE_RUN = 'node scripts/prepare-release-manifest.mjs "$VERSION"';
 export const CANDIDATE_CHECK_RUN = 'node scripts/check-package.mjs --release "$VERSION"\nnode scripts/smoke-packed.mjs\n';
@@ -191,6 +193,7 @@ export const CANDIDATE_BODY: Want[] = [
   { run: "npm install -g npm@12.2.3 --ignore-scripts" },
   // OCORE-43 N5: the pin is asserted, not assumed.
   { run: "node scripts/assert-npm-stage.mjs" },
+  { run: TEST_SHELLS_RUN },
   { run: CANDIDATE_BUILD_RUN },
   { run: CANDIDATE_PREPARE_RUN, env: { VERSION: VERSION_EXPR } },
   { run: CANDIDATE_CHECK_RUN, env: { VERSION: VERSION_EXPR } },
@@ -242,6 +245,7 @@ export const PACKAGE_BODY: Want[] = [
   { uses: SETUP_NODE, if: GUARD_PACK, with: { "node-version": 22 } },
   { run: PACKAGE_NPM_PIN_RUN, if: GUARD_PACK },
   { run: "node scripts/assert-npm-stage.mjs", if: GUARD_PACK },
+  { run: TEST_SHELLS_RUN, if: GUARD_PACK },
   { run: PACKAGE_BUILD_RUN, if: GUARD_PACK },
   { run: CANDIDATE_PREPARE_RUN, if: GUARD_PACK, env: { VERSION: VERSION_EXPR } },
   { run: PACKAGE_CHECK_RUN, if: GUARD_PACK, env: { VERSION: VERSION_EXPR } },
