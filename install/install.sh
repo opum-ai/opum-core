@@ -824,7 +824,9 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     if [ -f "$opum_root/@opum-ai/core/package.json" ]; then
       if [ -f "$opum_entry" ]; then
         opum_find_command
-        if opum_ask_version "$opum_command_file" && opum_ask_setup "$opum_command_file"; then
+        opum_ask_version "$opum_command_file"
+        # Core has setup since 1.0.3; an older one is healthy when it says its version.
+        if [ -n "$opum_answer" ] && { opum_version_less "$opum_answer" 1.0.3 || opum_ask_setup "$opum_command_file"; }; then
           opum_have=$opum_answer
         fi
       fi
@@ -837,9 +839,9 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
         "Its global folder is $opum_root"
     fi
     opum_lookup
-    # The registry's answer below the oldest Core with setup only stands when an
-    # installed, healthy Core is newer: there is nothing to install here otherwise.
-    if opum_version_less "$opum_want" 1.0.3 && { [ -z "$opum_have" ] || opum_version_less "$opum_have" "$opum_want"; }; then
+    # The registry's answer below the oldest Core with setup only stands when the
+    # installed, healthy Core has setup itself: there is nothing to start otherwise.
+    if opum_version_less "$opum_want" 1.0.3 && { [ -z "$opum_have" ] || opum_version_less "$opum_have" 1.0.3; }; then
       opum_stop text_registry_old "$opum_want" 1.0.3
     fi
     # An installed, healthy Core that is at least the wanted one stays, as the same does.
@@ -879,7 +881,7 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       if [ "$opum_tool" = npm ]; then
         # npm never installs with force, whatever its settings say: a foreign command
         # in the folder stays byte for byte.
-        (cd / && npm_config_force=false "$opum_bin" install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
+        (cd / && npm_config_force=false "$opum_bin" install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       else
         (cd / && "$opum_bin" add -g --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       fi

@@ -68,12 +68,11 @@ case "$1 $2" in
     for last; do :; done
     if [ -n "$STUB_FORCE_LOG" ]; then echo "force=\${npm_config_force-}" >> "$STUB_LOG"; fi
     if [ -n "$STUB_FOREIGN" ] && [ -f "${prefix}/bin/opum" ]; then
-      if [ "\${npm_config_force-}" != false ]; then
-        /bin/rm -f "${prefix}/bin/opum"
-      else
-        echo "npm error EEXIST: file already exists" >&2
-        exit 1
-      fi
+      # As npm: the command line wins, then either spelling of the setting that says yes.
+      case " $* | \${NPM_CONFIG_FORCE-} | \${npm_config_force-true} " in
+        *" --no-force "* | *" |  | false ") echo "npm error EEXIST: file already exists" >&2; exit 1 ;;
+      esac
+      /bin/rm -f "${prefix}/bin/opum"
     fi
     if [ -n "$STUB_FAIL" ]; then echo "npm error boom" >&2; exit 1; fi
     core="${prefix}/lib/node_modules/@opum-ai/core"
@@ -330,12 +329,14 @@ describe.skipIf(!posixHost).concurrent("install.sh stops and changes nothing (S3
 });
 
 const calls = (m: Fixture) => m.log().filter((line) => !/ (--version|root|prefix|view|pm) /.test(`${line.split(" | ")[0]} `));
+/** Core 1.0.0 to 1.0.2 know no setup, as the real ones. */
+const OLD_CORE = `[ "$1" != setup ] || { echo 'opum: unknown command "setup"' >&2; exit 2; }; `;
 const core = (m: Fixture, version: string) => {
   const dir = join(m.fx, "npm-global/lib/node_modules/@opum-ai/core");
   mkdirSync(join(dir, "bin"), { recursive: true });
   writeFileSync(join(dir, "package.json"), `{"version":"${version}"}`);
   writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-  program(join(m.fx, "npm-global/bin/opum"), `echo ${version}`);
+  program(join(m.fx, "npm-global/bin/opum"), `${/^1\.0\.[0-2]$/.test(version) ? OLD_CORE : ""}echo ${version}`);
 };
 const header = (m: Fixture) => `Using npm 11.21.3 at ${m.fx}/bin/npm\nIts global folder is ${m.fx}/npm-global/lib/node_modules\n`;
 
@@ -347,7 +348,7 @@ describe.skipIf(!posixHost).concurrent("install.sh installs and starts setup", (
     const run = await install(m, ["--yes", "--products", "tasks,context"], shell);
     expect(run).toEqual({ code: 0, out: `${header(m)}Installing Opum Core 1.0.3 ...\n`, err: "" });
     expect(calls(m)).toEqual([
-      "npm:/npm-global install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/",
+      "npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/",
       "core setup --yes --products tasks,context | tty=false",
     ]);
     // Every call of npm is made from the root folder, so no project's .npmrc is read.
@@ -394,7 +395,7 @@ describe.skipIf(!posixHost).concurrent("install.sh installs and starts setup", (
     for (const version of ["1.0.3", "1.0.10", "1.2.0", "2.0.0"]) {
       const m = machine({ env: () => ({ OPUM_VERSION: version }) });
       expect((await install(m)).code).toBe(0);
-      expect(installs(m)).toEqual([`npm:/npm-global install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@${version} | cwd=/`]);
+      expect(installs(m)).toEqual([`npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@${version} | cwd=/`]);
       expect(m.log().filter((line) => line.includes(" view "))).toEqual([]);
     }
   });
@@ -807,7 +808,7 @@ esac`;
         mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
         writeFileSync(join(dir, "package.json"), `{"version":"1.0.2"}`);
         writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-        program(join(fx, "home/.bun/bin/opum"), 'case "$*" in --version) echo 1.0.2 ;; "setup --help") echo "Usage: opum setup [options]" ;; esac');
+        program(join(fx, "home/.bun/bin/opum"), `${OLD_CORE}echo 1.0.2`);
       },
       env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
     });
@@ -826,7 +827,7 @@ esac`;
     const foreign = readFileSync(join(m.fx, "home/.bun/bin/opum"));
     const run = await install(m);
     expect(run.code, run.err).toBe(0);
-    expect(installs(m)).toEqual(["npm:/npm-global install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/"]);
+    expect(installs(m)).toEqual(["npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/"]);
     expect(m.log().filter((line) => line.startsWith("foreign "))).toEqual([]);
     expect(readFileSync(join(m.fx, "home/.bun/bin/opum"))).toEqual(foreign);
   });
@@ -1192,7 +1193,7 @@ const newCore = (m: Fixture, version: string) => {
   mkdirSync(join(dir, "bin"), { recursive: true });
   writeFileSync(join(dir, "package.json"), `{"version":"${version}"}`);
   writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-  program(join(m.fx, "npm-global/bin/opum"), `echo ${version}`);
+  program(join(m.fx, "npm-global/bin/opum"), `${/^1\.0\.[0-2]$/.test(version) ? OLD_CORE : ""}echo ${version}`);
 };
 const newHeader = (m: Fixture) => `Using npm 11.21.3 at ${m.fx}/bin/npm\nIts global folder is ${m.fx}/npm-global/lib/node_modules\n`;
 const REGISTRY_OLD = "npm's registry offers Opum Core 1.0.2, and this script needs 1.0.3 or newer.\nIf you use a registry of your own, it may not have the new version yet.";
@@ -1208,6 +1209,17 @@ describe.skipIf(!posixHost).concurrent("install.sh takes care of what is already
     expect(run.err).toBe(`${REGISTRY_OLD}${NOTHING}`);
     expect(run.code).toBe(1);
     expect(installs(m)).toEqual([]);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("an installed 1.0.2 stops too when the registry answers 1.0.2: that Core has no setup", async () => {
+    const m = machine({ env: () => ({ STUB_LATEST: "1.0.2" }) });
+    newCore(m, "1.0.2");
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.err).toBe(`${REGISTRY_OLD}${NOTHING}`);
+    expect(run.code).toBe(1);
+    expect(newCalls(m)).toEqual([]);
     expect(folders(m.fx)).toEqual(before);
   });
 
@@ -1252,9 +1264,9 @@ describe.skipIf(!posixHost).concurrent("install.sh takes care of what is already
     expect(run.code).toBe(1);
   });
 
-  test("npm never overwrites a foreign opum, whatever its settings say", async () => {
+  test.each([{}, { npm_config_force: "true" }, { NPM_CONFIG_FORCE: "true" }])("npm never overwrites a foreign opum, whatever its settings say: %j", async (settings) => {
     const m = machine({
-      env: () => ({ STUB_FOREIGN: "1", STUB_FORCE_LOG: "1" }),
+      env: () => ({ ...settings, STUB_FOREIGN: "1", STUB_FORCE_LOG: "1" }),
       setup: (fx) => program(join(fx, "npm-global/bin/opum"), 'printf "foreign command\\n"'),
     });
     const foreign = join(m.fx, "npm-global/bin/opum");
@@ -1342,7 +1354,7 @@ esac`,
     });
     const run = await install(m);
     expect(run.code, run.err).toBe(0);
-    expect(installs(m)).toEqual(["npm:/npm-global install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/"]);
+    expect(installs(m)).toEqual(["npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/"]);
     expect(m.log().filter((line) => line.startsWith("bun ") || line.startsWith("foreign "))).toEqual([]);
   });
 

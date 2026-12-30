@@ -419,11 +419,12 @@ Lists are separated by commas: --products tasks,context
                     return Show-Stop ($text.ForeignBun -f $foreignFile)
                 }
             }
-            # Installed means: the files are there, the command answers, and setup starts.
+            # Installed means: the files are there, the command answers, and its setup starts.
             if ($installed) {
                 $commandFile = Get-CommandFile $commandFolder $commandFiles
                 $answer = if (Test-Path -LiteralPath $entry) { Get-Answer $commandFile }
-                $installed = if ($answer -and (Test-Setup $commandFile)) { $answer }
+                # Core has setup since 1.0.3; an older one is healthy when it says its version.
+                $installed = if ($answer -and ((Test-VersionLess $answer '1.0.3') -or (Test-Setup $commandFile))) { $answer }
                 $broken = -not $installed
             }
             # A dry run without Core prints only what the script would run.
@@ -495,9 +496,9 @@ Lists are separated by commas: --products tasks,context
                 return Show-Unusable $name $wanted
             }
         }
-        # The registry's answer below the oldest Core with setup only stands when an
-        # installed, healthy Core is newer: there is nothing to install here otherwise.
-        if (-not $other -and (Test-VersionLess $wanted '1.0.3') -and (-not $installed -or (Test-VersionLess $installed $wanted))) {
+        # The registry's answer below the oldest Core with setup only stands when the
+        # installed, healthy Core has setup itself: there is nothing to start otherwise.
+        if (-not $other -and (Test-VersionLess $wanted '1.0.3') -and (-not $installed -or (Test-VersionLess $installed '1.0.3'))) {
             return Show-Stop ($text.RegistryOld -f $wanted, '1.0.3')
         }
         # An installed, healthy Core that is at least the wanted one stays, as the same does.
