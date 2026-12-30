@@ -75,6 +75,8 @@ export function expectedChecks(name, { shells, products, windows }) {
       return 15 + products;
     case "tracker":
       return 9;
+    case "bun": // the seed (1), the replacing run (2), the command and setup (3), the kept
+      return 15; // package and no npm Core (2), the second run (4), the repair (3)
     case "broken":
       return 12;
     case "site":

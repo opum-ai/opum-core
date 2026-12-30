@@ -110,6 +110,13 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" 2>&1 | tee "$RUNNER_TEMP/logs/checks.log"
 
+      - name: an old Core installed with a real Bun
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          bun="$(dirname "$(command -v bun)")"
+          if [ "$RUNNER_OS" = Windows ]; then bun="$(cygpath -w "$bun")"; fi
+          node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --bun "$bun" --only bun 2>&1 | tee "$RUNNER_TEMP/logs/bun.log"
+
       - name: the scripts on opum.ai are the repository's
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.SOURCE == 'npm' }}
         run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only site 2>&1 | tee "$RUNNER_TEMP/logs/site.log"
