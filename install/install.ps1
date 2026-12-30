@@ -30,6 +30,7 @@ function Install-Opum {
         OtherTool = "Opum Core {0} is here already, installed with {1}. Update it with the same tool:`n  {2}@opum-ai/core@{3}`nThen run:`n  {4} setup"
         BunRepair = "Opum Core is installed, but it doesn't start. Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost.`nTo repair it, run this command, and then this script again:`n  {0}"
         ForeignBun = "Another program named opum is already there:`n  {0}`nOpum Core can't be installed beside it with Bun."
+        ForeignNpm = "Another program named opum is already there:`n  {0}`nnpm would remove it, so nothing was changed.`nMove or rename it, then run this again."
         Using = "Using {0} {1} at {2}`nIts global folder is {3}"
         Installing = 'Installing Opum Core {0} ...'
         Replacing = 'Replacing Opum Core {0} with {1} ...'
@@ -195,6 +196,121 @@ Lists are separated by commas: --products tasks,context
         if (-not ($command -and (Test-Path -LiteralPath $command -PathType Leaf))) { return }
         $answer = Read-Program $command '--version' -limit 15000
         if ($answer.Code -eq 0 -and $answer.Text -match '^[0-9]+\.[0-9]+\.[0-9]+\z') { $answer.Text }
+    }
+    # A path with . and .. taken out, with either slash, for the shims npm writes.
+    function Get-FoldedPath([string]$path) {
+        $parts = $path.Replace('\', '/').Split('/')
+        $kept = New-Object System.Collections.ArrayList
+        foreach ($part in $parts) {
+            if (-not $part -or $part -eq '.') { continue }
+            if ($part -eq '..') { if ($kept.Count -gt 0) { $kept.RemoveAt($kept.Count - 1) }; continue }
+            $null = $kept.Add($part)
+        }
+        $kept -join '/'
+    }
+    function Test-InCore([string]$path, [string]$core) {
+        $full = Get-FoldedPath $path
+        $ended = (Get-FoldedPath $core) + '/'
+        $full.Length -gt $ended.Length -and $full.StartsWith($ended, [StringComparison]::OrdinalIgnoreCase)
+    }
+    # True when every program path the shim names is npm's own node beside the
+    # command folder or lies inside Core's package folder, and its shape is npm's.
+    function Test-NpmShimContent([string]$kind, [string]$text, [string]$commandFolder, [string]$coreFolder) {
+        if ($text -match "`0") { return $false }
+        $lower = $text.ToLowerInvariant()
+        $sawCore = $false
+        if ($kind -eq 'cmd') {
+            foreach ($mark in '@echo off', 'set dp0=%~dp0', '%dp0%', '%*', '_prog') {
+                if (-not $lower.Contains($mark)) { return $false }
+            }
+            if ($text -match '(^|[\s"''(=])[A-Za-z]:[\\/]') { return $false }
+            $refs = [regex]::Matches($text, '(?:%dp0%|%~dp0)[\\/][^\s"'']*')
+            if ($refs.Count -eq 0) { return $false }
+            foreach ($ref in $refs) {
+                $rest = $ref.Value -replace '^(?:%dp0%|%~dp0)[\\/]+', ''
+                if ($rest -match '^(node|node\.exe)$') { continue }
+                if (-not $rest) { return $false }
+                if (-not (Test-InCore ($commandFolder + '/' + $rest) $coreFolder)) { return $false }
+                if ($rest -match '(^|[\\/])node_modules[\\/]@opum-ai[\\/]core([\\/]|$)') { $sawCore = $true }
+            }
+            return $sawCore
+        }
+        if ($kind -eq 'ps1') {
+            foreach ($mark in 'Split-Path $MyInvocation.MyCommand.Definition -Parent', '$basedir', '$exe', '$args', '&') {
+                if (-not $lower.Contains($mark.ToLowerInvariant())) { return $false }
+            }
+            if ($text -match '(^|[\s"''(=])[A-Za-z]:[\\/]') { return $false }
+            $refs = [regex]::Matches($text, '\$\{?basedir\}?[\\/][^\s"'']+')
+            foreach ($ref in $refs) {
+                $rest = $ref.Value -replace '^\$\{?basedir\}?[\\/]+', ''
+                if ($rest -match '^(node\$exe|node|node\.exe)$') { continue }
+                if (-not $rest) { return $false }
+                if (-not (Test-InCore ($commandFolder + '/' + $rest) $coreFolder)) { return $false }
+                if ($rest -match '(^|[\\/])node_modules[\\/]@opum-ai[\\/]core([\\/]|$)') { $sawCore = $true }
+            }
+            if (-not $sawCore) { return $false }
+            $calls = [regex]::Matches($text, '&\s*["'']?([^\s"'']+)')
+            foreach ($call in $calls) {
+                $program = $call.Groups[1].Value
+                if ($program -notmatch '^(\$basedir[\\/])?node(\$exe|\.exe)?$') { return $false }
+            }
+            foreach ($line in ($text -split "`n")) {
+                $clean = $line.Trim()
+                if ($clean.StartsWith('#') -or $clean -notmatch '&\s') { continue }
+                $targets = [regex]::Matches($line, '\$\{?basedir\}?[\\/][^\s"'']+')
+                $has = $false
+                foreach ($target in $targets) {
+                    $rest = $target.Value -replace '^\$\{?basedir\}?[\\/]+', ''
+                    if ($rest -match '(^|[\\/])node_modules[\\/]@opum-ai[\\/]core([\\/]|$)') { $has = $true }
+                }
+                if (-not $has) { return $false }
+            }
+            return $true
+        }
+        foreach ($mark in '#!/bin/sh', 'basedir=', 'dirname', '$0', 'exec', 'node', '$@') {
+            if (-not $lower.Contains($mark)) { return $false }
+        }
+        $refs = [regex]::Matches($text, '\$\{?basedir(?:_win)?\}?[\\/][^\s"'']+')
+        if ($refs.Count -eq 0) { return $false }
+        foreach ($ref in $refs) {
+            $rest = $ref.Value -replace '^\$\{?basedir(?:_win)?\}?[\\/]+', ''
+            if ($rest -match '^(node|node\.exe|\$PROG_EXE)$') { continue }
+            if (-not $rest) { return $false }
+            if (-not (Test-InCore ($commandFolder + '/' + $rest) $coreFolder)) { return $false }
+            if ($rest -match '(^|[\\/])node_modules[\\/]@opum-ai[\\/]core([\\/]|$)') { $sawCore = $true }
+        }
+        if (-not $sawCore) { return $false }
+        foreach ($line in ($text -split "`n")) {
+            $clean = $line.Trim()
+            if ($clean.StartsWith('#') -or $clean -notmatch '(^|[;&|]\s*)exec\s') { continue }
+            if ($line -notmatch '@opum-ai/core/') { return $false }
+        }
+        return $true
+    }
+    # True when the npm command file is missing, or is one of npm's own three forms
+    # for Core. Every other file, folder, link or unclear content is foreign.
+    function Test-NpmShim([string]$path, [string]$kind, [string]$commandFolder, [string]$coreFolder) {
+        $item = $null
+        try { $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop } catch { $item = $null }
+        if (-not $item) {
+            try {
+                $parent = Split-Path -Parent $path
+                if ($parent -and [IO.Directory]::Exists($parent)) {
+                    $leaf = Split-Path -Leaf $path
+                    foreach ($entry in [IO.Directory]::GetFileSystemEntries($parent)) {
+                        if ([IO.Path]::GetFileName($entry) -eq $leaf) { return $false }
+                    }
+                    return $true
+                }
+            } catch { return $false }
+            return $true
+        }
+        if ($item.PSIsContainer -or $item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        try {
+            if ($item.Length -gt 100000) { return $false }
+            $content = [IO.File]::ReadAllText($path)
+        } catch { return $false }
+        Test-NpmShimContent $kind $content $commandFolder $coreFolder
     }
     # The opum in a folder, by its full path.
     function Get-CommandFile([string]$folder, [string[]]$files) {
@@ -378,14 +494,14 @@ Lists are separated by commas: --products tasks,context
         } else {
             $manager = $npm
             $name = 'npm'
-            $install = 'install', '-g', '--ignore-scripts', '--fetch-timeout=120000', '--fetch-retries=1'
+            $install = 'install', '-g', '--no-force', '--ignore-scripts', '--fetch-timeout=120000', '--fetch-retries=1'
             $version = "$(& $npm --version)".Trim()
             $root = if ($npmRoot.Code -eq 0) { $npmRoot.Text } else { '' }
             $commandFolder = if (Test-Folder $root) { Split-Path -Parent $root }
             $commandFiles = @('opum.cmd')
             $asked = 'npm.cmd root -g'
             $view = 'view @opum-ai/core version --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=500 --fetch-timeout=7000'
-            $shown = 'npm.cmd install -g --ignore-scripts '
+            $shown = 'npm.cmd install -g --no-force --ignore-scripts '
         }
         if (-not $other -and -not (Test-Folder $root)) {
             # npm answered, but with no full path.
@@ -417,6 +533,20 @@ Lists are separated by commas: --products tasks,context
                 $foreignFile = Get-CommandFile $commandFolder $commandFiles
                 if ($foreignFile -and (Test-Path -LiteralPath $foreignFile -PathType Leaf)) {
                     return Show-Stop ($text.ForeignBun -f $foreignFile)
+                }
+            }
+            # npm removes whatever stands at its command paths below; stop before it does.
+            if ($name -eq 'npm' -and $commandFolder) {
+                foreach ($part in @(
+                    @('opum', 'sh'),
+                    @('opum.cmd', 'cmd'),
+                    @('opum.ps1', 'ps1')
+                )) {
+                    $shim = Join-Path $commandFolder $part[0]
+                    if (-not (Test-NpmShim $shim $part[1] $commandFolder $core)) {
+                        Write-Host ($text.ForeignNpm -f $shim)
+                        return Complete-Install 1
+                    }
                 }
             }
             # Installed means: the files are there, the command answers, and its setup starts.
@@ -469,8 +599,7 @@ Lists are separated by commas: --products tasks,context
                     $candidate = Join-Path ([IO.Path]::GetTempPath()) "opum-$PID-$(Get-Random)"
                     if (-not [IO.Directory]::Exists($candidate)) { $temporary = $candidate }
                 }
-                $madeFolder = [bool]$temporary
-                if (-not $temporary) { $temporary = Join-Path ([IO.Path]::GetTempPath()) "opum-$PID-$(Get-Random)" }
+                if (-not $temporary) { return Show-Stop ($text.FailedSilently -f $name) $false }
                 try {
                     $null = [IO.Directory]::CreateDirectory($temporary)
                     [IO.File]::WriteAllText((Join-Path $temporary 'package.json'), '{}')
@@ -478,7 +607,7 @@ Lists are separated by commas: --products tasks,context
                     # Once more when it failed by itself, which is quick. npm retries by itself.
                     if ($answer.Code -ne 0 -and -not $answer.TimedOut) { $answer = Read-Program $manager $view -limit 15000 -folder $temporary }
                 } finally {
-                    if ($madeFolder -and [IO.Directory]::Exists($temporary)) { [IO.Directory]::Delete($temporary, $true) }
+                    if ([IO.Directory]::Exists($temporary)) { [IO.Directory]::Delete($temporary, $true) }
                 }
             } else {
                 $answer = Read-Program $manager $view -limit 15000
