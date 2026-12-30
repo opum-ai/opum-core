@@ -107,6 +107,18 @@ opum_install() {
     opum_say "Opum Core $2 is here already, installed with $1. Update it with the same tool:" \
       "  $3" 'Then run:' '  opum setup'
   }
+  # $1 the command that repairs Core with Bun.
+  text_bun_repair() {
+    opum_say "Opum Core is installed, but it doesn't start. Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost." \
+      'To repair it, run this command, and then this script again:' \
+      "  $1"
+  }
+  # $1 the path of the other program.
+  text_bun_foreign() {
+    opum_say 'Another program named opum is already there:' \
+      "  $1" \
+      "Opum Core can't be installed beside it with Bun."
+  }
   text_failed() {
     opum_say "$1 could not install Opum Core. The message above says why." \
       'To try again, run the same command.'
@@ -739,11 +751,14 @@ opum_install() {
     opum_owner=$(cd / && opum_npm_root=$opum_root "$opum_node" -e 'var fs=require("fs"),e=process.env,a=process.argv[1],r=a,n=e.opum_npm_root,t="";try{r=fs.realpathSync(a);if(fs.statSync(r).size<8192)t=fs.readFileSync(r,"utf8")}catch(x){}
 try{n=fs.realpathSync(n)}catch(x){}
 var under=d=>Boolean(d)&&(a.startsWith(d+"/")||r.startsWith(d+"/"));
+var exists=d=>Boolean(d)&&fs.existsSync(d);
+var bunBin=under((e.BUN_INSTALL||(e.XDG_CACHE_HOME||e.HOME)+"/.bun")+"/bin")||under(e.BUN_INSTALL_GLOBAL_DIR)||r.includes("/.bun/install/global/");
+var bunPkg=(e.BUN_INSTALL_GLOBAL_DIR?e.BUN_INSTALL_GLOBAL_DIR+"/node_modules":(e.BUN_INSTALL||(e.XDG_CACHE_HOME||e.HOME)+"/.bun")+"/install/global/node_modules")+"/@opum-ai/core";
 process.stdout.write(n&&r.startsWith(n+"/")?""
 :under(e.VOLTA_HOME||e.HOME+"/.volta")||/\/volta-shim$/.test(r)||r.includes("/tools/image/packages/")?"volta"
 :under(e.PNPM_HOME)||under(e.HOME+"/Library/pnpm")||under(e.HOME+"/.local/share/pnpm")||/\/\.pnpm\/|\/store\/v\d+\/links\//.test(r+" "+t)?"pnpm"
 :under(e.HOME+"/.yarn/bin")||/\/(\.config\/yarn|\.yarn|yarn\/data)\/global\//.test(r)?"yarn"
-:under((e.BUN_INSTALL||(e.XDG_CACHE_HOME||e.HOME)+"/.bun")+"/bin")||under(e.BUN_INSTALL_GLOBAL_DIR)||r.includes("/.bun/install/global/")?"bun":"")' "$opum_other" </dev/null)
+:bunBin&&exists(bunPkg)?"bun":"")' "$opum_other" </dev/null)
   fi
   # What Bun installed, Bun replaces, so that there is never a second copy.
   if [ "$opum_owner" = bun ]; then
@@ -755,6 +770,20 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       opum_bun_root
     fi
     if [ "$opum_tool" = bun ]; then opum_owner=''; fi
+  fi
+  # An opum in Bun's command folder whose package folder is not in Bun's
+  # global folder is another program: Bun is not chosen because of it, it is
+  # never started, and where the script would install with Bun, it stops.
+  if [ "$opum_tool" = bun ]; then
+    opum_bun_foreign=''
+    for opum_bun_candidate in "${BUN_INSTALL:-${XDG_CACHE_HOME:-$HOME}/.bun}/bin" "${BUN_INSTALL_GLOBAL_DIR-}"; do
+      [ -n "$opum_bun_candidate" ] || continue
+      if [ -e "$opum_bun_candidate/opum" ] && [ ! -e "$opum_root/@opum-ai/core" ]; then
+        opum_bun_foreign=$opum_bun_candidate/opum
+        break
+      fi
+    done
+    if [ -n "$opum_bun_foreign" ]; then opum_stop text_bun_foreign "$opum_bun_foreign"; fi
   fi
 
   if [ -n "$opum_owner" ]; then
@@ -816,6 +845,11 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     # An installed, healthy Core that is at least the wanted one stays, as the same does.
     opum_keep=''
     if [ -n "$opum_have" ] && ! opum_version_less "$opum_have" "$opum_want"; then opum_keep=1; fi
+    # Core is there but doesn't start: a repair with Bun also installs every
+    # other global Bun package again. The person runs the command.
+    if [ -z "$opum_keep" ] && [ "$opum_tool" = bun ] && [ -n "$opum_force" ]; then
+      opum_stop text_bun_repair "bun add -g --force --ignore-scripts @opum-ai/core@$opum_want"
+    fi
     if [ -z "$opum_keep" ] && [ "$opum_tool" = npm ]; then
       opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || opum_stop text_no_folder npm 'npm prefix -g'
       opum_absolute "$opum_prefix" || opum_unusable "$opum_prefix"
@@ -829,7 +863,7 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     if [ -n "$opum_keep" ]; then
       opum_say "Opum Core $opum_have is already installed."
     elif [ -n "$opum_dry" ]; then
-      text_dry_run "$opum_tool $opum_add -g ${opum_force:+--force }--ignore-scripts @opum-ai/core@$opum_want"
+      text_dry_run "$opum_tool $opum_add -g --ignore-scripts @opum-ai/core@$opum_want"
       exit 0
     else
       if [ -n "$opum_have" ]; then
@@ -847,7 +881,7 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
         # in the folder stays byte for byte.
         (cd / && npm_config_force=false "$opum_bin" install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       else
-        (cd / && "$opum_bin" add -g ${opum_force:+--force} --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
+        (cd / && "$opum_bin" add -g --ignore-scripts "@opum-ai/core@$opum_want" </dev/null) || opum_code=$?
       fi
       trap - INT
       if [ -n "$opum_stopped" ]; then

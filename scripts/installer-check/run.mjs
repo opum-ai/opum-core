@@ -17,7 +17,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { coreVersionAgrees, expectedChecks, mainSkillLoaded, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
+import { coreVersionAgrees, expectedChecks, mainSkillLoaded, plainCommandRefused, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
 
 const WINDOWS = process.platform === "win32";
 const here = dirname(fileURLToPath(import.meta.url));
@@ -729,8 +729,32 @@ const scenarios = {
     doneWords("Tracker with Bun from npm", done.out, "tracker");
     await works(at, "Tracker with Bun from npm", "tracker");
   },
+  // Windows only: both shells started with the settings Windows ships
+  // (-NoProfile -ExecutionPolicy Restricted). opum.cmd and npm.cmd work and end
+  // with 0, and opum.cmd prints the installed version; as a control, a bare
+  // `opum --version` never prints it, so the setting is really on.
+  async settings() {
+    if (!WINDOWS) return;
+    const at = await world([]);
+    const done = await install(at, ["--yes", "--products", "none"]);
+    same("default settings: exit code of the script", done.code, 0, done.out);
+    for (const shell of SHELLS) {
+      const what = `default settings, ${shell}`;
+      const byCmd = await call(where(shell, at.env), ["-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", "opum.cmd --version"],
+        { env: at.env, cwd: at.home, timeout: 900_000 });
+      same(`${what}: opum.cmd --version ends with 0`, byCmd.code, 0, byCmd.out);
+      report(coreVersionAgrees(CORE_UNDER, byCmd.stdout), `${what}: opum.cmd --version prints Core ${CORE_UNDER}`,
+        `printed "${byCmd.stdout.trim()}"`, byCmd.out);
+      const byNpm = await call(where(shell, at.env), ["-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", "npm.cmd --version"],
+        { env: at.env, cwd: at.home, timeout: 900_000 });
+      same(`${what}: npm.cmd --version ends with 0`, byNpm.code, 0, byNpm.out);
+      const bare = await call(where(shell, at.env), ["-NoProfile", "-ExecutionPolicy", "Restricted", "-Command", "opum --version"],
+        { env: at.env, cwd: at.home, timeout: 900_000 });
+      report(plainCommandRefused(CORE_UNDER, bare.stdout), `${what}: opum --version doesn't print it`, `printed "${bare.stdout.trim()}"`, bare.out);
+    }
+  },
 };
-const EVERYWHERE = ["yes", "agents", "stalled", "update", "typed"];
+const EVERYWHERE = ["yes", "agents", "stalled", "update", "typed", "settings"];
 
 // The server is a process of its own: the checks above wait without it.
 served = spawn(process.execPath, [join(here, "registry.mjs"), "--repo", repo,
@@ -751,7 +775,7 @@ try {
       report(false, `${name} ran to its end`, error.message, error.stack);
     }
     const ran = checks - before;
-    const wanted = expectedChecks(name, { shells: SHELLS.length, products: PRODUCTS.split(",").length });
+    const wanted = expectedChecks(name, { shells: SHELLS.length, products: PRODUCTS.split(",").length, windows: WINDOWS });
     scenarioChecks += ran;
     scenarioExpected += wanted;
     report(ranAsExpected(ran, wanted), `${name}: checks run`, `got ${ran}, expected ${wanted}`);
