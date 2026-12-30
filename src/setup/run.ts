@@ -288,6 +288,8 @@ async function checkAndInstall(
           }
           if (chosen.asked) {
             const dropped = new Set<Step>(repairSteps);
+            // Bun is only there for Tracker.
+            if (repairSteps.some((step) => step.id === "tracker")) for (const step of plan.steps) if (step.kind === "bun") dropped.add(step);
             // The plugin of a left-out product isn't installed either, as after
             // a failed install; an agent's marketplace step goes too when no
             // plugin step of that agent is left.

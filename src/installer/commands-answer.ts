@@ -148,7 +148,7 @@ function windowsCmdOurs(path: string, body: string, folder: string, packageFolde
 function basedirOurs(body: string, folder: string, packageFolder: string, form: readonly RegExp[], node: RegExp): boolean {
   if (!form.every((pattern) => pattern.test(body))) return false;
   let programs = 0;
-  for (const match of body.matchAll(/"\$basedir[\\/]([^"]+)"/gi)) {
+  for (const match of body.matchAll(/"\$basedir(?:_win)?[\\/]([^"]+)"/gi)) {
     const reference = match[1] ?? "";
     if (node.test(reference)) continue;
     const candidate = win32.join(win32.normalize(folder), reference.replace(/\//g, "\\"));
@@ -158,9 +158,12 @@ function basedirOurs(body: string, folder: string, packageFolder: string, form: 
   return programs > 0;
 }
 
-const shellForm = [/^\s*#!\/bin\/sh\b/i, /\bbasedir\s*=/, /\$@|\$\{@\}/, /\bexec\s+(?:"\$basedir[\\/]node"|node\b)/i];
+const shellForm = [/^\s*#!\/bin\/sh\b/i, /\bbasedir\s*=/, /\$@|\$\{@\}/, /\bexec\s+(?:"\$basedir[\\/]node"|"\$PROG_EXE"|node\b)/i];
+/** npm 12 names the program in PROG_EXE first: each value must be node. */
+const nodeOnly = (body: string): boolean =>
+  [...body.matchAll(/^\s*PROG_EXE=(.*?)\s*$/gm)].every((match) => /^(?:node(?:\.exe)?|"\$basedir\/node(?:\.exe)?")$/.test(match[1] ?? ""));
 const shellProgramsOurs = (body: string, folder: string, packageFolder: string): boolean =>
-  basedirOurs(body, folder, packageFolder, shellForm, /^node(?:\.exe)?$/i);
+  nodeOnly(body) && basedirOurs(body, folder, packageFolder, shellForm, /^node(?:\.exe)?$/i);
 
 /** Every program path npm writes for a program with no `#!` line leads into the package. */
 function directPathsOurs(references: readonly string[], folder: string, packageFolder: string): boolean {

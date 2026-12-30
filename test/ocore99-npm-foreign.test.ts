@@ -227,6 +227,47 @@ test("win32: npm's sh, cmd and ps1 are ours; each one alone foreign is named", (
   expect(check()).toBe(paths[".ps1"]);
 });
 
+/** The file without extension as npm 12.2.3 writes it (cmd-shim 9), word for word. */
+const SH12 = [
+  "#!/bin/sh",
+  `basedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")`,
+  'basedir_win="$basedir"',
+  "",
+  "case `uname -a` in",
+  "  *CYGWIN*|*MINGW*|*MSYS*)",
+  "    if command -v cygpath > /dev/null 2>&1; then",
+  '      basedir_win=`cygpath -w "$basedir"`',
+  "    fi",
+  "  ;;",
+  "esac",
+  "",
+  'PROG_EXE="$basedir/node.exe"',
+  'if ! [ -x "$PROG_EXE" ]; then',
+  '  PROG_EXE="$basedir/node"',
+  '  if ! [ -x "$PROG_EXE" ]; then',
+  "    PROG_EXE=node",
+  '    if ! [ -x "$PROG_EXE" ]; then',
+  "      PROG_EXE=node.exe",
+  "    fi",
+  "  fi",
+  "fi",
+  "",
+  'exec "$PROG_EXE"  "$basedir_win/node_modules/@opum-ai/tasks/cli.js" "$@"',
+  "",
+].join("\n");
+
+test("win32: npm 12's file is ours; with another package or another program in it, it is foreign", () => {
+  const root = join(freshBase(), "node_modules");
+  const path = join(commandFolder("npm", root, "win32"), "opum-tasks");
+  const check = (body: string) => {
+    write(path, body);
+    return foreignCommand(root, "win32", "@opum-ai/tasks", ["opum-tasks"]);
+  };
+  expect(check(SH12)).toBeNull();
+  expect(check(SH12.replace("@opum-ai/tasks", "other"))).toBe(path);
+  expect(check(SH12.replace("PROG_EXE=node.exe", "PROG_EXE=other.exe"))).toBe(path);
+});
+
 test("win32: an unreadable shim is foreign", () => {
   if (process.platform === "win32") return;
   const base = freshBase();
@@ -831,4 +872,20 @@ test("the Bun warning stands before mayNotStart, stillAt and stoppedBroken, and 
     const npm = await setup(["--yes"], npmWorld);
     expect(npm.out).not.toContain(SENTENCE);
   }
+});
+
+test("No at Continue to the repair of Tracker leaves Bun out too", async () => {
+  const base = freshBase();
+  const { root } = layout(base);
+  manifest(root, PACKAGES.tracker, { "opum-tracker": "cli.js" });
+  const run = await setup([], {
+    root,
+    terminal: true,
+    installed: { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2" },
+    halfway: [PACKAGES.tracker],
+    answers: [true, false],
+  });
+  expect(run.asked.at(-1)).toBe(t.CONTINUE);
+  expect([run.code, run.installs, run.started]).toEqual([0, [], []]);
+  expect(run.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
 });
