@@ -9,3 +9,4 @@ export function expectedChecks(name: string, options: { readonly shells: number;
 export function ranAsExpected(ran: number, expected: number): boolean;
 export function skillFiles(answer: string): Map<string, string[]>;
 export function mainSkillLoaded(files: readonly string[], codexHome: string, id: string): boolean;
+export function isReleased(got: string, wanted: string | undefined): boolean;

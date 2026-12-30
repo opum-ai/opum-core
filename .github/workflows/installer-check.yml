@@ -1,17 +1,19 @@
 # Real installs with the real agents on the six kinds of machine, started by
 # hand before a release (source: pack) and after publishing (source: npm).
 #
-# After publishing, in this order: first put the scripts on opum.ai (a change in
-# opum-web), then start this check with source: npm. Before that it can't pass.
+# After publishing, in this order: start this check with source: tag (the
+# scripts of the release tag, the packages from npm), then put the scripts on
+# opum.ai (a change in opum-web), then start it with source: npm. Before that,
+# source npm can't pass.
 name: installer check
 
 on:
   workflow_dispatch:
     inputs:
       source:
-        description: "pack: this commit, from a registry on the machine. npm: what is published; only after opum.ai serves the scripts."
+        description: "pack: this commit, from a registry on the machine. tag: what is published, with the scripts of the release tag. npm: the same with the scripts opum.ai serves."
         type: choice
-        options: [pack, npm]
+        options: [pack, tag, npm]
         default: pack
 
 permissions:
@@ -153,8 +155,8 @@ jobs:
           echo "minVersions.claude: ${found:-not there}"
           if [ -z "$found" ]; then
             echo "::warning::installer.json names no oldest Claude Code; that install is skipped"
-            if [ "$SOURCE" = npm ]; then
-              echo "::error::installer.json names no oldest Claude Code; after publishing it must, so source npm is red"
+            if [ "$SOURCE" != pack ]; then
+              echo "::error::installer.json names no oldest Claude Code; after publishing it must, so source $SOURCE is red"
               exit 1
             fi
           fi

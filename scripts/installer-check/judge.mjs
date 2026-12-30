@@ -6,6 +6,11 @@
 // entry per installed plugin. Claude Code names the plugin in `id`, Codex in
 // `pluginId`; src/setup/agents.ts (function `installed`) shows both shapes.
 
+/** Exactly the approved fingerprint; without one to compare with, never. */
+export function isReleased(got, wanted) {
+  return typeof wanted === "string" && wanted !== "" && got === wanted;
+}
+
 /**
  * The state of one product's plugin (`tasks` is `opum-tasks@opum`) in a
  * `plugin list --json` answer: "installed" only

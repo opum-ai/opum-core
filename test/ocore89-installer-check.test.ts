@@ -8,6 +8,7 @@ import { test } from "node:test";
 import {
   coreVersionAgrees,
   expectedChecks,
+  isReleased,
   mainSkillLoaded,
   plainCommandRefused,
   pluginState,
@@ -133,4 +134,13 @@ test("only the main skill, from our plugin in this Codex home, counts as loaded"
   assert.equal(mainSkillLoaded([main], "/other/.codex", "tasks"), false);
   assert.equal(mainSkillLoaded(["/h/.agents/skills/tasks/SKILL.md"], "/h/.codex", "tasks"), false);
   assert.equal(mainSkillLoaded(["/h/.codex/plugins/cache/else/opum-tasks/1/skills/tasks/SKILL.md"], "/h/.codex", "tasks"), false);
+});
+
+test("only the approved fingerprint counts as the release (OCORE-103)", () => {
+  assert.equal(isReleased("abc", "abc"), true);
+  assert.equal(isReleased("abd", "abc"), false);
+  assert.equal(isReleased("abc ", "abc"), false);
+  // A release nobody wrote a fingerprint down for, and an answer that is empty.
+  assert.equal(isReleased("abc", undefined), false);
+  assert.equal(isReleased("", ""), false);
 });
