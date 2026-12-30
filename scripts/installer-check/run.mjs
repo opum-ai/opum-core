@@ -245,7 +245,14 @@ async function world(agents, usersOwnCodex = false, withBun = false) {
   // Bun's command folder is asked before anything writes: `bun add -g` writes
   // there, so a Bun that names a folder outside the world stops the run.
   if (withBun) {
+    // Older Buns answer only when their global folder has a package.json. It gets
+    // an empty one for this question alone: the scenario starts with a Bun that
+    // has installed nothing.
+    const bunGlobal = join(bunInstall, "install", "global");
+    mkdirSync(bunGlobal, { recursive: true });
+    writeFileSync(join(bunGlobal, "package.json"), "{}\n");
     const bunBin = await run(at, "bun", ["pm", "bin", "-g"]);
+    rmSync(join(bunInstall, "install"), { recursive: true });
     const folder = bunBin.out.trim();
     console.log(`world ${base}: bun ${where("bun", env)}, command folder ${folder}`);
     const sameFolder = (one, two) => realpathLike(one.replaceAll("\\", "/")).startsWith(`${realpathLike(two.replaceAll("\\", "/"))}/`);
