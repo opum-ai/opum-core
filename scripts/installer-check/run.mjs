@@ -674,11 +674,14 @@ const scenarios = {
     const after = contents(global);
     report(before.files > 0, "bun: second run: files to compare", before.files);
     same("bun: second run: contents of Bun's global folder", after.digest, before.digest);
-    rmSync(join(bunRoot, "@opum-ai", "core", "bin", "opum.cjs"));
+    // Setup's file, not opum's own: without that one Bun's command is a dead link,
+    // and on macOS and Linux nobody finds an opum there any more.
+    rmSync(join(bunRoot, "@opum-ai", "core", "dist", "setup", "run.js"));
+    const broken = contents(global);
     const repair = await install(at, ["--yes", "--products", "none"]);
-    report(repair.code !== 0, "bun: exit code after the program file is gone", `got ${repair.code}, expected one other than 0`, repair.out);
+    report(repair.code !== 0, "bun: exit code after a file of setup is gone", `got ${repair.code}, expected one other than 0`, repair.out);
     holds("bun: the repair words", repair.out, "Repairing with Bun also installs your other global Bun packages again");
-    same("bun: the repair changed nothing", contents(global).digest, after.digest);
+    same("bun: the repair changed nothing", contents(global).digest, broken.digest);
   },
   // After publishing only: the public scripts are the repository's.
   async site() {
