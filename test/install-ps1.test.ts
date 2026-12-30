@@ -442,7 +442,7 @@ const CUTS = `
 $text = [IO.File]::ReadAllText($env:SCRIPT)
 $ran = @()
 $parsed = 0
-for ($n = [Math]::Max(1, $text.Length - [int]$env:CUT_LAST); $n -le $text.Length; $n++) {
+for ($n = [int]$env:CUT_FROM; $n -le [int]$env:CUT_TO; $n++) {
     $cut = $text.Substring(0, $n)
     $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseInput($cut, [ref]$null, [ref]$errors)
@@ -458,14 +458,26 @@ for ($n = [Math]::Max(1, $text.Length - [int]$env:CUT_LAST); $n -le $text.Length
 Write-Output "@@ $parsed $($ran -join ' ')"
 `;
 
+/** Every cut of the last `last` lengths, in parts side by side: one process alone takes longer than its limit on a slow machine. */
 async function cuts(exe: string, text: string, last = text.length) {
-  const made = world({ installed: "1.0.3" });
-  const file = join(made.base, "cut.ps1");
-  writeFileSync(file, text);
-  writeFileSync(join(made.base, "driver.ps1"), CUTS);
-  const result = await shell(exe, `& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '${join(made.base, "driver.ps1")}')))`, { ...made.env, SCRIPT: file, CUT_LAST: String(last - 1) });
-  const [parsed, ...ran] = (result.out.split("@@ ")[1] ?? "").trim().split(" ");
-  return { parsed: Number(parsed), ran };
+  const first = Math.max(1, text.length - last + 1);
+  const parts = 4;
+  const size = Math.ceil((text.length - first + 1) / parts);
+  const results = await Promise.all(
+    Array.from({ length: parts }, async (_, part) => {
+      const from = first + part * size;
+      const made = world({ installed: "1.0.3" });
+      const file = join(made.base, "cut.ps1");
+      writeFileSync(file, text);
+      writeFileSync(join(made.base, "driver.ps1"), CUTS);
+      const env = { ...made.env, SCRIPT: file, CUT_FROM: String(from), CUT_TO: String(Math.min(text.length, from + size - 1)) };
+      const result = await shell(exe, `& ([scriptblock]::Create((Get-Content -Raw -LiteralPath '${join(made.base, "driver.ps1")}')))`, env);
+      const [parsed, ...ran] = (result.out.split("@@ ")[1] ?? "").trim().split(" ");
+      return { parsed: Number(parsed), ran: ran.filter((one) => one !== "") };
+    }),
+  );
+  // In order, so the cuts that ran are listed as one process would list them.
+  return { parsed: results.reduce((sum, one) => sum + one.parsed, 0), ran: results.flatMap((one) => one.ran) };
 }
 
 const windowCopy = join(mkdtempSync(join(tmpdir(), "opum window ")), "window.ps1");
