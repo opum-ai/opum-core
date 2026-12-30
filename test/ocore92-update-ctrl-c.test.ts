@@ -84,7 +84,9 @@ afterAll(() => {
 
 function update(mode: string, presses: number, more: object = {}) {
   for (const file of ["up", "finished", "started"]) rmSync(join(base, file), { force: true });
-  const spec = { mode, presses, manager: "npm", platform: "linux", whole: true, ...more };
+  const defaultRoot = join(base, "default-global", "lib", "node_modules");
+  mkdirSync(defaultRoot, { recursive: true });
+  const spec = { mode, presses, manager: "npm", platform: "linux", whole: true, root: defaultRoot, ...more };
   const done = spawnSync(node, [join(base, "harness.js"), JSON.stringify(spec)], { encoding: "utf8", timeout: 40_000 });
   expect(done.stderr).toBe("");
   const started = readFileSync(join(base, "started"), "utf8").trim().split("\n");

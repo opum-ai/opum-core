@@ -14,7 +14,7 @@ import {
   type InstallerDeps,
 } from "../installer/install.js";
 import { isNewerVersion } from "../installer/install.js";
-import { foreignCommand, foreignCommandText, packageCommands } from "../installer/commands-answer.js";
+import { foreignCommand, foreignCommandText, npmRootUnknown, packageCommands } from "../installer/commands-answer.js";
 import { opumCmdInManagerFolder, watchOpum } from "../installer/powershell.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { installEnv, managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
@@ -230,17 +230,19 @@ async function checkAndInstall(
   // step of the final plan checks the command paths it would write.
   const npmRoot = deps.installer.globalRoot("npm");
   const setupManager = facts.manager.usable ? facts.manager.name : null;
-  if (npmRoot !== null) {
-    for (const step of plan.steps) {
-      if (step.kind === "agent") continue;
-      const tool = step.kind === "bun" ? "npm" : setupManager;
-      if (tool !== "npm") continue;
-      const name = step.kind === "bun" ? "bun" : packageName(step.id);
-      const foreign = foreignCommand(npmRoot, facts.system.platform, name, packageCommands(npmRoot, name));
-      if (foreign !== null) {
-        io.stderr.write(foreignCommandText(foreign));
-        return exitCodes.validationOrDrift;
-      }
+  for (const step of plan.steps) {
+    if (step.kind === "agent") continue;
+    const tool = step.kind === "bun" ? "npm" : setupManager;
+    if (tool !== "npm") continue;
+    if (npmRoot === null) {
+      io.stderr.write(npmRootUnknown);
+      return exitCodes.validationOrDrift;
+    }
+    const name = step.kind === "bun" ? "bun" : packageName(step.id);
+    const foreign = foreignCommand(npmRoot, facts.system.platform, name, packageCommands(npmRoot, name));
+    if (foreign !== null) {
+      io.stderr.write(foreignCommandText(foreign));
+      return exitCodes.validationOrDrift;
     }
   }
   if (options.dryRun) {
@@ -284,22 +286,28 @@ async function checkAndInstall(
               ),
             );
           }
-          const dropped = new Set<Step>(repairSteps);
-          // The plugin of a left-out product isn't installed either, as after
-          // a failed install; an agent's marketplace step goes too when no
-          // plugin step of that agent is left.
-          const names = new Set(repairSteps.flatMap((step) => (PRODUCT_PLUGINS[step.id] === undefined ? [] : [PRODUCT_PLUGINS[step.id] as string])));
-          for (const step of plan.steps)
-            if (step.kind === "agent" && step.action.kind === "plugin" && names.has(step.action.name)) dropped.add(step);
-          for (const step of plan.steps)
-            if (
-              step.kind === "agent" &&
-              step.action.kind === "marketplace" &&
-              !plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin" && !dropped.has(later))
-            )
-              dropped.add(step);
-          plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
-          if (plan.steps.length === 0) {
+          if (chosen.asked) {
+            const dropped = new Set<Step>(repairSteps);
+            // The plugin of a left-out product isn't installed either, as after
+            // a failed install; an agent's marketplace step goes too when no
+            // plugin step of that agent is left.
+            const names = new Set(repairSteps.flatMap((step) => (PRODUCT_PLUGINS[step.id] === undefined ? [] : [PRODUCT_PLUGINS[step.id] as string])));
+            for (const step of plan.steps)
+              if (step.kind === "agent" && step.action.kind === "plugin" && names.has(step.action.name)) dropped.add(step);
+            for (const step of plan.steps)
+              if (
+                step.kind === "agent" &&
+                step.action.kind === "marketplace" &&
+                !plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin" && !dropped.has(later))
+              )
+                dropped.add(step);
+            plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
+            if (plan.steps.length === 0) {
+              if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
+              say(texts.NOTHING_CHANGED);
+              return exitCodes.success;
+            }
+          } else {
             if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
             say(texts.NOTHING_CHANGED);
             return exitCodes.success;

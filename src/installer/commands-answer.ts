@@ -41,7 +41,6 @@ export function packageCommands(root: string, packageName: string): string[] {
   for (const module of KNOWN_MODULES) {
     if (module.packageName !== packageName) continue;
     commands.add(module.command);
-    if (module.legacyCommand !== undefined) commands.add(module.legacyCommand);
   }
   if (packageName === "bun") {
     commands.add("bun");
@@ -61,8 +60,13 @@ export function packageCommands(root: string, packageName: string): string[] {
 
 /** The plain words shown before an install that would replace another program's command. */
 export function foreignCommandText(path: string): string {
-  return `Another program named opum is already there:\n  ${path}\nnpm would remove it, so nothing was changed.\nMove or rename it, then run this again.\n`;
+  const name = (path.split(/[\\/]/).pop() ?? path).replace(/\.(?:cmd|ps1)$/i, "");
+  return `Another program named ${name} is already there:\n  ${path}\nnpm would remove it, so nothing was changed.\nMove or rename it, then run this again.\n`;
 }
+
+/** Shown before an npm install when npm won't say where its global commands are. */
+export const npmRootUnknown =
+  "npm didn't say where its global folder is, so nothing was changed. Run this again.\n";
 
 function isAbsent(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
@@ -158,9 +162,62 @@ const shellForm = [/^\s*#!\/bin\/sh\b/i, /\bbasedir\s*=/, /\$@|\$\{@\}/, /\bexec
 const shellProgramsOurs = (body: string, folder: string, packageFolder: string): boolean =>
   basedirOurs(body, folder, packageFolder, shellForm, /^node(?:\.exe)?$/i);
 
+/** Every program path npm writes for a program with no `#!` line leads into the package. */
+function directPathsOurs(references: readonly string[], folder: string, packageFolder: string): boolean {
+  if (references.length === 0) return false;
+  for (const reference of references) {
+    if (reference === "" || reference.includes("%") || reference.includes("$")) return false;
+    const candidate = win32.join(win32.normalize(folder), reference.replace(/\//g, "\\"));
+    if (!insideFolder(packageFolder, candidate, true)) return false;
+  }
+  return true;
+}
+
+const shellDirectForm = [/^\s*#!\/bin\/sh\b/i, /\bbasedir\s*=/, /\$@|\$\{@\}/];
+function shellDirectOurs(body: string, folder: string, packageFolder: string): boolean {
+  if (!shellDirectForm.every((pattern) => pattern.test(body))) return false;
+  const paths: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (/^\s*#/.test(line)) continue;
+    for (const match of line.matchAll(/\bexec\s+"\$basedir[\\/]([^"]+)"/gi)) paths.push(match[1] ?? "");
+  }
+  return directPathsOurs(paths, folder, packageFolder);
+}
+
 const ps1Form = [/^\s*#!.*pwsh\b/i, /\$basedir\s*=/, /\$args\b/i, /&\s*"\$basedir[\\/]node(?:\.exe|\$exe)?"/i];
 const ps1ProgramsOurs = (body: string, folder: string, packageFolder: string): boolean =>
   basedirOurs(body, folder, packageFolder, ps1Form, /^node(?:\.exe|\$exe)?$/i);
+
+const ps1DirectForm = [/^\s*#!.*pwsh\b/i, /\$basedir\s*=/, /\$args\b/i];
+function ps1DirectOurs(body: string, folder: string, packageFolder: string): boolean {
+  if (!ps1DirectForm.every((pattern) => pattern.test(body))) return false;
+  const paths: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (/^\s*#/.test(line)) continue;
+    for (const match of line.matchAll(/&\s+"\$basedir[\\/]([^"]+)"/gi)) paths.push(match[1] ?? "");
+  }
+  return directPathsOurs(paths, folder, packageFolder);
+}
+
+const cmdDirectForm = [
+  /^\s*@echo off\b/im,
+  /^\s*goto\s+start\s*$/im,
+  /^\s*:find_dp0\s*$/im,
+  /^\s*set\s+dp0=%~dp0\s*$/im,
+  /^\s*:start\s*$/im,
+  /^\s*setlocal\s*$/im,
+  /^\s*call\s+:find_dp0\s*$/im,
+];
+function windowsCmdDirectOurs(body: string, folder: string, packageFolder: string): boolean {
+  if (!cmdDirectForm.every((pattern) => pattern.test(body))) return false;
+  const paths: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (/^\s*(?:rem\b|::)/i.test(line)) continue;
+    const match = /^\s*"%(?:dp0%|~dp0)[\\/]([^"]+)"/i.exec(line);
+    if (match !== null) paths.push(match[1] ?? "");
+  }
+  return directPathsOurs(paths, folder, packageFolder);
+}
 
 function foreignWindows(folder: string, root: string, packageName: string, commands: readonly string[]): string | null {
   const packageFolder = join(root, ...packageName.split("/"));
@@ -183,10 +240,10 @@ function foreignWindows(folder: string, root: string, packageName: string, comma
       }
       const ours =
         extension === ".cmd"
-          ? windowsCmdOurs(path, body, folder, packageFolder)
+          ? windowsCmdOurs(path, body, folder, packageFolder) || windowsCmdDirectOurs(body, folder, packageFolder)
           : extension === ".ps1"
-            ? ps1ProgramsOurs(body, folder, packageFolder)
-            : shellProgramsOurs(body, folder, packageFolder);
+            ? ps1ProgramsOurs(body, folder, packageFolder) || ps1DirectOurs(body, folder, packageFolder)
+            : shellProgramsOurs(body, folder, packageFolder) || shellDirectOurs(body, folder, packageFolder);
       if (!ours) return path;
     }
   }

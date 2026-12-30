@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
-import { answeringVersion, foreignCommand, foreignCommandText, packageCommands } from "./commands-answer.js";
+import { answeringVersion, foreignCommand, foreignCommandText, npmRootUnknown, packageCommands } from "./commands-answer.js";
 import {
   detectModulePresence,
   findExecutable,
@@ -569,7 +569,12 @@ export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): num
   const plan = planAdd(id, io, deps);
   if (!plan.ok) return plan.exitCode;
   if (plan.manager === "npm") {
-    const foreign = foreignFor(deps.globalRoot("npm"), deps.platform ?? process.platform, plan.product.packageName);
+    const root = deps.globalRoot("npm");
+    if (root === null) {
+      io.stderr.write(npmRootUnknown);
+      return exitCodes.validationOrDrift;
+    }
+    const foreign = foreignFor(root, deps.platform ?? process.platform, plan.product.packageName);
     if (foreign !== null) {
       io.stderr.write(foreignCommandText(foreign));
       return exitCodes.validationOrDrift;
@@ -637,6 +642,10 @@ function beginUpdate(io: InstallerIo, deps: InstallerDeps, modules: readonly Kno
   if (typeof plan === "number") return finish(plan);
   if (manager === "npm") {
     const root = deps.globalRoot("npm");
+    if (root === null) {
+      io.stderr.write(npmRootUnknown);
+      return exitCodes.validationOrDrift;
+    }
     const platform = deps.platform ?? process.platform;
     for (const pair of plan) {
       for (const module of pair.members) {

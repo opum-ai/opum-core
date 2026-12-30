@@ -917,7 +917,7 @@ test("another version after a done install is never Installed, and its plugins a
 });
 
 test("a global folder that can't be read any more: may not start, never Installed", async () => {
-  const run = await setup(["--yes"], { globalRoot: null });
+  const run = await setup(["--yes"], { wholeVersion: () => null });
   expect([run.code, run.installs]).toEqual([6, BOTH]);
   expect(run.out).toContain(screen(
     "Not installed:",
@@ -1273,7 +1273,7 @@ test("No at Continue leaves a product and its plugin out together; without an ea
   expect([asked.code, asked.installs, asked.actions]).toEqual([6, ["@opum-ai/context@1.0.2"], ["claude marketplace", "claude opum-context"]]);
   expect(asked.out).toContain(t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"));
   // Nothing was asked before (all products are there): No at the one Continue
-  // question leaves the repair out and names it; the other steps go on.
+  // question ends everything, in no agent either.
   const only = await setup(["--products", "tasks,context,tracker", "--skills", "none"], {
     terminal: true,
     manager: BUN,
@@ -1283,15 +1283,11 @@ test("No at Continue leaves a product and its plugin out together; without an ea
     agents: [CLAUDE],
     answers: [false],
   });
-  expect([only.code, only.installs, only.actions, only.asked]).toEqual([
-    6,
-    [],
-    ["claude marketplace", "claude opum-context"],
-    [t.CONTINUE],
-  ]);
+  expect([only.code, only.installs, only.actions, only.asked]).toEqual([0, [], [], [t.CONTINUE]]);
   expect(only.out).toContain(
     t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"),
   );
+  expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
 });
 
 test("No with nothing left to do still lists what isn't installed", async () => {

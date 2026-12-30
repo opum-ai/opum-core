@@ -149,8 +149,17 @@ test("packageCommands adds manifest bin commands and Bun's two commands", () => 
   expect(packageCommands(root, "bun").sort()).toEqual(["bun", "bunx"]);
   manifest(root, "tool", "cli.js");
   expect(packageCommands(root, "tool")).toEqual(["tool"]);
-  // A known package with no manifest still names its known commands.
+  // A known package with no manifest still names its known commands, never the legacy alias.
   expect(packageCommands(join(base, "none"), "@opum-ai/tracker")).toEqual(["opum-tracker"]);
+  expect(packageCommands(join(base, "none"), "@opum-ai/context")).toEqual(["opum-context"]);
+  expect(packageCommands(join(base, "none"), "@opum-ai/tasks")).toEqual(["opum-tasks"]);
+});
+
+test("foreignCommandText names the command from the path, without .cmd or .ps1", () => {
+  expect(foreignCommandText("/usr/local/bin/bunx")).toStartWith("Another program named bunx is already there:\n");
+  expect(foreignCommandText("/usr/local/bin/opum-tasks")).toStartWith("Another program named opum-tasks is already there:\n");
+  expect(foreignCommandText("C:\\npm\\opum-tasks.cmd")).toStartWith("Another program named opum-tasks is already there:\n");
+  expect(foreignCommandText("C:\\npm\\opum-context.PS1")).toStartWith("Another program named opum-context is already there:\n");
 });
 
 const SH = `#!/bin/sh\nbasedir=$(dirname "$0")\nexec "$basedir/node" "$basedir/node_modules/@opum-ai/tasks/cli.js" "$@"\n`;
@@ -228,6 +237,90 @@ test("win32: an unreadable shim is foreign", () => {
   expect(foreignCommand(root, "win32", "@opum-ai/tasks", ["opum-tasks"])).toBe(join(folder, "opum-tasks.cmd"));
 });
 
+const BUN_SH = [
+  "#!/bin/sh",
+  'basedir=$(dirname "$(echo "$0" | sed -e \'s,\\\\,/,g\')")',
+  "",
+  "case `uname` in",
+  "    *CYGWIN*|*MINGW*|*MSYS*) basedir=`cygpath -w \"$basedir\"`;;",
+  "esac",
+  "",
+  'exec "$basedir/node_modules/bun/bin/bun.exe"   "$@"',
+  "",
+].join("\n");
+const BUN_CMD = [
+  "@ECHO off",
+  "GOTO start",
+  ":find_dp0",
+  "SET dp0=%~dp0",
+  "EXIT /b",
+  ":start",
+  "SETLOCAL",
+  "CALL :find_dp0",
+  '"%dp0%\\node_modules\\bun\\bin\\bun.exe"   %*',
+  "",
+].join("\r\n");
+const BUN_PS1 = [
+  "#!/usr/bin/env pwsh",
+  "$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent",
+  "",
+  '$exe=""',
+  'if ($PSVersionTable.PSVersion -lt "6.0" -or $IsWindows) {',
+  "  # Fix case when both the Windows and Linux builds of Node",
+  "  # are installed in the same directory",
+  '  $exe=".exe"',
+  "}",
+  "# Support pipeline input",
+  "if ($MyInvocation.ExpectingInput) {",
+  '  $input | & "$basedir/node_modules/bun/bin/bun.exe"   $args',
+  "} else {",
+  '  & "$basedir/node_modules/bun/bin/bun.exe"   $args',
+  "}",
+  "exit $LASTEXITCODE",
+  "",
+].join("\r\n");
+
+test("win32: npm's files for Bun with no #! line are ours; a path into another package in each is foreign", () => {
+  const base = freshBase();
+  const root = join(base, "node_modules");
+  const folder = commandFolder("npm", root, "win32");
+  mkdirSync(folder, { recursive: true });
+  const paths = { "": join(folder, "bun"), ".cmd": join(folder, "bun.cmd"), ".ps1": join(folder, "bun.ps1") };
+  const check = () => foreignCommand(root, "win32", "bun", ["bun"]);
+  write(paths[""], BUN_SH);
+  write(paths[".cmd"], BUN_CMD);
+  write(paths[".ps1"], BUN_PS1);
+  expect(check()).toBeNull();
+  for (const ext of ["", ".cmd", ".ps1"] as const) {
+    const saved = readFileSync(paths[ext], "utf8");
+    const other =
+      ext === ".cmd"
+        ? BUN_CMD.replace("node_modules\\bun\\bin\\bun.exe", "node_modules\\other\\bin\\other.exe")
+        : (ext === ".ps1" ? BUN_PS1 : BUN_SH).replace("node_modules/bun/bin/bun.exe", "node_modules/other/bin/other.exe");
+    write(paths[ext], other);
+    expect(check()).toBe(paths[ext]);
+    write(paths[ext], saved);
+  }
+  // A hand-written .cmd that starts another program and only mentions our path in a REM line is foreign.
+  write(
+    paths[".cmd"],
+    [
+      "@ECHO off",
+      "GOTO start",
+      ":find_dp0",
+      "SET dp0=%~dp0",
+      "EXIT /b",
+      ":start",
+      "SETLOCAL",
+      "CALL :find_dp0",
+      "other-program.exe %*",
+      'REM "%dp0%\\node_modules\\bun\\bin\\bun.exe"',
+      "",
+    ].join("\r\n"),
+  );
+  expect(check()).toBe(paths[".cmd"]);
+});
+
 // ---- add and update -----------------------------------------------------------
 
 function installerDeps(root: string, runs: string[][], overrides: Partial<InstallerDeps> = {}): InstallerDeps {
@@ -292,6 +385,39 @@ test("a normal add calls npm once with --no-force", () => {
   expect(runs).toHaveLength(1);
   expect(runs[0]).toEqual(["install", "-g", "--no-force", "--ignore-scripts", "@opum-ai/tasks@1.5.0"]);
   expect(state.err).toBe("");
+});
+
+test("add context and tasks ignore another program's lore and quest in npm's folder", () => {
+  const base = freshBase();
+  const { root } = layout(base);
+  manifest(root, "@opum-ai/context", { "opum-context": "cli.js" });
+  manifest(root, "@opum-ai/tasks", { "opum-tasks": "cli.js" });
+  const lore = installForeign(root, "lore", "file");
+  const quest = installForeign(root, "quest", "file");
+  const runs: string[][] = [];
+  const { state, io: streams } = io();
+  expect(addModule("context", streams, installerDeps(root, runs))).toBe(0);
+  expect(addModule("tasks", streams, installerDeps(root, runs))).toBe(0);
+  expect(runs).toEqual([
+    ["install", "-g", "--no-force", "--ignore-scripts", "@opum-ai/context@1.5.0"],
+    ["install", "-g", "--no-force", "--ignore-scripts", "@opum-ai/tasks@1.5.0"],
+  ]);
+  expect(state.err).toBe("");
+  expect([readFileSync(lore, "utf8"), readFileSync(quest, "utf8")]).toEqual(["another program\n", "another program\n"]);
+});
+
+test("add stops when npm doesn't say where its global folder is", () => {
+  const base = freshBase();
+  const { root } = layout(base);
+  manifest(root, "@opum-ai/tasks", { "opum-tasks": "cli.js" });
+  const runs: string[][] = [];
+  const { state, io: streams } = io();
+  const code = addModule("tasks", streams, installerDeps(root, runs, { globalRoot: () => null }));
+  expect([code, runs, state.err]).toEqual([
+    6,
+    [],
+    "npm didn't say where its global folder is, so nothing was changed. Run this again.\n",
+  ]);
 });
 
 const PAIRS: readonly KnownModule[] = [
@@ -370,6 +496,23 @@ test("a normal update installs each pair once with --no-force", () => {
   expect(state.err).toBe("");
 });
 
+test("update stops when npm doesn't say where its global folder is", () => {
+  const base = freshBase();
+  const root = prepareWorld(base);
+  const runs: string[][] = [];
+  const { state, io: streams } = io();
+  const code = updateAll(
+    streams,
+    installerDeps(root, runs, { globalRoot: () => null, installedVersion: () => "1.5.0" }),
+    PAIRS,
+  );
+  expect([code, runs, state.err]).toEqual([
+    6,
+    [],
+    "npm didn't say where its global folder is, so nothing was changed. Run this again.\n",
+  ]);
+});
+
 // ---- setup --------------------------------------------------------------------
 
 const PACKAGES = { tasks: "@opum-ai/tasks", context: "@opum-ai/context", tracker: "@opum-ai/tracker" };
@@ -378,6 +521,7 @@ const SKILLS: SkillList = { kind: "read", withoutDetails: [], productNotes: {}, 
 
 interface World {
   root?: string;
+  globalRoot?: string | null;
   manager?: ManagerDetection;
   installed?: Record<string, string>;
   halfway?: string[];
@@ -395,6 +539,7 @@ async function setup(argv: string[], world: World = {}) {
     out: "",
     err: "",
     installs: [] as string[],
+    actions: [] as string[],
     managers: [] as string[],
     asked: [] as string[],
     started: [] as string[],
@@ -402,12 +547,13 @@ async function setup(argv: string[], world: World = {}) {
   };
   const base = freshBase();
   const root = world.root === undefined ? join(base, "g", "lib", "node_modules") : world.root;
+  const globalRoot = world.globalRoot === undefined ? root : world.globalRoot;
   mkdirSync(join(base, "g", "lib", "node_modules"), { recursive: true });
   const current: Record<string, string> = { ...(world.installed ?? {}) };
   const after = new Map<string, string | null>();
   const installer: InstallerDeps = {
     detect: () => world.manager ?? { ok: true, manager: "npm" },
-    globalRoot: () => root,
+    globalRoot: () => globalRoot,
     run: () => {
       throw new Error("setup starts its installs itself");
     },
@@ -460,7 +606,10 @@ async function setup(argv: string[], world: World = {}) {
         return known === undefined ? { marketplace: "missing", plugins: [] } : known;
       },
       command: (agent, action) => `${agent} add ${action.kind === "plugin" ? action.name : "marketplace"}`,
-      run: async () => ({ kind: "done" }),
+      run: async (agent, action) => {
+        state.actions.push(`${agent.id} ${action.kind === "plugin" ? action.name : "marketplace"}`);
+        return { kind: "done" };
+      },
     },
     readSkills: async () => SKILLS,
     openQuestions: () => {
@@ -546,6 +695,61 @@ test("setup stops before a dry run, --yes or Continue when a command path is for
   expect([yes.code, yes.installs, yes.started, yes.err]).toEqual([6, [], [], EXACT(foreignTask)]);
   const dryProduct = await setup(["--dry-run", "--products", "tasks"], { root: tasksLayout.root });
   expect([dryProduct.code, dryProduct.installs, dryProduct.started, dryProduct.err]).toEqual([6, [], [], EXACT(foreignTask)]);
+});
+
+test("setup stops when npm doesn't say where its global folder is", async () => {
+  const base = freshBase();
+  const { root } = layout(base);
+  manifest(root, "@opum-ai/tasks", { "opum-tasks": "cli.js" });
+  const run = await setup(["--yes", "--products", "tasks"], { root, globalRoot: null });
+  expect([run.code, run.installs, run.started, run.actions, run.err]).toEqual([
+    6,
+    [],
+    [],
+    [],
+    "npm didn't say where its global folder is, so nothing was changed. Run this again.\n",
+  ]);
+});
+
+test("No at Continue with npm: without an earlier question it ends everything; with one only the repair is left out", async () => {
+  const base = freshBase();
+  const { root } = layout(base);
+  manifest(root, PACKAGES.tasks, { "opum-tasks": "cli.js" });
+  manifest(root, PACKAGES.context, { "opum-context": "cli.js" });
+  const states = { claude: { marketplace: "missing" as const, plugins: [] } };
+  const only = await setup(["--products", "tasks,context,tracker", "--skills", "none"], {
+    root,
+    terminal: true,
+    installed: { [PACKAGES.context]: "1.0.2", [PACKAGES.tracker]: "1.0.2" },
+    halfway: [PACKAGES.tasks],
+    states,
+    agents: [CLAUDE],
+    answers: [false],
+  });
+  expect([only.code, only.installs, only.actions, only.asked]).toEqual([0, [], [], [t.CONTINUE]]);
+  expect(only.out).toContain(
+    t.notInstalled("Opum Tasks", t.repairLeftOut, "npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2"),
+  );
+  expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+
+  const asked = await setup([], {
+    root,
+    terminal: true,
+    installed: { [PACKAGES.tracker]: "1.0.2" },
+    halfway: [PACKAGES.tasks],
+    states,
+    agents: [CLAUDE],
+    answers: [true, false],
+  });
+  expect([asked.code, asked.installs, asked.actions, asked.asked]).toEqual([
+    6,
+    ["@opum-ai/context@1.0.2"],
+    ["claude marketplace", "claude opum-context"],
+    [t.PRODUCT_QUESTIONS.context, t.CONTINUE],
+  ]);
+  expect(asked.out).toContain(
+    t.notInstalled("Opum Tasks", t.repairLeftOut, "npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2"),
+  );
 });
 
 // ---- Continue and repairs with npm -------------------------------------------
