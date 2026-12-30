@@ -94,6 +94,17 @@ function foreignPosix(folder: string, root: string, packageName: string, command
       return null;
     }
   })();
+  const inScope = `${sep}node_modules${sep}${packageName.split("/").join(sep)}${sep}`;
+  /** `target` lies in this package of the same node_modules folder, reached over other links. */
+  const sameFolder = (target: string): boolean => {
+    const at = target.lastIndexOf(inScope);
+    if (at === -1) return false;
+    try {
+      return realpathSync(target.slice(0, at + `${sep}node_modules`.length)) === realpathSync(root);
+    } catch {
+      return false;
+    }
+  };
   for (const command of commands) {
     const path = join(folder, command);
     let stat;
@@ -121,7 +132,7 @@ function foreignPosix(folder: string, root: string, packageName: string, command
       }
     }
     const ours =
-      insideFolder(packageFolder, target, false) || (realPackage !== null && insideFolder(realPackage, target, false));
+      insideFolder(packageFolder, target, false) || (realPackage !== null && insideFolder(realPackage, target, false)) || sameFolder(target);
     if (!ours) return path;
   }
   return null;

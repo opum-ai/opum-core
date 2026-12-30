@@ -107,8 +107,8 @@ interface Selection {
   bunless: boolean;
   /** Lines under `Not installed`. */
   readonly missing: string[];
-  /** Whether a question was put to the person while the choices were made. */
-  asked: boolean;
+  /** Whether the person said yes to a product or Bun, or picked a skill. */
+  agreed: boolean;
 }
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
@@ -267,7 +267,7 @@ async function checkAndInstall(
   const forcedSteps = repairSteps.filter((step) => step.args.includes("--force"));
   if (forcedSteps.length > 0) say(texts.BUN_FORCE);
   if (questions !== null) {
-    if (repairSteps.length > 0 || (!chosen.asked && planChanges(facts, plan))) {
+    if (repairSteps.length > 0 || (!chosen.agreed && planChanges(facts, plan))) {
       for (const step of repairSteps) say(texts.repair(`Opum ${texts.PRODUCT_NAMES[step.id]}`));
       const answer = await questions.confirm(texts.CONTINUE);
       // Ctrl-C right after the answer is close()'s to report; either way nothing starts.
@@ -286,7 +286,7 @@ async function checkAndInstall(
               ),
             );
           }
-          if (chosen.asked) {
+          if (chosen.agreed) {
             const dropped = new Set<Step>(repairSteps);
             // Bun is only there for Tracker.
             if (repairSteps.some((step) => step.id === "tracker")) for (const step of plan.steps) if (step.kind === "bun") dropped.add(step);
@@ -697,23 +697,18 @@ async function choose(
   say: (text: string) => void,
   questions: Questions | null,
 ): Promise<Selection | null> {
-  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [], asked: false };
+  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [], agreed: false };
   const ask =
     questions === null
       ? null
       : {
-          confirm: async (question: string): Promise<boolean | null> => {
-            chosen.asked = true;
-            return questions.confirm(question);
-          },
-          pick: async (listText: string, items: readonly PickItem[]): Promise<readonly string[] | null> => {
-            chosen.asked = true;
-            return questions.pick(listText, items);
-          },
+          confirm: (question: string): Promise<boolean | null> => questions.confirm(question),
+          pick: (listText: string, items: readonly PickItem[]): Promise<readonly string[] | null> => questions.pick(listText, items),
           close: () => questions.close(),
         };
   /** A stop can come after the last answer and before close(). */
   let late = false;
+  const agreed = new Set<ProductId>();
   try {
     for (const id of PRODUCT_ORDER) {
       const state = facts.products.find((product) => product.id === id) as Facts["products"][number];
@@ -725,6 +720,7 @@ async function choose(
         const answer = await ask.confirm(texts.PRODUCT_QUESTIONS[id]);
         if (answer === null) return null;
         wanted = answer;
+        if (answer) agreed.add(id);
       }
       if (wanted) chosen.products.push(id);
     }
@@ -738,7 +734,10 @@ async function choose(
       const answer = bunAsked === null ? false : await bunAsked.confirm(texts.bunQuestion(facts.bunVersion));
       if (answer === null) return null;
       chosen.installBun = answer;
+      // For a broken Tracker, Continue asks about the repair itself.
+      if (answer && tracker?.kind === "missing") agreed.add("tracker");
       if (!answer) {
+        agreed.delete("tracker");
         chosen.products.splice(chosen.products.indexOf("tracker"), 1);
         const platform = facts.system.platform;
         // Asked for by name, it counts as missing; else it was never asked for.
@@ -772,8 +771,11 @@ async function choose(
         const picked = await pickSkills(list, facts, agents, ask, say);
         if (picked === null) return null;
         chosen.skills.push(...picked);
+        chosen.agreed = picked.length > 0;
       }
     }
+    // A No, or a Yes that fell away with Bun, asks for nothing.
+    chosen.agreed ||= agreed.size > 0;
   } finally {
     // While the terminal is read, Ctrl-C is not a signal.
     late = ask?.close() === "stopped";

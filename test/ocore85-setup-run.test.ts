@@ -1290,6 +1290,15 @@ test("No at Continue leaves a product and its plugin out together; without an ea
   expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
 });
 
+test("a picked skill is a Yes, an empty pick isn't", async () => {
+  const world = { terminal: true, installed: ALL, agents: [CLAUDE], states: { claude: { marketplace: "missing" as const, plugins: [] } } };
+  const picked = await setup([], { ...world, picked: ["both"] });
+  expect(picked.asked).not.toContain(t.CONTINUE);
+  expect(picked.actions).toContain("claude both");
+  const none = await setup([], { ...world, picked: [], answers: [false] });
+  expect([none.asked.at(-1), none.actions]).toEqual([t.CONTINUE, []]);
+});
+
 test("No with nothing left to do still lists what isn't installed", async () => {
   // Context was refused in its question, so the person was asked; No to the
   // repair of Tasks leaves no step, and the left-out product is named.

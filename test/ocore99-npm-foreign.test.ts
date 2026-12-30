@@ -141,6 +141,33 @@ test("POSIX: a prefix reached through a link, and a prefix with a space, are our
   expect(foreignCommand(linkedRoot, process.platform, "@opum-ai/tasks", ["opum-tasks"])).toBeNull();
 });
 
+test("a linked prefix whose node_modules is a link too keeps its own command, also when its file is gone", () => {
+  if (!posix) return;
+  const base = freshBase();
+  const real = join(base, "node22");
+  const packages = join(base, "packages");
+  mkdirSync(join(real, "bin"), { recursive: true });
+  mkdirSync(join(real, "lib"));
+  mkdirSync(join(packages, "@opum-ai", "tasks"), { recursive: true });
+  symlinkSync(packages, join(real, "lib", "node_modules"), "dir");
+  const prefix = join(base, "current");
+  symlinkSync(real, prefix, "dir");
+  const root = join(prefix, "lib", "node_modules");
+  const command = join(prefix, "bin", "opum-tasks");
+  const judged = () => foreignCommand(root, process.platform, "@opum-ai/tasks", ["opum-tasks"]);
+  symlinkSync("../lib/node_modules/@opum-ai/tasks/cli.js", command);
+  expect(judged()).toBeNull();
+  writeFileSync(join(packages, "@opum-ai", "tasks", "cli.js"), "#!/usr/bin/env node\n");
+  expect(judged()).toBeNull();
+  // Another package there, and our package's name in another node_modules, stay foreign.
+  mkdirSync(join(base, "other", "node_modules", "@opum-ai", "tasks"), { recursive: true });
+  for (const text of ["../lib/node_modules/@other/tasks/cli.js", "../lib/node_modules/@opum-ai/tasks/../../x.js", "../../other/node_modules/@opum-ai/tasks/cli.js"]) {
+    rmSync(command);
+    symlinkSync(text, command);
+    expect(judged()).toBe(command);
+  }
+});
+
 test("packageCommands adds manifest bin commands and Bun's two commands", () => {
   const base = freshBase();
   const root = join(base, "lib", "node_modules");
@@ -802,6 +829,33 @@ test("No at Continue with npm: without an earlier question it ends everything; w
   );
 });
 
+test("No to every question changes nothing, in no agent either", async () => {
+  const base = freshBase();
+  const { root } = layout(base);
+  manifest(root, PACKAGES.tasks, { "opum-tasks": "cli.js" });
+  manifest(root, PACKAGES.context, { "opum-context": "cli.js" });
+  // Context works, but Claude Code doesn't have its plugin.
+  const states = { claude: { marketplace: "missing" as const, plugins: [] } };
+  const common = { root, terminal: true, states, agents: [CLAUDE] };
+  const questions = [t.PRODUCT_QUESTIONS.tracker, t.CONTINUE];
+  const broken = { ...common, installed: { [PACKAGES.context]: "1.0.2" }, halfway: [PACKAGES.tasks] };
+  const whole = { ...common, installed: { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2" } };
+  for (const facts of [broken, whole]) {
+    const no = await setup(["--skills", "none"], { ...facts, answers: [false, false] });
+    expect([no.code, no.installs, no.actions, no.asked]).toEqual([0, [], [], questions]);
+    expect(no.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+  }
+  // A Yes that falls away with Bun asks for nothing either.
+  const bun = await setup(["--skills", "none"], { ...whole, answers: [true, false, false] });
+  expect([bun.code, bun.installs, bun.actions, bun.asked.length, bun.asked.at(-1)]).toEqual([0, [], [], 3, t.CONTINUE]);
+  // Tracker named and Bun agreed to is a Yes: no further question.
+  const named = await setup(["--products", "tasks,context,tracker", "--skills", "none"], { ...whole, answers: [true] });
+  expect([named.code, named.asked.length, named.actions.length]).toEqual([0, 1, 3]);
+  const yes = await setup(["--skills", "none"], { ...whole, answers: [false, true] });
+  expect([yes.code, yes.installs, yes.asked]).toEqual([0, [], questions]);
+  expect(yes.actions).toEqual(["claude marketplace", "claude opum-tasks", "claude opum-context"]);
+});
+
 // ---- Continue and repairs with npm -------------------------------------------
 
 test("a broken Tasks with npm is asked once, named, and No leaves it out with one entry", async () => {
@@ -892,9 +946,11 @@ test("No at Continue to the repair of Tracker leaves Bun out too", async () => {
     terminal: true,
     installed: { [PACKAGES.tasks]: "1.0.2", [PACKAGES.context]: "1.0.2" },
     halfway: [PACKAGES.tracker],
+    states: { claude: { marketplace: "missing" as const, plugins: [] } },
+    agents: [CLAUDE],
     answers: [true, false],
   });
   expect(run.asked.at(-1)).toBe(t.CONTINUE);
-  expect([run.code, run.installs, run.started]).toEqual([0, [], []]);
+  expect([run.code, run.installs, run.started, run.actions]).toEqual([0, [], [], []]);
   expect(run.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
 });
