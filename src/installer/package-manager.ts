@@ -62,6 +62,21 @@ export const PACKAGE_MANAGERS: readonly UsableManager[] = Object.freeze([
 /** Upper bound for the partner command's `--version` probe (OCORE-74). */
 export const PARTNER_VERSION_TIMEOUT_MS = 10_000;
 
+/**
+ * What npm gets for an install, over what it inherits: its `force` is always
+ * off, so it never overwrites a command of another program whatever any npmrc
+ * or setting says (OCORE-95). The printed commands stay as they are; Bun's own
+ * `--force` in the repair command stays.
+ */
+export const NPM_INSTALL_ENV: Readonly<NodeJS.ProcessEnv> = Object.freeze({
+  npm_config_force: "false",
+});
+
+/** `env` for one install a manager runs: npm gets {@link NPM_INSTALL_ENV}, Bun nothing. */
+export function installEnv(manager: PackageManager, env: ManagerEnv): ManagerEnv {
+  return manager === "npm" ? { ...env, extraEnv: NPM_INSTALL_ENV } : env;
+}
+
 export interface ManagerRunResult {
   readonly status: number | null;
   readonly stdout: string;
@@ -121,6 +136,7 @@ function runPlan(
     systemRoot: env.systemRoot,
     startFolder: env.startFolder,
     home: env.home,
+    extraEnv: env.extraEnv,
   };
   let plan: LaunchPlan;
   try {
