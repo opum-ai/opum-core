@@ -119,6 +119,13 @@ opum_install() {
       "  $1" \
       "Opum Core can't be installed beside it with Bun."
   }
+  # $1 the path of the other program.
+  text_npm_foreign() {
+    opum_say 'Another program named opum is already there:' \
+      "  $1" \
+      'npm would remove it, so nothing was changed.' \
+      'Move or rename it, then run this again.'
+  }
   text_failed() {
     opum_say "$1 could not install Opum Core. The message above says why." \
       'To try again, run the same command.'
@@ -447,6 +454,51 @@ opum_install() {
     done
     # shellcheck disable=SC3013
     [ / -ef "$2" ]
+  }
+  # The path $1 with its . and .. parts taken out, the way the shell alone can.
+  opum_fold() {
+    opum_fold_in=$1
+    opum_fold_out=''
+    while [ -n "$opum_fold_in" ]; do
+      case $opum_fold_in in
+        */*) opum_fold_piece=${opum_fold_in%%/*}; opum_fold_in=${opum_fold_in#*/} ;;
+        *) opum_fold_piece=$opum_fold_in; opum_fold_in='' ;;
+      esac
+      case $opum_fold_piece in
+        '' | .) ;;
+        ..) opum_fold_out=${opum_fold_out%/*} ;;
+        *) opum_fold_out=$opum_fold_out/$opum_fold_piece ;;
+      esac
+    done
+    printf '%s' "${opum_fold_out:-/}"
+  }
+  # True when the command at $1 is there and is not this npm's own: a link whose text
+  # leads into Core's package folder. A link into Core counts even where its file is gone.
+  opum_npm_foreign() {
+    if [ ! -L "$1" ] && [ ! -e "$1" ]; then return 1; fi
+    if [ ! -L "$1" ]; then return 0; fi
+    if command -v readlink >/dev/null 2>&1; then
+      opum_link=$(readlink "$1" 2>/dev/null) || opum_link=''
+    else
+      opum_listing=$(ls -ld "$1" 2>/dev/null) || opum_listing=''
+      case $opum_listing in
+        *" $1 -> "*) opum_link=${opum_listing##*" $1 -> "} ;;
+        *) opum_link='' ;;
+      esac
+    fi
+    case $opum_link in
+      '' | *"$opum_newline"*) return 0 ;;
+    esac
+    case $opum_link in
+      /*) opum_target=$opum_link ;;
+      *) opum_target=$(opum_real "${1%/*}")/$opum_link ;;
+    esac
+    opum_target=$(opum_fold "$(opum_real "$opum_target")")
+    opum_package=$(opum_fold "$(opum_real "$opum_root/@opum-ai/core")")
+    case $opum_target in
+      "$opum_package"/*) return 1 ;;
+      *) return 0 ;;
+    esac
   }
   # True for one line that is a full path.
   opum_absolute() {
@@ -822,6 +874,16 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     opum_have=''
     opum_force=''
     opum_command_file=''
+    # npm removes whatever stands at its command path below; stop before it does.
+    if [ "$opum_tool" = npm ]; then
+      opum_prefix=$(cd / && "$opum_bin" prefix -g </dev/null) || { opum_check_windows_npm; opum_stop text_no_folder npm 'npm prefix -g'; }
+      opum_absolute "$opum_prefix" || opum_unusable "$opum_prefix"
+      opum_command_file=$opum_prefix/bin/opum
+      if opum_npm_foreign "$opum_command_file"; then
+        text_npm_foreign "$opum_command_file" >&2
+        exit 1
+      fi
+    fi
     if [ -f "$opum_root/@opum-ai/core/package.json" ]; then
       if [ -f "$opum_entry" ]; then
         opum_find_command
@@ -861,12 +923,14 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
       fi
     fi
     opum_add=install
+    opum_flags=''
+    if [ "$opum_tool" = npm ]; then opum_flags='--no-force '; fi
     if [ "$opum_tool" = bun ]; then opum_add=add; fi
     if [ -n "$opum_keep" ] || [ -z "$opum_dry" ]; then opum_need_terminal; fi
     if [ -n "$opum_keep" ]; then
       opum_say "Opum Core $opum_have is already installed."
     elif [ -n "$opum_dry" ]; then
-      text_dry_run "$opum_tool $opum_add -g --ignore-scripts @opum-ai/core@$opum_want"
+      text_dry_run "$opum_tool $opum_add -g $opum_flags--ignore-scripts @opum-ai/core@$opum_want"
       exit 0
     else
       if [ -n "$opum_have" ]; then
@@ -909,7 +973,7 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
           set -- "$opum_volta" setup "$@"
         else
           if [ "$opum_tool" = bun ]; then opum_force=1; fi
-          opum_again="$opum_tool $opum_add -g ${opum_force:+--force }--ignore-scripts @opum-ai/core@$opum_want"
+          opum_again="$opum_tool $opum_add -g $opum_flags${opum_force:+--force }--ignore-scripts @opum-ai/core@$opum_want"
           if [ ! -f "$opum_entry" ]; then
             text_missing "$opum_entry" "$opum_again" >&2
           elif [ -n "$opum_command_file" ] && [ ! -e "$opum_command_file" ]; then
