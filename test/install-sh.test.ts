@@ -66,6 +66,14 @@ case "$1 $2" in
   "install -g")
     if ! [ -c /dev/stdin ]; then echo "npm was given the script's input" >> "$STUB_LOG"; fi
     for last; do :; done
+    if [ -n "$STUB_FORCE_LOG" ]; then echo "force=\${npm_config_force-}" >> "$STUB_LOG"; fi
+    if [ -n "$STUB_FOREIGN" ] && [ -f "${prefix}/bin/opum" ]; then
+      # As npm: the command line wins, then either spelling of the setting that says yes.
+      case " $* | \${NPM_CONFIG_FORCE-} | \${npm_config_force-true} " in
+        *" --no-force "* | *" |  | false ") echo "npm error EEXIST: file already exists" >&2; exit 1 ;;
+      esac
+      /bin/rm -f "${prefix}/bin/opum"
+    fi
     if [ -n "$STUB_FAIL" ]; then echo "npm error boom" >&2; exit 1; fi
     core="${prefix}/lib/node_modules/@opum-ai/core"
     /bin/mkdir -p "$core/bin"
@@ -321,12 +329,14 @@ describe.skipIf(!posixHost).concurrent("install.sh stops and changes nothing (S3
 });
 
 const calls = (m: Fixture) => m.log().filter((line) => !/ (--version|root|prefix|view|pm) /.test(`${line.split(" | ")[0]} `));
+/** Core 1.0.0 to 1.0.2 know no setup, as the real ones. */
+const OLD_CORE = `[ "$1" != setup ] || { echo 'opum: unknown command "setup"' >&2; exit 2; }; `;
 const core = (m: Fixture, version: string) => {
   const dir = join(m.fx, "npm-global/lib/node_modules/@opum-ai/core");
   mkdirSync(join(dir, "bin"), { recursive: true });
   writeFileSync(join(dir, "package.json"), `{"version":"${version}"}`);
   writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-  program(join(m.fx, "npm-global/bin/opum"), `echo ${version}`);
+  program(join(m.fx, "npm-global/bin/opum"), `${/^1\.0\.[0-2]$/.test(version) ? OLD_CORE : ""}echo ${version}`);
 };
 const header = (m: Fixture) => `Using npm 11.21.3 at ${m.fx}/bin/npm\nIts global folder is ${m.fx}/npm-global/lib/node_modules\n`;
 
@@ -338,7 +348,7 @@ describe.skipIf(!posixHost).concurrent("install.sh installs and starts setup", (
     const run = await install(m, ["--yes", "--products", "tasks,context"], shell);
     expect(run).toEqual({ code: 0, out: `${header(m)}Installing Opum Core 1.0.3 ...\n`, err: "" });
     expect(calls(m)).toEqual([
-      "npm:/npm-global install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/",
+      "npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/",
       "core setup --yes --products tasks,context | tty=false",
     ]);
     // Every call of npm is made from the root folder, so no project's .npmrc is read.
@@ -385,7 +395,7 @@ describe.skipIf(!posixHost).concurrent("install.sh installs and starts setup", (
     for (const version of ["1.0.3", "1.0.10", "1.2.0", "2.0.0"]) {
       const m = machine({ env: () => ({ OPUM_VERSION: version }) });
       expect((await install(m)).code).toBe(0);
-      expect(installs(m)).toEqual([`npm:/npm-global install -g --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@${version} | cwd=/`]);
+      expect(installs(m)).toEqual([`npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@${version} | cwd=/`]);
       expect(m.log().filter((line) => line.includes(" view "))).toEqual([]);
     }
   });
@@ -790,16 +800,36 @@ case "$1" in
 esac`;
 
   test("a Core under Bun's folder is replaced with Bun, although npm is there", async () => {
-    const own = opumAt(["home/.bun/bin"]);
-    const m = machine({ ...own, stubs: (fx) => ({ bun: bun(fx) }) });
+    const m = machine({
+      stubs: (fx) => ({ bun: bun(fx) }),
+      setup: (fx) => {
+        const dir = join(fx, "home/.bun/install/global/node_modules/@opum-ai/core");
+        mkdirSync(join(dir, "bin"), { recursive: true });
+        mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
+        writeFileSync(join(dir, "package.json"), `{"version":"1.0.2"}`);
+        writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
+        program(join(fx, "home/.bun/bin/opum"), `${OLD_CORE}echo 1.0.2`);
+      },
+      env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
+    });
     expect((await install(m)).code).toBe(0);
     expect(installs(m)).toEqual(["bun add -g --ignore-scripts @opum-ai/core@1.0.3 | cwd=/"]);
   });
 
-  test("the same without the bun command stops instead of a second copy", async () => {
-    const m = machine(opumAt(["home/.bun/bin"]));
-    expect((await install(m)).err).toContain("installed with bun. Update it with the same tool:\n  bun add -g @opum-ai/core@1.0.3");
-    expect(installs(m)).toEqual([]);
+  test("a foreign opum in Bun's folder without the bun command: npm installs and it stays byte for byte", async () => {
+    const m = machine({
+      setup: (fx) => {
+        mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
+        program(join(fx, "home/.bun/bin/opum"), 'echo "foreign $*" >> "$STUB_LOG"; exit 9');
+      },
+      env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
+    });
+    const foreign = readFileSync(join(m.fx, "home/.bun/bin/opum"));
+    const run = await install(m);
+    expect(run.code, run.err).toBe(0);
+    expect(installs(m)).toEqual(["npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/"]);
+    expect(m.log().filter((line) => line.startsWith("foreign "))).toEqual([]);
+    expect(readFileSync(join(m.fx, "home/.bun/bin/opum"))).toEqual(foreign);
   });
 
   test("Bun's global folder follows XDG_CACHE_HOME", async () => {
@@ -946,9 +976,18 @@ esac`,
         if (missing !== "command") program(join(fx, "home/.bun/bin/opum"), "echo 1.0.3");
       },
     });
-    await install(m);
-    const forced = "bun add -g --force --ignore-scripts @opum-ai/core@1.0.3 | cwd=/";
-    expect(installs(m)).toEqual(missing === "nothing" ? [] : [forced]);
+    const run = await install(m);
+    if (missing === "nothing") {
+      expect(run.code, run.err).toBe(0);
+      expect(installs(m)).toEqual([]);
+      return;
+    }
+    expect(run.code).toBe(1);
+    expect(run.err).toBe(
+      "Opum Core is installed, but it doesn't start. Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost.\nTo repair it, run this command, and then this script again:\n  bun add -g --force --ignore-scripts @opum-ai/core@1.0.3\n\nNothing was changed.\n",
+    );
+    expect(installs(m)).toEqual([]);
+    expect(m.log().filter((line) => line.includes("--force"))).toEqual([]);
   });
 
   const NO_ANSWER = (m: Fixture) =>
@@ -1124,7 +1163,6 @@ esac`,
     ["pnpm", "home/Library/pnpm", "pnpm add -g @opum-ai/core@1.0.3", 'exec /bin/sleep 60'],
     ["Yarn", "home/.yarn/bin", "yarn global add @opum-ai/core@1.0.3", 'case "$1" in --version) echo 1.0.2 ;; *) exec /bin/sleep 60 ;; esac'],
     ["Volta", "home/.volta/bin", "volta install @opum-ai/core@1.0.3", 'exec /bin/sleep 60'],
-    ["Bun without bun", "home/.bun/bin", "bun add -g --force @opum-ai/core@1.0.3", 'exec /bin/sleep 60'],
   ])("an opum of %s that hangs is named, with its command", async (_name, folder, command, body) => {
     const m = machine(hanging(folder, body));
     const run = await install(m);
@@ -1146,6 +1184,188 @@ esac`,
     const m = machine();
     await install(m);
     expect(m.log().find((line) => line.includes(" view "))).toContain("view @opum-ai/core version --fetch-retries=1 --fetch-retry-mintimeout=500 --fetch-retry-maxtimeout=500 --fetch-timeout=7000 | cwd=/");
+  });
+});
+
+/** One row per rule of OCORE-94, named for the rule it holds. */
+const newCore = (m: Fixture, version: string) => {
+  const dir = join(m.fx, "npm-global/lib/node_modules/@opum-ai/core");
+  mkdirSync(join(dir, "bin"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), `{"version":"${version}"}`);
+  writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
+  program(join(m.fx, "npm-global/bin/opum"), `${/^1\.0\.[0-2]$/.test(version) ? OLD_CORE : ""}echo ${version}`);
+};
+const newHeader = (m: Fixture) => `Using npm 11.21.3 at ${m.fx}/bin/npm\nIts global folder is ${m.fx}/npm-global/lib/node_modules\n`;
+const REGISTRY_OLD = "npm's registry offers Opum Core 1.0.2, and this script needs 1.0.3 or newer.\nIf you use a registry of your own, it may not have the new version yet.";
+/** Every call except the ones that only ask: the same rule the other describes use. */
+const newCalls = (m: Fixture) => m.log().filter((line) => !/ (--version|root|prefix|view|pm) /.test(`${line.split(" | ")[0]} `));
+
+describe.skipIf(!posixHost).concurrent("install.sh takes care of what is already there (OCORE-94)", () => {
+  test("a registry answer below 1.0.3 stops before anything changes", async () => {
+    const m = machine({ env: () => ({ STUB_LATEST: "1.0.2" }) });
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.out).toBe(newHeader(m));
+    expect(run.err).toBe(`${REGISTRY_OLD}${NOTHING}`);
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("an installed 1.0.2 stops too when the registry answers 1.0.2: that Core has no setup", async () => {
+    const m = machine({ env: () => ({ STUB_LATEST: "1.0.2" }) });
+    newCore(m, "1.0.2");
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.err).toBe(`${REGISTRY_OLD}${NOTHING}`);
+    expect(run.code).toBe(1);
+    expect(newCalls(m)).toEqual([]);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("an installed 1.0.3 stays when the registry answers 1.0.2", async () => {
+    const m = machine({ env: () => ({ STUB_LATEST: "1.0.2" }) });
+    newCore(m, "1.0.3");
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.out).toBe(`${newHeader(m)}Opum Core 1.0.3 is already installed.\n`);
+    expect(newCalls(m)).toEqual(["core setup --yes | tty=false"]);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("an installed 1.0.4 stays when the registry answers 1.0.3", async () => {
+    const m = machine();
+    newCore(m, "1.0.4");
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.out).toBe(`${newHeader(m)}Opum Core 1.0.4 is already installed.\n`);
+    expect(newCalls(m)).toEqual(["core setup --yes | tty=false"]);
+    expect(installs(m)).toEqual([]);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("a Core whose setup doesn't start is installed again", async () => {
+    const m = machine();
+    newCore(m, "1.0.3");
+    program(join(m.fx, "npm-global/bin/opum"), 'case "$*" in "--version") echo 1.0.3 ;; *) exit 6 ;; esac');
+    const run = await install(m);
+    expect(run.code, run.err).toBe(0);
+    expect(run.out).toBe(`${newHeader(m)}Installing Opum Core 1.0.3 ...\n`);
+    expect(installs(m)).toHaveLength(1);
+    expect(newCalls(m).at(-1)).toBe("core setup --yes | tty=false");
+  });
+
+  test("a Core installed again whose setup still doesn't start is named", async () => {
+    const m = machine({ env: () => ({ STUB_COMMAND: 'case "$*" in "--version") echo 1.0.3 ;; *) exit 6 ;; esac' }) });
+    const run = await install(m);
+    expect(run.err).toBe(
+      `The command of Opum Core does not answer:\n  ${m.fx}/npm-global/bin/opum\nInstall Core again with:\n  npm install -g --ignore-scripts @opum-ai/core@1.0.3\nThen run this script again.\n`,
+    );
+    expect(run.code).toBe(1);
+  });
+
+  test.each([{}, { npm_config_force: "true" }, { NPM_CONFIG_FORCE: "true" }])("npm never overwrites a foreign opum, whatever its settings say: %j", async (settings) => {
+    const m = machine({
+      env: () => ({ ...settings, STUB_FOREIGN: "1", STUB_FORCE_LOG: "1" }),
+      setup: (fx) => program(join(fx, "npm-global/bin/opum"), 'printf "foreign command\\n"'),
+    });
+    const foreign = join(m.fx, "npm-global/bin/opum");
+    const before = readFileSync(foreign);
+    const run = await install(m);
+    expect(run.code).toBe(1);
+    expect(run.err).toContain("npm could not install Opum Core. The message above says why.");
+    expect(readFileSync(foreign)).toEqual(before);
+    expect(m.log()).toContain("force=false");
+  });
+
+  const REPAIR =
+    "Opum Core is installed, but it doesn't start. Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost.\nTo repair it, run this command, and then this script again:\n  bun add -g --force --ignore-scripts @opum-ai/core@1.0.3\n\nNothing was changed.\n";
+
+  test("a broken Core with Bun stops: the repair is the person's, and nothing was changed", async () => {
+    const m = machine({
+      without: ["npm"],
+      stubs: (fx) => ({
+        bun: `echo "bun $* | cwd=$PWD" >> "$STUB_LOG"
+${bunBin(fx)}
+case "$*" in
+  --version) echo 1.3.14 ;;
+  "pm bin -g") echo "${fx}/home/.bun/bin" ;;
+  pm*) echo 1.0.3 ;;
+esac`,
+      }),
+      setup: (fx) => {
+        const dir = join(fx, "home/.bun/install/global/node_modules/@opum-ai/core");
+        mkdirSync(join(dir, "bin"), { recursive: true });
+        mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
+        writeFileSync(join(dir, "package.json"), `{"version":"1.0.3"}`);
+        writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
+        program(join(fx, "home/.bun/bin/opum"), "exit 1");
+      },
+    });
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.code).toBe(1);
+    expect(run.err).toBe(REPAIR);
+    expect(installs(m)).toEqual([]);
+    expect(m.log().filter((line) => line.includes("--force"))).toEqual([]);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("a foreign opum in Bun's folder stops the Bun install before anything changes", async () => {
+    const m = machine({
+      without: ["npm"],
+      stubs: (fx) => ({
+        bun: `echo "bun $* | cwd=$PWD" >> "$STUB_LOG"
+${bunBin(fx)}
+case "$*" in
+  --version) echo 1.3.14 ;;
+  "pm bin -g") echo "${fx}/home/.bun/bin" ;;
+  pm*) echo 1.0.3 ;;
+esac`,
+      }),
+      setup: (fx) => {
+        mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
+        program(join(fx, "home/.bun/bin/opum"), 'echo "foreign $*" >> "$STUB_LOG"; exit 9');
+      },
+      env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
+    });
+    const foreign = join(m.fx, "home/.bun/bin/opum");
+    const bytes = readFileSync(foreign);
+    const before = folders(m.fx);
+    const run = await install(m);
+    expect(run.err).toBe(
+      `Another program named opum is already there:\n  ${foreign}\nOpum Core can't be installed beside it with Bun.\n\nNothing was changed.\n`,
+    );
+    expect(run.code).toBe(1);
+    expect(installs(m)).toEqual([]);
+    expect(m.log().filter((line) => line.startsWith("foreign "))).toEqual([]);
+    expect(readFileSync(foreign)).toEqual(bytes);
+    expect(folders(m.fx)).toEqual(before);
+  });
+
+  test("bun is not chosen because of a foreign opum in its folder, and never asked", async () => {
+    const m = machine({
+      stubs: (fx) => ({ bun: 'echo "bun $*" >> "$STUB_LOG"; exit 9' }),
+      setup: (fx) => {
+        mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
+        program(join(fx, "home/.bun/bin/opum"), 'echo "foreign $*" >> "$STUB_LOG"; exit 9');
+      },
+      env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
+    });
+    const run = await install(m);
+    expect(run.code, run.err).toBe(0);
+    expect(installs(m)).toEqual(["npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/"]);
+    expect(m.log().filter((line) => line.startsWith("bun ") || line.startsWith("foreign "))).toEqual([]);
+  });
+
+  test("--dry-run writes nothing, also where npm's folder can't be written to", async () => {
+    expect(process.getuid?.()).not.toBe(0);
+    const m = machine({ setup: (fx) => chmodSync(join(fx, "npm-global/lib/node_modules"), 0o555) });
+    const before = folders(m.fx);
+    const run = await install(m, ["--dry-run"]);
+    expect(run.code).toBe(1);
+    expect(run.err).toStartWith("npm can't write to its global folder:");
+    expect(folders(m.fx)).toEqual(before);
   });
 });
 
@@ -1265,8 +1485,9 @@ describe("the text of install.sh", () => {
     const shellCode = code.join("\n").replaceAll("$opum_name's", "$opum_name").replace(/'[^']*'/g, "''");
     const set = [...shellCode.matchAll(/(?:^[ \t]*|[;&|()][ \t]*|\bfor )([A-Za-z_]\w*)(?:=(?![=\s])| in "\$)/gm)].map((match) => match[1]!);
     expect(set.length).toBeGreaterThan(20);
-    // PATH is the one the script cleans; CDPATH is emptied for one cd.
-    expect(set.filter((name) => !name.startsWith("opum_") && name !== "PATH" && name !== "CDPATH")).toEqual([]);
+    // PATH is the one the script cleans; CDPATH is emptied for one cd; npm_config_force
+    // is npm's own, given for one call.
+    expect(set.filter((name) => !name.startsWith("opum_") && name !== "PATH" && name !== "CDPATH" && name !== "npm_config_force")).toEqual([]);
   });
 
   // S16. Only a text may name such a command.
@@ -1277,7 +1498,7 @@ describe("the text of install.sh", () => {
     // The system's own package command for Git and Node.js is a string for a text, not a command.
     // The only removals: the script's own temporary folders, file by file.
     const own = ['rm -f "$opum_dir/package.json" "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null', 'rm -f "$opum_dir/answer" "$opum_dir/errors" && rmdir "$opum_dir" 2>/dev/null'];
-    expect(code.map((line) => line.trim()).filter((line) => own.includes(line))).toHaveLength(3);
+    expect(code.map((line) => line.trim()).filter((line) => own.includes(line))).toHaveLength(4);
     const commands = code.filter((line) => !own.includes(line.trim())).map((line) => line.replace(/opum_command='sudo (apt|dnf|pacman|zypper) [A-Za-z -]+'/, ""));
     expect(commands.filter((line) => forbidden.test(line))).toEqual([]);
   });

@@ -25,8 +25,11 @@ function Install-Opum {
         Processor = 'Opum runs on x64 and arm64 processors. This Node.js is built for {0}.'
         NoTerminal = "There is no terminal here to ask questions. To install Opum without questions, run:`n  & ([scriptblock]::Create((irm https://opum.ai/install.ps1))) --yes`nThis installs Core, Tasks and Context, and Tracker if Bun is there."
         BadVersion = 'OPUM_VERSION must be a full version from 1.0.3 on, such as 1.0.3. It is "{0}".'
+        RegistryOld = "npm's registry offers Opum Core {0}, and this script needs {1} or newer.`nIf you use a registry of your own, it may not have the new version yet."
         ReadOnly = "{0} can't write to its global folder:`n  {1}`nGive npm a folder of your own:`n  mkdir `"`$HOME\npm-global`"`n  npm.cmd config set prefix `"`$HOME\npm-global`"`n  `$env:Path = `"`$HOME\npm-global;`$env:Path`"`nAdd that folder to Path in the Windows settings too, so that it stays.`nOr install Node.js with a version manager such as nvm or fnm.`nThen run the Opum command again."
         OtherTool = "Opum Core {0} is here already, installed with {1}. Update it with the same tool:`n  {2}@opum-ai/core@{3}`nThen run:`n  {4} setup"
+        BunRepair = "Opum Core is installed, but it doesn't start. Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost.`nTo repair it, run this command, and then this script again:`n  {0}"
+        ForeignBun = "Another program named opum is already there:`n  {0}`nOpum Core can't be installed beside it with Bun."
         Using = "Using {0} {1} at {2}`nIts global folder is {3}"
         Installing = 'Installing Opum Core {0} ...'
         Replacing = 'Replacing Opum Core {0} with {1} ...'
@@ -107,6 +110,16 @@ Lists are separated by commas: --products tasks,context
     function Test-Folder([string]$path) {
         $full = if ([IO.Path]::DirectorySeparatorChar -eq '\') { '^([A-Za-z]:[\\/]|\\\\)' } else { '^/' }
         $path -match $full -and $path -notmatch '[\r\n"<>|*?]'
+    }
+    # True when the package folder of Core lies in Bun's global folder, by the
+    # same rules the script itself uses: beside the bin folder, or as Bun's own
+    # settings name it. Only then is an opum in Bun's command folder this Core.
+    function Test-BunCore([string]$binFolder) {
+        $bunHome = if ($binFolder) { Split-Path -Parent $binFolder } else { '' }
+        if (-not $bunHome) { $bunHome = if ($env:BUN_INSTALL) { $env:BUN_INSTALL } elseif ($userHome) { Join-Path $userHome '.bun' } else { '' } }
+        $bunGlobal = if ($env:BUN_INSTALL_GLOBAL_DIR) { $env:BUN_INSTALL_GLOBAL_DIR } elseif ($bunHome) { Join-Path $bunHome 'install/global' } else { '' }
+        $bunCore = if ($bunGlobal) { Join-Path $bunGlobal 'node_modules/@opum-ai/core' } else { '' }
+        [bool]($bunCore -and (Test-Path -LiteralPath $bunCore))
     }
 
     # Core's rule for the project folder: the nearest folder with .git below home,
@@ -189,7 +202,28 @@ Lists are separated by commas: --products tasks,context
         $found = $files | ForEach-Object { Join-Path $folder $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
         if ($found) { $found } else { Join-Path $folder $files[0] }
     }
-
+    # True when `setup --help` of the command ends with 0: setup starts, its files
+    # load, and nothing changes. Healthy means this too.
+    function Test-Setup([string]$command) {
+        if (-not ($command -and (Test-Path -LiteralPath $command -PathType Leaf))) { return $false }
+        (Read-Program $command 'setup --help' -limit 15000).Code -eq 0
+    }
+    # True when the version $one is older than $two, number by number; both are three
+    # numbers, so no [version] cast can stumble over long ones.
+    function Test-VersionLess([string]$one, [string]$two) {
+        $a = $one.Split('.')
+        $b = $two.Split('.')
+        for ($i = 0; $i -lt 3; $i++) {
+            $x = $a[$i].TrimStart([char[]]'0')
+            if (-not $x) { $x = '0' }
+            $y = $b[$i].TrimStart([char[]]'0')
+            if (-not $y) { $y = '0' }
+            if ($x.Length -ne $y.Length) { return $x.Length -lt $y.Length }
+            $order = [string]::CompareOrdinal($x, $y)
+            if ($order -ne 0) { return $order -lt 0 }
+        }
+        return $false
+    }
     # What was typed, as it is shown: no control characters, at most 40.
     function Format-Typed([string]$typed) {
         $shown = $typed -replace '\p{C}'
@@ -207,13 +241,13 @@ Lists are separated by commas: --products tasks,context
             @('bun', $(if ($env:BUN_INSTALL) { Join-Path $env:BUN_INSTALL 'bin' } elseif ($userHome) { Join-Path $userHome '.bun/bin' }))
         )
         foreach ($known in $folders) {
-            if ($known[1] -and (Test-Folder $known[1]) -and (Test-Contain $known[1] $folder)) { return $known[0] }
+            if ($known[1] -and (Test-Folder $known[1]) -and (Test-Contain $known[1] $folder) -and ($known[0] -ne 'bun' -or (Test-BunCore $folder))) { return $known[0] }
         }
         $small = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue
         $written = if ($small.Length -lt 8192) { "$(Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue)" }
         if ($written -match '[\\/]\.pnpm[\\/]|[\\/]store[\\/]v[0-9]+[\\/]links[\\/]') { return 'pnpm' }
         if ($written -match '[\\/](\.config[\\/]yarn|\.yarn|yarn[\\/]data)[\\/]global[\\/]') { return 'yarn' }
-        if ($written -match '[\\/]\.bun[\\/]install[\\/]global[\\/]') { return 'bun' }
+        if ($written -match '[\\/]\.bun[\\/]install[\\/]global[\\/]' -and (Test-BunCore '')) { return 'bun' }
     }
 
     # Options are checked before anything is installed, as install.sh does it.
@@ -316,7 +350,7 @@ Lists are separated by commas: --products tasks,context
                 $program = Find-Program $tool
                 if (-not $program) { continue }
                 $answer = Read-Program $program $asks[$tool] -limit 15000
-                if ($answer.Code -eq 0 -and (Test-Same $here $answer.Text)) { $owner = $tool; break }
+                if ($answer.Code -eq 0 -and (Test-Same $here $answer.Text) -and ($tool -ne 'bun' -or (Test-BunCore $answer.Text))) { $owner = $tool; break }
             }
             if (-not $owner) { $owner = Get-Owner $opum $here }
         }
@@ -376,9 +410,21 @@ Lists are separated by commas: --products tasks,context
                 Write-Host ($text.Using -f $name, $version, $manager, $root)
                 return Show-Stop ($text.InProject -f $name, $root)
             }
-            # Installed means: the files are there and the command answers.
+            # An opum in Bun's command folder whose package folder is not in
+            # Bun's global folder is another program: Bun is never started
+            # because of it, and never writes over it.
+            if ($name -eq 'Bun' -and $commandFolder -and -not (Test-BunCore $commandFolder)) {
+                $foreignFile = Get-CommandFile $commandFolder $commandFiles
+                if ($foreignFile -and (Test-Path -LiteralPath $foreignFile -PathType Leaf)) {
+                    return Show-Stop ($text.ForeignBun -f $foreignFile)
+                }
+            }
+            # Installed means: the files are there, the command answers, and its setup starts.
             if ($installed) {
-                $installed = if (Test-Path -LiteralPath $entry) { Get-Answer (Get-CommandFile $commandFolder $commandFiles) }
+                $commandFile = Get-CommandFile $commandFolder $commandFiles
+                $answer = if (Test-Path -LiteralPath $entry) { Get-Answer $commandFile }
+                # Core has setup since 1.0.3; an older one is healthy when it says its version.
+                $installed = if ($answer -and ((Test-VersionLess $answer '1.0.3') -or (Test-Setup $commandFile))) { $answer }
                 $broken = -not $installed
             }
             # A dry run without Core prints only what the script would run.
@@ -386,27 +432,45 @@ Lists are separated by commas: --products tasks,context
         }
 
         # Only npm's folder is tried: make a file in it, or in the nearest one that
-        # exists. A Core that may be current is not refused before its version is known.
+        # exists. A Core that may be current is not refused before its version is
+        # known. A dry run writes nothing, so it leaves the write test out.
         $readOnly = $false
-        if ($name -eq 'npm' -and -not $other -and -not ($wanted -and $installed -eq $wanted)) {
+        if ($name -eq 'npm' -and -not $other -and $options -notcontains '--dry-run' -and -not ($wanted -and $installed -eq $wanted)) {
             # The folder of the packages, and the one npm writes the commands to.
             foreach ($folder in $root, $commandFolder) {
                 while ($folder -and -not (Test-Path -LiteralPath $folder)) { $folder = Split-Path -Parent $folder }
                 try {
-                    $probe = Join-Path $folder ".opum-write-test-$PID"
-                    [IO.File]::Create($probe).Dispose()
+                    # A random name, made with CreateNew: a file that was there before is
+                    # never opened, and only the one this run made is removed again.
+                    $probe = $null
+                    for ($tries = 0; $tries -lt 5 -and -not $probe; $tries++) {
+                        $candidate = Join-Path $folder ".opum-write-test-$PID-$(Get-Random)"
+                        if (-not (Test-Path -LiteralPath $candidate)) {
+                            [IO.File]::Open($candidate, [IO.FileMode]::CreateNew).Dispose()
+                            $probe = $candidate
+                        }
+                    }
+                    if (-not $probe) { throw 'no free name for the write test' }
                     [IO.File]::Delete($probe)
                 } catch {
                     $readOnly = $true
                 }
             }
-            if ($readOnly -and (-not $installed -or $wanted)) { return Show-Stop ($text.ReadOnly -f $name, $root) }
+            if ($readOnly -and (-not $installed -or ($wanted -and (Test-VersionLess $installed $wanted)))) { return Show-Stop ($text.ReadOnly -f $name, $root) }
         }
 
         if (-not $wanted -and -not $ready) {
             if ($name -eq 'Bun') {
-                # Bun asks a registry only from a folder with a package.json: our own, removed again.
-                $temporary = Join-Path ([IO.Path]::GetTempPath()) "opum-$PID-$(Get-Random)"
+                # Bun asks a registry only from a folder with a package.json: our own, removed
+                # again. A folder that was there before is never used, and only one this run
+                # created is removed.
+                $temporary = $null
+                for ($tries = 0; $tries -lt 5 -and -not $temporary; $tries++) {
+                    $candidate = Join-Path ([IO.Path]::GetTempPath()) "opum-$PID-$(Get-Random)"
+                    if (-not [IO.Directory]::Exists($candidate)) { $temporary = $candidate }
+                }
+                $madeFolder = [bool]$temporary
+                if (-not $temporary) { $temporary = Join-Path ([IO.Path]::GetTempPath()) "opum-$PID-$(Get-Random)" }
                 try {
                     $null = [IO.Directory]::CreateDirectory($temporary)
                     [IO.File]::WriteAllText((Join-Path $temporary 'package.json'), '{}')
@@ -414,7 +478,7 @@ Lists are separated by commas: --products tasks,context
                     # Once more when it failed by itself, which is quick. npm retries by itself.
                     if ($answer.Code -ne 0 -and -not $answer.TimedOut) { $answer = Read-Program $manager $view -limit 15000 -folder $temporary }
                 } finally {
-                    if ([IO.Directory]::Exists($temporary)) { [IO.Directory]::Delete($temporary, $true) }
+                    if ($madeFolder -and [IO.Directory]::Exists($temporary)) { [IO.Directory]::Delete($temporary, $true) }
                 }
             } else {
                 $answer = Read-Program $manager $view -limit 15000
@@ -432,9 +496,22 @@ Lists are separated by commas: --products tasks,context
                 return Show-Unusable $name $wanted
             }
         }
+        # The registry's answer below the oldest Core with setup only stands when the
+        # installed, healthy Core has setup itself: there is nothing to start otherwise.
+        if (-not $other -and (Test-VersionLess $wanted '1.0.3') -and (-not $installed -or (Test-VersionLess $installed '1.0.3'))) {
+            return Show-Stop ($text.RegistryOld -f $wanted, '1.0.3')
+        }
+        # An installed, healthy Core that is at least the wanted one stays, as the same does.
+        $keep = $installed -and -not (Test-VersionLess $installed $wanted)
 
         # What Bun prints to repair Core: it restores a lost file only when forced.
         $repair = if ($name -eq 'Bun') { $shown -replace ' -g ', ' -g --force ' } else { $shown }
+        # Core is installed, but it doesn't start: a repair with Bun also
+        # installs every other global Bun package again. The person runs the
+        # command.
+        if (-not $other -and $name -eq 'Bun' -and $broken) {
+            return Show-Stop ($text.BunRepair -f ($repair + "@opum-ai/core@$wanted"))
+        }
         if ($other) {
             $add = (Get-Typed $owner) + @{ pnpm = ' add -g '; yarn = ' global add '; volta = ' install '; bun = ' add -g ' }[$owner]
             if ($silent) {
@@ -444,10 +521,10 @@ Lists are separated by commas: --products tasks,context
             if (-not $ready) {
                 return Show-Stop ($text.OtherTool -f $has, $owner, $add, $wanted, (Get-Typed 'opum'))
             }
-        } elseif ($readOnly -and $installed -ne $wanted) {
+        } elseif ($readOnly -and -not $keep) {
             return Show-Stop ($text.ReadOnly -f $name, $root)
-        } elseif ($options -contains '--dry-run' -and $installed -ne $wanted) {
-            Write-Host ($text.DryRun -f $(if ($broken) { $repair } else { $shown }), $wanted, $(if ($name -eq 'Bun') { 'opum' } else { 'opum.cmd' }))
+        } elseif ($options -contains '--dry-run' -and -not $keep) {
+            Write-Host ($text.DryRun -f $shown, $wanted, $(if ($name -eq 'Bun') { 'opum' } else { 'opum.cmd' }))
             return Complete-Install 0
         }
         if ($redirected -and $options -notcontains '--yes' -and $options -notcontains '--dry-run') {
@@ -458,20 +535,23 @@ Lists are separated by commas: --products tasks,context
             Write-Host ($text.Already -f $has)
             $entry = $null
         } else {
-            if ($installed -eq $wanted) {
-                Write-Host ($text.Already -f $wanted)
+            if ($keep) {
+                Write-Host ($text.Already -f $installed)
             } else {
                 if ($installed) { Write-Host ($text.Replacing -f $installed, $wanted) }
                 else { Write-Host ($text.Installing -f $wanted) }
-                # Bun restores a lost file of the same version only when forced.
-                if ($broken -and $name -eq 'Bun') { $install = $install + '--force' }
                 $global:LASTEXITCODE = -1
                 # Ctrl-C ends this script here; the finally block still says what repairs it.
                 $installing = $true
+                # npm never installs with force, whatever its settings say: a foreign
+                # command in the folder stays byte for byte.
+                $savedForce = $env:npm_config_force
+                $env:npm_config_force = 'false'
                 try {
                     & $manager @install "@opum-ai/core@$wanted"
                     if ($global:LASTEXITCODE -ne 130) { $installing = $false }
                 } finally {
+                    $env:npm_config_force = $savedForce
                     if ($installing) { Write-Host $text.Interrupted }
                 }
                 if ($global:LASTEXITCODE -ne 0) {
@@ -486,10 +566,10 @@ Lists are separated by commas: --products tasks,context
                     if ($bin.Code -eq 0 -and (Test-Folder $bin.Text)) { $commandFolder = $bin.Text }
                 }
             }
-            # Asked again after npm or Bun has said it worked. Volta keeps what npm
-            # installs elsewhere; then its own opum is the one.
-            $command = if ($installed -ne $wanted) { Get-CommandFile $commandFolder $commandFiles }
-            if ($installed -ne $wanted -and -not ((Test-Path -LiteralPath $entry) -and (Get-Answer $command) -eq $wanted)) {
+            # Asked again after npm or Bun has said it worked, now also whether setup
+            # starts. Volta keeps what npm installs elsewhere; then its own opum is the one.
+            $command = if (-not $keep) { Get-CommandFile $commandFolder $commandFiles }
+            if (-not $keep -and -not ((Test-Path -LiteralPath $entry) -and (Get-Answer $command) -eq $wanted -and (Test-Setup $command))) {
                 $opum = Get-CommandFile $voltaBin 'opum.exe', 'opum.cmd', 'opum'
                 if ((Get-Answer $opum) -ne $wanted) {
                     $lost = if (-not (Test-Path -LiteralPath $entry)) { $entry } elseif (-not (Test-Path -LiteralPath $command)) { $command }
