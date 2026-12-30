@@ -139,7 +139,7 @@ test("opum add tracker installs the registry latest pinned to an exact version w
   });
   expect(main(["add", "tracker"], one, fakeLauncher(), d)).toBe(0);
   expect(d.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@2.3.4`] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TRACKER}@2.3.4`] },
   ]);
   expect(one.state.err).toBe("");
 });
@@ -171,7 +171,7 @@ test("opum update moves an installed tracker alone to its own latest and never w
   });
   expect(main(["update"], alone, fakeLauncher(), aloneDeps)).toBe(0);
   expect(aloneDeps.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@2.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TRACKER}@2.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
   ]);
 
   // With all three installed, Context and Tasks move in one invocation and
@@ -189,9 +189,9 @@ test("opum update moves an installed tracker alone to its own latest and never w
   expect(allDeps.runs).toEqual([
     {
       manager: "npm",
-      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@2.0.0`, `${TASKS}@2.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"],
+      args: ["install", "-g", "--no-force", "--ignore-scripts", `${CONTEXT}@2.0.0`, `${TASKS}@2.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"],
     },
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TRACKER}@3.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TRACKER}@3.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"] },
   ]);
 });
 

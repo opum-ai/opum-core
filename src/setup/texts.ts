@@ -10,7 +10,7 @@ import type { AgentId, EarlierCommand, OtherTool, ProductId } from "./types.js";
 export const DOWNLOAD_NODE = "https://nodejs.org/en/download";
 export const DOWNLOAD_GIT = "https://git-scm.com/downloads";
 export const BUN_MINIMUM = "1.3.14";
-export const BUN_INSTALL_ARGS: readonly string[] = Object.freeze(["install", "-g", "--allow-scripts=bun", "bun"]);
+export const BUN_INSTALL_ARGS: readonly string[] = Object.freeze(["install", "-g", "--no-force", "--allow-scripts=bun", "bun"]);
 export { RUN_ELSEWHERE };
 
 export const AGENT_NAMES: Readonly<Record<AgentId, string>> = Object.freeze({ claude: "Claude Code", codex: "Codex" });
@@ -121,7 +121,7 @@ export const npmNotWritable = (folder: string, platform: NodeJS.Platform): strin
     "This moves the folder for all of npm's global packages.",
     "Or install Node.js with a version manager such as nvm or fnm.",
     "Then install Opum Core there, and run the Opum command again:",
-    `  ${npmCommand(platform)} install -g @opum-ai/core`,
+    `  ${npmCommand(platform)} install -g --no-force @opum-ai/core`,
   );
 
 export const SUDO = stop(
@@ -343,6 +343,10 @@ export const BUN_FORCE =
   "Repairing with Bun also installs your other global Bun packages again. Changes you made inside them are lost.\n";
 /** Why a product the person left the Bun repair out for is named at the end. */
 export const bunRepairLeftOut = "you said no to the repair with Bun";
+/** Why a product the person left a repair with npm out for is named at the end. */
+export const repairLeftOut = "you said no to the repair";
+/** Before the Continue question for a repair: which product is repaired. */
+export const repair = (name: string): string => `Repair: ${name}\n`;
 /** `--yes` adds no other runtime. */
 export const bunLeftOut = (platform: NodeJS.Platform, add = "opum add tracker"): string =>
   lines("Tracker was left out, because it needs Bun.", ...bunCommands(platform, add));
@@ -358,7 +362,7 @@ export function earlierCommands(found: readonly EarlierCommand[], platform: Node
   return lines(
     one ? `The earlier command ${named} is installed. It can stay.` : `The earlier commands ${named} are installed. They can stay.`,
     one ? "If you update it:" : "If you update them, update both together:",
-    `  ${npmCommand(platform)} install -g ${packages}`,
+    `  ${npmCommand(platform)} install -g --no-force ${packages}`,
     "To move a project to Opum Tasks and Opum Context, run in it:",
     "  opum tasks migrate",
     "  opum context migrate",
@@ -397,7 +401,7 @@ export const SKILLS_UNREADABLE = lines(
 );
 
 const updateCore = (manager: "npm" | "bun", platform: NodeJS.Platform): string =>
-  `${manager === "bun" ? "bun add -g" : `${npmCommand(platform)} install -g`} @opum-ai/core@latest`;
+  `${manager === "bun" ? "bun add -g" : `${npmCommand(platform)} install -g --no-force`} @opum-ai/core@latest`;
 
 export const coreTooOldForSkills = (manager: "npm" | "bun", platform: NodeJS.Platform): string =>
   lines(
@@ -443,7 +447,7 @@ export const managerFailed = (manager: "npm" | "bun"): string => `${manager} end
 export const agentTooOld = (agent: AgentId, needs: string, have: string): string =>
   agent === "claude"
     ? `it needs ${AGENT_NAMES.claude} ${needs} or newer; you have ${have}. To update:\n    claude update`
-    : `it needs ${AGENT_NAMES.codex} ${needs} or newer; you have ${have}. To update, if you installed Codex with npm:\n    npm install -g @openai/codex@latest`;
+    : `it needs ${AGENT_NAMES.codex} ${needs} or newer; you have ${have}. To update, if you installed Codex with npm:\n    npm install -g --no-force @openai/codex@latest`;
 export const versionRefused = "no version could be installed (the message is above)";
 export const skillsUnread = "setup couldn't read the list of skills";
 export const needsBun = "it needs Bun";

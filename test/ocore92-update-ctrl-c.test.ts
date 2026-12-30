@@ -113,7 +113,7 @@ test("one press: the install ends by itself, nothing new starts, exit 130", () =
 test("two presses: it ends at once, and the last lines name what may not start and the repair", () => {
   const got = update("stuck", 2, { whole: false });
   expect([got.code, got.started.length]).toEqual([130, 1]);
-  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const repair = "  npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
   const broken = (name: string) => `${name} may not start now. To repair it, run:\n${repair}`;
   expect(got.out).toBe(`\n${WAIT}Stopped.\n${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
 }, 60_000);
@@ -121,7 +121,7 @@ test("two presses: it ends at once, and the last lines name what may not start a
 test("on Windows the window is to stay open and the repair names npm.cmd; Bun is named as Bun", () => {
   const windows = update("tidy", 1, { platform: "win32", whole: false });
   expect(windows.out).toStartWith(`\n${WAIT.replace("Press", "Keep this window open. Press")}`);
-  expect(windows.out).toContain("  npm.cmd install -g --ignore-scripts @opum-ai/context@1.0.2");
+  expect(windows.out).toContain("  npm.cmd install -g --no-force --ignore-scripts @opum-ai/context@1.0.2");
   const bun = update("tidy", 1, { manager: "bun", whole: false });
   expect(bun.out).toStartWith(`\n${WAIT.replace("npm", "Bun")}`);
   expect(bun.out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
@@ -146,7 +146,7 @@ test("without a press both pairs are installed, and a failure reads as before", 
 test("npm ends with 0 and a command doesn't answer: the product is named, nothing more starts", () => {
   const got = update("ok", 0, { whole: false, installed: "1.0.2" });
   expect([got.code, got.started.length]).toEqual([1, 1]);
-  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const repair = "  npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
   const broken = (name: string) => `${name} may not start now. To repair it, run:\n${repair}`;
   expect(got.out).toBe(`${NOT_TRIED}${broken("Opum Context")}${broken("Opum Tasks")}${GO_ON}`);
   expect(update("ok", 0, { whole: false, installed: "1.0.2", manager: "bun" }).out).toContain("  bun add -g --force --ignore-scripts @opum-ai/context@1.0.2");
@@ -157,7 +157,7 @@ test("npm ends with 0 and a command doesn't answer: the product is named, nothin
 test("npm ends with 0 and the installed version is another one: named, exit 1, nothing more starts", () => {
   const got = update("ok", 0, { installed: "1.0.0" });
   expect([got.code, got.started.length]).toEqual([1, 1]);
-  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const repair = "  npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
   const still = (name: string) => `${name} is still 1.0.0, not 1.0.2. To repair it, run:\n${repair}`;
   expect(got.out).toBe(`${NOT_TRIED}${still("Opum Context")}${still("Opum Tasks")}${GO_ON}`);
 }, 90_000);
@@ -165,7 +165,7 @@ test("npm ends with 0 and the installed version is another one: named, exit 1, n
 test("npm ends with 0 and no version is there any more: the same, with 'missing'", () => {
   const got = update("ok", 0, { installed: "1.0.2", vanish: ["@opum-ai/context", "@opum-ai/tasks"] });
   expect([got.code, got.started.length]).toEqual([1, 1]);
-  const repair = "  npm install -g --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
+  const repair = "  npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2 @opum-ai/tasks@1.0.2\n";
   const still = (name: string) => `${name} is still missing, not 1.0.2. To repair it, run:\n${repair}`;
   expect(got.out).toBe(`${NOT_TRIED}${still("Opum Context")}${still("Opum Tasks")}${GO_ON}`);
 }, 90_000);

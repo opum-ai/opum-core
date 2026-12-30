@@ -723,7 +723,7 @@ test("other and unreadable refusals give the folder, npm install and the repair 
   expect(otherIo.state.err).toContain(`this opum runs from ${folder}`);
   expect(otherIo.state.err).toContain(`the global folder of the npm on PATH is ${npmRoot}`);
   expect(otherIo.state.err).toContain("Use the npm that installed this opum");
-  expect(otherIo.state.err).toContain("npm install -g @opum-ai/core");
+  expect(otherIo.state.err).toContain("npm install -g --no-force @opum-ai/core");
   expect(otherIo.state.err).toContain("Nothing was changed.");
   expect(other.versionCalls).toEqual([]);
   expect(other.runs).toEqual([]);
@@ -731,7 +731,7 @@ test("other and unreadable refusals give the folder, npm install and the repair 
   const updateIo = memoryIo();
   const updateOther = refusalDeps({ ok: false, kind: "other", detail: folder, npmRoot });
   expect(updateAll(updateIo, updateOther)).toBe(6);
-  expect(updateIo.state.err).toContain("npm install -g @opum-ai/core");
+  expect(updateIo.state.err).toContain("npm install -g --no-force @opum-ai/core");
   expect(updateOther.versionCalls).toEqual([]);
   expect(updateOther.installedCalls).toEqual([]);
   expect(updateOther.runs).toEqual([]);

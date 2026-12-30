@@ -4,10 +4,11 @@
  * `opum setup` and `opum update` both use it.
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 
-import { findExecutable } from "../launcher/presence.js";
+import { findExecutable, parseNpmShimEntry } from "../launcher/presence.js";
+import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { BUN_MINIMUM } from "../setup/texts.js";
 import { isNewerVersion } from "./install.js";
 import { runExecutable, runManager, type ManagerEnv, type UsableManager } from "./package-manager.js";
@@ -32,6 +33,177 @@ function trackerCannotStart(name: string, env: ManagerEnv): boolean {
 export function commandFolder(manager: UsableManager, root: string, platform: NodeJS.Platform): string {
   if (manager === "bun") return join(dirname(dirname(dirname(root))), "bin");
   return platform === "win32" ? dirname(root) : join(dirname(dirname(root)), "bin");
+}
+
+/** The commands a package writes into the manager's command folder. */
+export function packageCommands(root: string, packageName: string): string[] {
+  const commands = new Set<string>();
+  for (const module of KNOWN_MODULES) {
+    if (module.packageName !== packageName) continue;
+    commands.add(module.command);
+    if (module.legacyCommand !== undefined) commands.add(module.legacyCommand);
+  }
+  if (packageName === "bun") {
+    commands.add("bun");
+    commands.add("bunx");
+  }
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, ...packageName.split("/"), "package.json"), "utf8")) as { bin?: unknown };
+    if (manifest.bin !== null && typeof manifest.bin === "object" && !Array.isArray(manifest.bin)) {
+      for (const command of Object.keys(manifest.bin)) commands.add(command);
+    } else if (typeof manifest.bin === "string") {
+      const leaf = packageName.split("/").pop();
+      if (leaf !== undefined) commands.add(leaf);
+    }
+  } catch {}
+  return [...commands];
+}
+
+/** The plain words shown before an install that would replace another program's command. */
+export function foreignCommandText(path: string): string {
+  return `Another program named opum is already there:\n  ${path}\nnpm would remove it, so nothing was changed.\nMove or rename it, then run this again.\n`;
+}
+
+function isAbsent(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** Whether `target` is strictly inside `folder`, compared with win32 or POSIX rules. */
+function insideFolder(folder: string, target: string, windows: boolean): boolean {
+  if (windows) {
+    const from = win32.normalize(folder).toLowerCase();
+    const to = win32.normalize(target).toLowerCase();
+    const rel = win32.relative(from, to);
+    return rel !== "" && rel !== ".." && !rel.startsWith("..\\") && !win32.isAbsolute(rel);
+  }
+  const rel = relative(resolve(folder), resolve(target));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function foreignPosix(folder: string, root: string, packageName: string, commands: readonly string[]): string | null {
+  const packageFolder = join(root, ...packageName.split("/"));
+  const realPackage = (() => {
+    try {
+      return join(realpathSync(dirname(packageFolder)), basename(packageFolder));
+    } catch {
+      return null;
+    }
+  })();
+  for (const command of commands) {
+    const path = join(folder, command);
+    let stat;
+    try {
+      stat = lstatSync(path);
+    } catch (error) {
+      if (isAbsent(error)) continue;
+      return path;
+    }
+    if (!stat.isSymbolicLink()) return path;
+    let text: string;
+    try {
+      text = readlinkSync(path);
+    } catch {
+      return path;
+    }
+    let target: string;
+    if (isAbsolute(text)) {
+      target = resolve(text);
+    } else {
+      try {
+        target = resolve(realpathSync(dirname(path)), text);
+      } catch {
+        return path;
+      }
+    }
+    const ours =
+      insideFolder(packageFolder, target, false) || (realPackage !== null && insideFolder(realPackage, target, false));
+    if (!ours) return path;
+  }
+  return null;
+}
+
+function windowsCmdOurs(path: string, body: string, folder: string, packageFolder: string): boolean {
+  if (!/^\s*@echo off\b/i.test(body)) return false;
+  if (!/\bsetlocal\b/i.test(body) || !/\bpathext\b/i.test(body)) return false;
+  if (!/%_prog%|"%~dp0\\node(?:\.exe)?"/i.test(body)) return false;
+  const entry = parseNpmShimEntry(path, body);
+  if (entry === null || !insideFolder(packageFolder, entry, true)) return false;
+  let programs = 0;
+  for (const match of body.matchAll(/%(?:~dp0|dp0%)\\?([^"\r\n\t ]+)/gi)) {
+    const reference = match[1] ?? "";
+    if (reference.includes("%")) return false;
+    if (/^node(?:\.exe)?$/i.test(reference.replace(/\\/g, "/"))) continue;
+    const candidate = win32.join(win32.normalize(folder), reference.replace(/\//g, "\\"));
+    if (!insideFolder(packageFolder, candidate, true)) return false;
+    programs += 1;
+  }
+  return programs > 0;
+}
+
+function basedirOurs(body: string, folder: string, packageFolder: string, form: readonly RegExp[], node: RegExp): boolean {
+  if (!form.every((pattern) => pattern.test(body))) return false;
+  let programs = 0;
+  for (const match of body.matchAll(/"\$basedir[\\/]([^"]+)"/gi)) {
+    const reference = match[1] ?? "";
+    if (node.test(reference)) continue;
+    const candidate = win32.join(win32.normalize(folder), reference.replace(/\//g, "\\"));
+    if (!insideFolder(packageFolder, candidate, true)) return false;
+    programs += 1;
+  }
+  return programs > 0;
+}
+
+const shellForm = [/^\s*#!\/bin\/sh\b/i, /\bbasedir\s*=/, /\$@|\$\{@\}/, /\bexec\s+(?:"\$basedir[\\/]node"|node\b)/i];
+const shellProgramsOurs = (body: string, folder: string, packageFolder: string): boolean =>
+  basedirOurs(body, folder, packageFolder, shellForm, /^node(?:\.exe)?$/i);
+
+const ps1Form = [/^\s*#!.*pwsh\b/i, /\$basedir\s*=/, /\$args\b/i, /&\s*"\$basedir[\\/]node(?:\.exe|\$exe)?"/i];
+const ps1ProgramsOurs = (body: string, folder: string, packageFolder: string): boolean =>
+  basedirOurs(body, folder, packageFolder, ps1Form, /^node(?:\.exe|\$exe)?$/i);
+
+function foreignWindows(folder: string, root: string, packageName: string, commands: readonly string[]): string | null {
+  const packageFolder = join(root, ...packageName.split("/"));
+  for (const command of commands) {
+    for (const extension of ["", ".cmd", ".ps1"]) {
+      const path = join(folder, command + extension);
+      let stat;
+      try {
+        stat = lstatSync(path);
+      } catch (error) {
+        if (isAbsent(error)) continue;
+        return path;
+      }
+      if (!stat.isFile()) return path;
+      let body: string;
+      try {
+        body = readFileSync(path, "utf8");
+      } catch {
+        return path;
+      }
+      const ours =
+        extension === ".cmd"
+          ? windowsCmdOurs(path, body, folder, packageFolder)
+          : extension === ".ps1"
+            ? ps1ProgramsOurs(body, folder, packageFolder)
+            : shellProgramsOurs(body, folder, packageFolder);
+      if (!ours) return path;
+    }
+  }
+  return null;
+}
+
+/**
+ * The first path in npm's command folder that belongs to another program, or
+ * null when every command of the package is absent or ours. `root` is npm's
+ * global package folder, `packageName` is the package the install or update
+ * would write, and `commands` are its commands.
+ */
+export function foreignCommand(root: string, platform: NodeJS.Platform, packageName: string, commands: readonly string[]): string | null {
+  const folder = commandFolder("npm", root, platform);
+  return platform === "win32"
+    ? foreignWindows(folder, root, packageName, commands)
+    : foreignPosix(folder, root, packageName, commands);
 }
 
 /** Bun's bin folder can be moved on its own, so Bun is asked where it is. */

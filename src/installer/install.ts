@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 import { exitCodes } from "../contract/exit-codes.js";
-import { answeringVersion } from "./commands-answer.js";
+import { answeringVersion, foreignCommand, foreignCommandText, packageCommands } from "./commands-answer.js";
 import {
   detectModulePresence,
   findExecutable,
@@ -371,7 +371,7 @@ export const NPM_INSTALL_LIMITS: readonly string[] = ["--fetch-timeout=120000", 
 /** The install subcommand plus the fixed flags and validated specs. */
 function installArgs(manager: PackageManager, specs: readonly string[]): string[] {
   const verb = manager === "npm" ? "install" : "add";
-  const flags = INSTALL_IGNORE_SCRIPTS ? ["--ignore-scripts"] : [];
+  const flags = [...(manager === "npm" ? ["--no-force"] : []), ...(INSTALL_IGNORE_SCRIPTS ? ["--ignore-scripts"] : [])];
   return [verb, "-g", ...flags, ...specs];
 }
 
@@ -403,7 +403,7 @@ export function managerRefusalText(
   deps: InstallerDeps,
 ): string {
   if (refusal.kind === "other") {
-    return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g @opum-ai/core\n`;
+    return `opum: ${otherFolders(refusal)}. Nothing was changed. Use the npm that installed this opum, or install it again with: npm install -g --no-force @opum-ai/core\n`;
   }
   if (refusal.kind === "unreadable" && refusal.detail.endsWith(RUN_ELSEWHERE)) {
     return `opum: ${refusal.detail}\n`;
@@ -558,10 +558,23 @@ export function planAdd(id: string, io: InstallerIo, deps: InstallerDeps): AddPl
   return { ok: true, product: module, manager, version, args: installArgs(manager, [spec]) };
 }
 
+/** The first command of `packageName` that belongs to another program, or null. */
+function foreignFor(root: string | null, platform: NodeJS.Platform, packageName: string): string | null {
+  if (root === null) return null;
+  return foreignCommand(root, platform, packageName, packageCommands(root, packageName));
+}
+
 /** `opum add <module>` (AC1): {@link planAdd}, then the install it names. */
 export function addModule(id: string, io: InstallerIo, deps: InstallerDeps): number {
   const plan = planAdd(id, io, deps);
   if (!plan.ok) return plan.exitCode;
+  if (plan.manager === "npm") {
+    const foreign = foreignFor(deps.globalRoot("npm"), deps.platform ?? process.platform, plan.product.packageName);
+    if (foreign !== null) {
+      io.stderr.write(foreignCommandText(foreign));
+      return exitCodes.validationOrDrift;
+    }
+  }
   const code = report(deps.run(plan.manager, plan.args), io);
   if (code === 0) printPluginCommands(plan.product, io, deps);
   return code;
@@ -621,7 +634,21 @@ function beginUpdate(io: InstallerIo, deps: InstallerDeps, modules: readonly Kno
     return code;
   };
   const plan = planPairs(manager, io, lookups.deps, modules);
-  return typeof plan === "number" ? finish(plan) : { manager, plan, finish };
+  if (typeof plan === "number") return finish(plan);
+  if (manager === "npm") {
+    const root = deps.globalRoot("npm");
+    const platform = deps.platform ?? process.platform;
+    for (const pair of plan) {
+      for (const module of pair.members) {
+        const foreign = foreignFor(root, platform, module.packageName);
+        if (foreign !== null) {
+          io.stderr.write(foreignCommandText(foreign));
+          return exitCodes.validationOrDrift;
+        }
+      }
+    }
+  }
+  return { manager, plan, finish };
 }
 
 /** What `opum update` needs beyond {@link InstallerDeps} to wait for npm after Ctrl-C. */
@@ -818,7 +845,7 @@ function coreBehind(
 ): string {
   // Windows: `npm.cmd`, which PowerShell starts where it refuses `npm.ps1`.
   const npm = platform === "win32" ? "npm.cmd" : "npm";
-  const command = manager === "bun" ? "bun add -g" : `${npm} install -g`;
+  const command = manager === "bun" ? "bun add -g" : `${npm} install -g --no-force`;
   return (
     `Opum Core ${latest} is out, and you have ${current}. opum update doesn't update Core itself. Run:\n` +
     `  ${command} ${CORE_PACKAGE}@latest\n`
