@@ -751,14 +751,14 @@ opum_install() {
     opum_owner=$(cd / && opum_npm_root=$opum_root "$opum_node" -e 'var fs=require("fs"),e=process.env,a=process.argv[1],r=a,n=e.opum_npm_root,t="";try{r=fs.realpathSync(a);if(fs.statSync(r).size<8192)t=fs.readFileSync(r,"utf8")}catch(x){}
 try{n=fs.realpathSync(n)}catch(x){}
 var under=d=>Boolean(d)&&(a.startsWith(d+"/")||r.startsWith(d+"/"));
-var exists=d=>Boolean(d)&&fs.existsSync(d);
+var inside=d=>{try{return r.startsWith(fs.realpathSync(d)+"/")}catch(x){return false}};
 var bunBin=under((e.BUN_INSTALL||(e.XDG_CACHE_HOME||e.HOME)+"/.bun")+"/bin")||under(e.BUN_INSTALL_GLOBAL_DIR)||r.includes("/.bun/install/global/");
 var bunPkg=(e.BUN_INSTALL_GLOBAL_DIR?e.BUN_INSTALL_GLOBAL_DIR+"/node_modules":(e.BUN_INSTALL||(e.XDG_CACHE_HOME||e.HOME)+"/.bun")+"/install/global/node_modules")+"/@opum-ai/core";
 process.stdout.write(n&&r.startsWith(n+"/")?""
 :under(e.VOLTA_HOME||e.HOME+"/.volta")||/\/volta-shim$/.test(r)||r.includes("/tools/image/packages/")?"volta"
 :under(e.PNPM_HOME)||under(e.HOME+"/Library/pnpm")||under(e.HOME+"/.local/share/pnpm")||/\/\.pnpm\/|\/store\/v\d+\/links\//.test(r+" "+t)?"pnpm"
 :under(e.HOME+"/.yarn/bin")||/\/(\.config\/yarn|\.yarn|yarn\/data)\/global\//.test(r)?"yarn"
-:bunBin&&exists(bunPkg)?"bun":"")' "$opum_other" </dev/null)
+:bunBin&&inside(bunPkg)?"bun":"")' "$opum_other" </dev/null)
   fi
   # What Bun installed, Bun replaces, so that there is never a second copy.
   if [ "$opum_owner" = bun ]; then
@@ -771,14 +771,15 @@ process.stdout.write(n&&r.startsWith(n+"/")?""
     fi
     if [ "$opum_tool" = bun ]; then opum_owner=''; fi
   fi
-  # An opum in Bun's command folder whose package folder is not in Bun's
-  # global folder is another program: Bun is not chosen because of it, it is
-  # never started, and where the script would install with Bun, it stops.
+  # An opum in Bun's command folder that is not a link to this Core's entry
+  # file is another program: Bun is not chosen because of it, it is never
+  # started, and where the script would install with Bun, it stops.
   if [ "$opum_tool" = bun ]; then
     opum_bun_foreign=''
     for opum_bun_candidate in "${BUN_INSTALL:-${XDG_CACHE_HOME:-$HOME}/.bun}/bin" "${BUN_INSTALL_GLOBAL_DIR-}"; do
       [ -n "$opum_bun_candidate" ] || continue
-      if [ -e "$opum_bun_candidate/opum" ] && [ ! -e "$opum_root/@opum-ai/core" ]; then
+      # shellcheck disable=SC3013
+      if [ -e "$opum_bun_candidate/opum" ] && ! [ "$opum_bun_candidate/opum" -ef "$opum_root/@opum-ai/core/bin/opum.cjs" ]; then
         opum_bun_foreign=$opum_bun_candidate/opum
         break
       fi
