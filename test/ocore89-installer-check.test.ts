@@ -81,6 +81,7 @@ test("the expected checks follow the scenario's shape: shells, products, agents"
   assert.equal(expectedChecks("agents", { shells: 1, products: 2 }), 46);
   assert.equal(expectedChecks("stalled", { shells: 1, products: 2 }), 4);
   assert.equal(expectedChecks("update", { shells: 1, products: 2 }), 30);
+  assert.equal(expectedChecks("update", { shells: 1, products: 2, npm12: true }), 32);
   assert.equal(expectedChecks("typed", { shells: 1, products: 2 }), 17);
   assert.equal(expectedChecks("tracker", { shells: 1, products: 2 }), 9);
   assert.equal(expectedChecks("bun", { shells: 1, products: 2 }), 15);

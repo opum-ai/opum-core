@@ -58,7 +58,7 @@ export function plainCommandRefused(expected, printed) {
  * depends on the number of shells, products and agents, so a scenario that
  * silently skips checks fails the comparison at its end.
  */
-export function expectedChecks(name, { shells, products, windows }) {
+export function expectedChecks(name, { shells, products, windows, npm12 }) {
   const listedPerAgent = 1 + 2 * products; // exit code, and per product: its state and its files
   const works = 2 + 2 * products; // per command: exit code and the printed version
   const doneWords = 3 + products; // "Done.", each product named, and no failure words
@@ -69,8 +69,8 @@ export function expectedChecks(name, { shells, products, windows }) {
       return 3 * (1 + doneWords + works) + 2 * listedPerAgent;
     case "stalled":
       return 4;
-    case "update": // old products (13), and Core replaced / products kept (17)
-      return 13 + 17;
+    case "update": // old products (13), Core replaced / products kept (17), and with npm 12 on Windows its files, once in each
+      return 13 + 17 + (npm12 ? 2 : 0);
     case "typed": // the fixed questions and answers, and both stops
       return 15 + products;
     case "tracker":
