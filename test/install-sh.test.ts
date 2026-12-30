@@ -50,9 +50,40 @@ const program = (path: string, body: string) => {
   chmodSync(path, 0o755);
 };
 
-/** What `bun add` leaves in Bun's bin folder. */
-const bunCommand = (fx: string) =>
-  `/bin/mkdir -p "${fx}/home/.bun/bin"; printf '#!/bin/sh\\necho 1.0.3\\n' >"${fx}/home/.bun/bin/opum"; /bin/chmod 755 "${fx}/home/.bun/bin/opum"`;
+/** The stand-in for a Core that Bun installed: Bun's command is a link into this
+ * file, so it answers as the command and runs as the entry. Before 1.0.3
+ * `setup --help` ends as the real 1.0.2 does: exit 1 and "no module" on the
+ * error output, as bin/opum.cjs of this repository words it. */
+const BUN_CORE = [
+  "#!/usr/bin/env node",
+  '"use strict";',
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  'const args = process.argv.slice(2);',
+  'const dir = path.join(path.dirname(fs.realpathSync(process.argv[1])), "..");',
+  'const version = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).version;',
+  'if (args[0] === "--version") {',
+  "  console.log(version);",
+  '} else if (args[0] === "setup" && args[1] === "--help") {',
+  '  if (version < "1.0.3") {',
+  "    console.error(\"opum: no module 'setup' (looked for opum-setup on PATH); run 'opum list' to see installed modules\");",
+  "    process.exit(1);",
+  "  }",
+  '} else if (args[0] === "setup") {',
+  '  fs.appendFileSync(process.env.STUB_LOG, "core " + args.join(" ") + " | tty=" + Boolean(process.stdin.isTTY) + "\\n");',
+  "  process.exitCode = Number(process.env.STUB_EXIT ?? 0);",
+  "} else {",
+  "  process.exitCode = 1;",
+  "}",
+  "",
+].join("\n");
+/** The package and the command link `bun add` leaves, as the real Bun makes them. */
+const bunAdd = (fx: string) => `
+  /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin" "${fx}/home/.bun/bin"
+  printf '%s' '${Buffer.from(BUN_CORE).toString("base64")}' | /usr/bin/base64 -d > "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
+  /bin/chmod 755 "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
+  printf '{"version":"%s"}' "\${last##*@}" > "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/package.json"
+  /bin/ln -sf ../install/global/node_modules/@opum-ai/core/bin/opum.cjs "${fx}/home/.bun/bin/opum"`;
 const bunBin = (fx: string) => `[ "$*" != "pm bin -g" ] || { echo "${fx}/home/.bun/bin"; exit 0; }`;
 
 /** An npm stand-in that installs into `prefix` and records every call with its folder. */
@@ -330,7 +361,7 @@ describe.skipIf(!posixHost).concurrent("install.sh stops and changes nothing (S3
 
 const calls = (m: Fixture) => m.log().filter((line) => !/ (--version|root|prefix|view|pm) /.test(`${line.split(" | ")[0]} `));
 /** Core 1.0.0 to 1.0.2 know no setup, as the real ones. */
-const OLD_CORE = `[ "$1" != setup ] || { echo 'opum: unknown command "setup"' >&2; exit 2; }; `;
+const OLD_CORE = `[ "$1" != setup ] || { echo "opum: no module 'setup' (looked for opum-setup on PATH); run 'opum list' to see installed modules" >&2; exit 1; }; `;
 const core = (m: Fixture, version: string) => {
   const dir = join(m.fx, "npm-global/lib/node_modules/@opum-ai/core");
   mkdirSync(join(dir, "bin"), { recursive: true });
@@ -425,9 +456,8 @@ case "$1" in
   --version) echo 1.3.14 ;;
   pm) [ -f package.json ] || { echo 'error: No package.json was found' >&2; exit 1; }
     echo 1.0.3 ;;
-  add) /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
-    /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
-    ${bunCommand(fx)} ;;
+  add) for last; do :; done
+    ${bunAdd(fx)} ;;
 esac`,
       }),
     });
@@ -794,9 +824,7 @@ case "$1" in
   --version) echo 1.3.14 ;;
   pm) echo 1.0.3 ;;
   add) for last; do :; done
-    /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
-    /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
-    ${bunCommand(fx)} ;;
+    ${bunAdd(fx)} ;;
 esac`;
 
   test("a Core under Bun's folder is replaced with Bun, although npm is there", async () => {
@@ -807,8 +835,9 @@ esac`;
         mkdirSync(join(dir, "bin"), { recursive: true });
         mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
         writeFileSync(join(dir, "package.json"), `{"version":"1.0.2"}`);
-        writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-        program(join(fx, "home/.bun/bin/opum"), `${OLD_CORE}echo 1.0.2`);
+        writeFileSync(join(dir, "bin/opum.cjs"), BUN_CORE);
+        chmodSync(join(dir, "bin/opum.cjs"), 0o755);
+        symlinkSync("../install/global/node_modules/@opum-ai/core/bin/opum.cjs", join(fx, "home/.bun/bin/opum"));
       },
       env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
     });
@@ -835,6 +864,34 @@ esac`;
   test("Bun's global folder follows XDG_CACHE_HOME", async () => {
     const m = machine({ without: ["npm"], stubs: (fx) => ({ bun: bun(fx).replaceAll(`${fx}/home/.bun`, `${fx}/home/cache/.bun`) }), env: (fx) => ({ XDG_CACHE_HOME: `${fx}/home/cache` }) });
     expect((await install(m)).code).toBe(0);
+  });
+
+  test("a healthy Core in Bun's own global folder by BUN_INSTALL_GLOBAL_DIR stays", async () => {
+    const m = machine({
+      without: ["npm"],
+      stubs: (fx) => ({
+        bun: `echo "bun $* | cwd=$PWD" >> "$STUB_LOG"
+case "$*" in
+  --version) echo 1.3.14 ;;
+  "pm bin -g") echo "${fx}/home/global" ;;
+  pm*) echo 1.0.3 ;;
+esac`,
+      }),
+      setup: (fx) => {
+        const dir = join(fx, "home/global/node_modules/@opum-ai/core");
+        mkdirSync(join(dir, "bin"), { recursive: true });
+        mkdirSync(join(fx, "home/global"), { recursive: true });
+        writeFileSync(join(dir, "package.json"), `{"version":"1.0.3"}`);
+        writeFileSync(join(dir, "bin/opum.cjs"), BUN_CORE);
+        chmodSync(join(dir, "bin/opum.cjs"), 0o755);
+        symlinkSync("node_modules/@opum-ai/core/bin/opum.cjs", join(fx, "home/global/opum"));
+      },
+      env: (fx) => ({ BUN_INSTALL_GLOBAL_DIR: `${fx}/home/global`, PATH: `${fx}/bin:${fx}/home/global` }),
+    });
+    const run = await install(m);
+    expect(run.code, run.err).toBe(0);
+    expect(installs(m)).toEqual([]);
+    expect(m.log().at(-1)).toBe("core setup --yes | tty=false");
   });
 
   test("a version lookup by Bun that never answers is ended", async () => {
@@ -914,9 +971,8 @@ case "$1" in
     n=0; while read -r line; do n=$((n+1)); done < "${fx}/tries"
     [ "$n" -gt ${failures} ] || { echo "ConnectionRefused" >&2; exit 1; }
     echo 1.0.3 ;;
-  add) /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
-    /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
-    ${bunCommand(fx)} ;;
+  add) for last; do :; done
+    ${bunAdd(fx)} ;;
 esac`,
       }),
     });
@@ -972,8 +1028,12 @@ esac`,
         mkdirSync(join(dir, "bin"), { recursive: true });
         mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
         writeFileSync(join(dir, "package.json"), `{"version":"1.0.3"}`);
-        if (missing !== "entry file") writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-        if (missing !== "command") program(join(fx, "home/.bun/bin/opum"), "echo 1.0.3");
+        if (missing !== "entry file") {
+          writeFileSync(join(dir, "bin/opum.cjs"), BUN_CORE);
+          chmodSync(join(dir, "bin/opum.cjs"), 0o755);
+        }
+        // Bun's command is a link into the package; without the entry file it leads nowhere.
+        if (missing !== "command") symlinkSync("../install/global/node_modules/@opum-ai/core/bin/opum.cjs", join(fx, "home/.bun/bin/opum"));
       },
     });
     const run = await install(m);
@@ -1059,9 +1119,8 @@ case "$1" in
     n=0; while read -r line; do n=$((n+1)); done < "${fx}/tries"
     [ "$n" -gt 1 ] || { echo "ConnectionRefused" >&2; exit 1; }
     echo 1.0.3 ;;
-  add) /bin/mkdir -p "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin"
-    /bin/cp "${fixtures}/core.js" "${fx}/home/.bun/install/global/node_modules/@opum-ai/core/bin/opum.cjs"
-    ${bunCommand(fx)} ;;
+  add) for last; do :; done
+    ${bunAdd(fx)} ;;
 esac`,
       }),
     });
@@ -1298,8 +1357,9 @@ esac`,
         mkdirSync(join(dir, "bin"), { recursive: true });
         mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
         writeFileSync(join(dir, "package.json"), `{"version":"1.0.3"}`);
-        writeFileSync(join(dir, "bin/opum.cjs"), readFileSync(join(fixtures, "core.js")));
-        program(join(fx, "home/.bun/bin/opum"), "exit 1");
+        writeFileSync(join(dir, "bin/opum.cjs"), "not javascript (");
+        chmodSync(join(dir, "bin/opum.cjs"), 0o755);
+        symlinkSync("../install/global/node_modules/@opum-ai/core/bin/opum.cjs", join(fx, "home/.bun/bin/opum"));
       },
     });
     const before = folders(m.fx);
@@ -1342,6 +1402,54 @@ esac`,
     expect(readFileSync(foreign)).toEqual(bytes);
     expect(folders(m.fx)).toEqual(before);
   });
+
+  // OCORE-97. After Bun refused once, the package folder of Core is there:
+  // the foreign program is never taken for ours, never started, and Bun's
+  // folders change nothing.
+  test.each([["without npm", { without: ["npm"] }], ["with npm", {}]] as [string, Machine][])(
+    "a foreign opum beside the package folder of Core in Bun's folder, %s on the machine",
+    async (_name, options) => {
+      const m = machine({
+        ...options,
+        stubs: (fx) => ({
+          bun: `echo "bun $* | cwd=$PWD" >> "$STUB_LOG"
+${bunBin(fx)}
+case "$*" in
+  --version) echo 1.3.14 ;;
+  "pm bin -g") echo "${fx}/home/.bun/bin" ;;
+  pm*) echo 1.0.3 ;;
+esac`,
+        }),
+        setup: (fx) => {
+          const dir = join(fx, "home/.bun/install/global/node_modules/@opum-ai/core");
+          mkdirSync(join(dir, "bin"), { recursive: true });
+          mkdirSync(join(fx, "home/.bun/bin"), { recursive: true });
+          writeFileSync(join(dir, "package.json"), `{"version":"1.0.3"}`);
+          writeFileSync(join(dir, "bin/opum.cjs"), BUN_CORE);
+          program(join(fx, "home/.bun/bin/opum"), 'echo "foreign $*" >> "$STUB_LOG"; exit 9');
+        },
+        env: (fx) => ({ PATH: `${fx}/bin:${fx}/home/.bun/bin` }),
+      });
+      const foreign = join(m.fx, "home/.bun/bin/opum");
+      const bytes = readFileSync(foreign);
+      const before = folders(m.fx);
+      const run = await install(m);
+      expect(m.log().filter((line) => line.startsWith("foreign "))).toEqual([]);
+      expect(m.log().filter((line) => line.startsWith("bun "))).toEqual([]);
+      expect(readFileSync(foreign)).toEqual(bytes);
+      expect(folders(m.fx).filter((entry) => entry.startsWith("home/"))).toEqual(before.filter((entry) => entry.startsWith("home/")));
+      if (options.without?.includes("npm")) {
+        expect(run.err).toBe(
+          `Another program named opum is already there:\n  ${foreign}\nOpum Core can't be installed beside it with Bun.\n\nNothing was changed.\n`,
+        );
+        expect(run.code).toBe(1);
+        expect(installs(m)).toEqual([]);
+      } else {
+        expect(run.code, run.err).toBe(0);
+        expect(installs(m)).toEqual([`npm:/npm-global install -g --no-force --ignore-scripts --fetch-timeout=120000 --fetch-retries=1 @opum-ai/core@1.0.3 | cwd=/`]);
+      }
+    },
+  );
 
   test("bun is not chosen because of a foreign opum in its folder, and never asked", async () => {
     const m = machine({
