@@ -1178,6 +1178,25 @@ test("with only Tracker chosen there is no plugin, so no agent is named", async 
   expect(run.out).toContain("Done. Nothing had to be changed.");
 });
 
+test("the line names an agent when a named skill or a wanted plugin is missing there, and only then", async () => {
+  // Skills named with --skills are plugins too, also without a product that has one.
+  for (const products of ["tracker", "none"]) {
+    const skills = await setup(["--yes", "--products", products, "--skills", "all"], { agents: [CLAUDE] });
+    expect(skills.actions.length).toBeGreaterThan(1);
+    expect(skills.out).toContain("Setup also adds");
+  }
+  // Every product is there, but only the named ones get a plugin.
+  for (const products of ["tracker", "none"]) {
+    const none = await setup(["--yes", "--products", products], { installed: ALL, agents: [CLAUDE] });
+    expect([none.code, none.installs, none.actions]).toEqual([0, [], []]);
+    expect(none.out).not.toContain("Setup also adds");
+  }
+  const states = { claude: { marketplace: "added" as const, plugins: ["opum-tasks"] } };
+  const other = await setup(["--yes", "--products", "tasks"], { installed: ALL, states, agents: [CLAUDE] });
+  expect([other.code, other.actions]).toEqual([0, []]);
+  expect(other.out).not.toContain("Setup also adds");
+});
+
 test("Continue is asked once right before changes no one asked about; No changes nothing", async () => {
   const states = { claude: { marketplace: "added" as const, plugins: ["opum-tasks"] } };
   const argv = ["--products", "tasks,context,tracker", "--skills", "none"];

@@ -200,7 +200,7 @@ async function checkAndInstall(
     say(header(facts, options.agents?.length !== 0));
     // Rule 1 (OCORE-95): right after the header, the line that says what setup
     // will change in the agents that were neither chosen nor left out.
-    const changed = changeableAgents(facts, agents, options);
+    const changed = changeableAgents(facts, agents, options, list);
     if (changed.length > 0) {
       say(texts.agentsLine(changed, agents));
       say("\n");
@@ -437,12 +437,9 @@ function wantedPlugins(chosen: Selection, agent: AgentId, without: ReadonlySet<s
   ];
 }
 
-/** Rule 1 (OCORE-95): is the product there, or may it still be chosen? */
+/** Rule 1 (OCORE-95): is the product named, or may it still be chosen? A product that is there but not named with --products gets no plugin. */
 function thereOrChosen(options: SetupOptions, facts: Facts, id: ProductId): boolean {
-  const state = facts.products.find((product) => product.id === id);
-  if (state === undefined) return false;
-  if (state.kind !== "missing" && state.kind !== "broken") return true;
-  return options.products === null || options.products.includes(id);
+  return facts.products.some((product) => product.id === id) && (options.products === null || options.products.includes(id));
 }
 
 /**
@@ -450,17 +447,17 @@ function thereOrChosen(options: SetupOptions, facts: Facts, id: ProductId): bool
  * asked. An agent whose marketplace can't be read or points elsewhere is not
  * among them: setup changes nothing there.
  */
-function changeableAgents(facts: Facts, agents: readonly AgentId[], options: SetupOptions): readonly AgentId[] {
+function changeableAgents(facts: Facts, agents: readonly AgentId[], options: SetupOptions, list: List | null): readonly AgentId[] {
   if (options.agents !== null || agents.length === 0) return [];
   const wanted = new Set(PRODUCT_ORDER.filter((id) => thereOrChosen(options, facts, id)).flatMap((id) => PRODUCT_PLUGINS[id] ?? []));
-  // With no plugin wanted, nothing changes in an agent, so none is named.
-  if (wanted.size === 0) return [];
+  const named = options.skills;
+  const skills = list?.kind === "read" && named !== null ? list.skills.filter((skill) => !skill.held && (named === "all" || named.includes(skill.name))) : [];
   return agents.filter((id) => {
     const state = facts.states[id] ?? null;
     if (state?.marketplace === "elsewhere" || state?.marketplace === "unreadable") return false;
-    // The marketplace isn't added yet, or a plugin of a wanted product is missing.
-    if (state?.marketplace !== "added") return true;
-    return [...wanted].some((name) => !state.plugins.includes(name));
+    // A plugin of a wanted product, or a skill named with --skills, is missing.
+    const names = [...wanted, ...skills.filter((skill) => skill.agents.includes(id)).map((skill) => skill.name)];
+    return names.some((name) => !state?.plugins.includes(name));
   });
 }
 
