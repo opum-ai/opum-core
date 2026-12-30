@@ -1,7 +1,7 @@
 // The checks of installer-check.yml: real installs with the real agents, each in
 // its own made-up computer (home, npm global folder and cache).
 //
-//   node run.mjs --source pack|npm --claude <bin folder> --codex <bin folder>
+//   node run.mjs --source pack|npm|tag --claude <bin folder> --codex <bin folder>
 //                [--core <tarball>] [--npm <bin folder>] [--node <bin folder>] [--bun <bin folder>]
 //                [--only a,b] [--keep]
 //
@@ -17,13 +17,17 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { coreVersionAgrees, expectedChecks, mainSkillLoaded, plainCommandRefused, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
+import { coreVersionAgrees, expectedChecks, isReleased, mainSkillLoaded, plainCommandRefused, pluginState, productVersionAgrees, ranAsExpected, skillFiles } from "./judge.mjs";
 
 const WINDOWS = process.platform === "win32";
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "..", "..");
 const value = (flag, other) => (process.argv.includes(flag) ? process.argv[process.argv.indexOf(flag) + 1] : other);
 const source = value("--source", "pack");
+if (!["pack", "npm", "tag"].includes(source)) {
+  console.error(`--source is pack, npm or tag, not ${source}`);
+  process.exit(2);
+}
 const AGENTS = { claude: value("--claude"), codex: value("--codex") };
 const BUN = value("--bun");
 const PRODUCTS = "tasks,context";
@@ -35,10 +39,19 @@ const OLDEST = { core: "1.0.0", context: "1.0.0", tasks: "1.0.0", tracker: "1.0.
 
 // What this run tests, for its last line: the commit under test, its Core
 // version (the packed one for source pack; the checkout is the published one
-// for source npm), and where the script came from.
+// for the other two), and where the script came from.
 const COMMIT = spawnSync("git", ["rev-parse", "--short", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim() || "unknown";
 const CORE_UNDER = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).version;
-const SCRIPT_FROM = source === "npm" ? "opum.ai" : "the local server";
+const TAG_URL = `https://raw.githubusercontent.com/opum-ai/opum-core/refs/tags/v${CORE_UNDER}/install`;
+const SCRIPT_FROM = { npm: "opum.ai", tag: TAG_URL, pack: "the local server" }[source];
+/** What was approved for the release, for source tag; a new release brings its own three. */
+const RELEASED = {
+  "1.0.3": {
+    "install.sh": "c1d931b45b68e2a8aa024a08471ae63669c26eb19988ada82ffa1f1375085b16",
+    "install.ps1": "7d713103bb5f6f745aea89c2a91d2565cc706907b331d314d29a1eb6702fbc15",
+    integrity: "sha512-ToeKE21XzgXnOptttZERGjcpj8gSXVacno/mYOkFmHjZWXcDkw+NFMcSAF1KxIqgKSG1G4GNZfUODRm2kZwU7Q==",
+  },
+};
 
 // The newest agents are what their vendors published that day, so a run says
 // which they were in its first line, and again where it fails.
@@ -322,8 +335,8 @@ function run(at, command, args, more = {}) {
 
 /** The public command: the script from the server, into the shell. */
 function scriptCommand(shell, options) {
-  // After publishing, the public command is the script that opum.ai serves.
-  const url = `${source === "npm" ? "https://opum.ai" : server}/install.${WINDOWS ? "ps1" : "sh"}`;
+  // After publishing, the public command is the script that opum.ai serves; before that, the tag's.
+  const url = `${{ npm: "https://opum.ai", tag: TAG_URL, pack: server }[source]}/install.${WINDOWS ? "ps1" : "sh"}`;
   if (!WINDOWS)
     return [shell, [...(shell === "zsh" ? ["-f"] : []), "-c", `curl -fsSL ${url} | sh -s -- ${options.join(" ")}`]];
   const text = options.length
@@ -566,6 +579,25 @@ async function listed(at, what) {
       report(mainSkillLoaded(files, at.codexHome, id) && missing.length === 0, `${what}: codex loads the skills of opum-${id}`,
         `${files.length} loaded, ${missing.length} of their files missing${files.length ? `, the first is ${files[0]}` : ""}`, traces(folder, id));
     }
+  }
+}
+
+/** Source tag, before the first installation: the tag's scripts and npm's Core are the approved ones. */
+async function released() {
+  const wanted = RELEASED[CORE_UNDER] ?? {};
+  for (const name of ["install.sh", "install.ps1"]) {
+    const got = await fetch(`${TAG_URL}/${name}`);
+    const digest = createHash("sha256").update(Buffer.from(await got.arrayBuffer())).digest("hex");
+    report(got.status === 200 && isReleased(digest, wanted[name]), `${TAG_URL}/${name}`,
+      `status ${got.status}, sha256 ${digest}, expected ${wanted[name]}`);
+  }
+  const at = await world([]);
+  same("the registry npm uses", (await run(at, "npm", ["config", "get", "registry"])).stdout.trim(), PUBLIC);
+  const integrity = (await run(at, "npm", ["view", `@opum-ai/core@${CORE_UNDER}`, "dist.integrity"])).stdout.trim();
+  report(isReleased(integrity, wanted.integrity), `@opum-ai/core@${CORE_UNDER} on npm`, `${integrity}, expected ${wanted.integrity}`);
+  if (failures > 0) {
+    console.log("this is not the approved release; nothing was installed");
+    stopNow(1);
   }
 }
 
@@ -829,6 +861,7 @@ served = spawn(process.execPath, [join(here, "registry.mjs"), "--repo", repo,
 // Also when a check stops the run: the server left behind would hold the step open.
 process.on("exit", () => served.kill());
 const server = await new Promise((ready) => served.stdout.once("data", (line) => ready(String(line).trim())));
+if (source === "tag") await released();
 let scenarioChecks = 0;
 let scenarioExpected = 0;
 try {
