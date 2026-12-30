@@ -13,7 +13,7 @@ the tasks of one repository.
 ## Install
 
 ```sh
-npm i -g @opum-ai/core
+npm i -g --no-force @opum-ai/core
 opum setup
 ```
 

@@ -127,7 +127,7 @@ test("opum add reads npm 12's answers: 1.0.0 installs, 0.0.0 and deprecated refu
   const good = depsFromStdout({ stdout: { [TASKS]: '[\n  "1.0.0"\n]\n' } });
   expect(addModule("tasks", ok, good)).toBe(0);
   expect(good.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TASKS}@1.0.0`] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TASKS}@1.0.0`] },
   ]);
 
   // The same good version as a one-entry object list also installs.
@@ -135,7 +135,7 @@ test("opum add reads npm 12's answers: 1.0.0 installs, 0.0.0 and deprecated refu
   const goodObj = depsFromStdout({ stdout: { [TASKS]: '[\n  {\n    "version": "1.0.0"\n  }\n]\n' } });
   expect(addModule("tasks", okObj, goodObj)).toBe(0);
   expect(goodObj.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TASKS}@1.0.0`] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TASKS}@1.0.0`] },
   ]);
 
   // The measured npm 12 0.0.0 answer refuses below the floor with exit 6.
@@ -174,7 +174,7 @@ test("opum update reads npm 12's answers for both pair members", () => {
   expect(good.runs).toEqual([
     {
       manager: "npm",
-      args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.0.0`, `${TASKS}@1.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"],
+      args: ["install", "-g", "--no-force", "--ignore-scripts", `${CONTEXT}@1.0.0`, `${TASKS}@1.0.0`, "--fetch-timeout=120000", "--fetch-retries=1"],
     },
   ]);
 

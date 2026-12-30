@@ -2,8 +2,8 @@
 // its own made-up computer (home, npm global folder and cache).
 //
 //   node run.mjs --source pack|npm --claude <bin folder> --codex <bin folder>
-//                [--core <tarball>] [--npm <bin folder>] [--node <bin folder>] [--only a,b]
-//                [--keep]
+//                [--core <tarball>] [--npm <bin folder>] [--node <bin folder>] [--bun <bin folder>]
+//                [--only a,b] [--keep]
 //
 // Every check prints what it compared. Each scenario must run its expected
 // number of checks, and one that runs fewer is a failure. The last line names
@@ -25,6 +25,7 @@ const repo = resolve(here, "..", "..");
 const value = (flag, other) => (process.argv.includes(flag) ? process.argv[process.argv.indexOf(flag) + 1] : other);
 const source = value("--source", "pack");
 const AGENTS = { claude: value("--claude"), codex: value("--codex") };
+const BUN = value("--bun");
 const PRODUCTS = "tasks,context";
 const NAMES = { tasks: "Tasks", context: "Context", tracker: "Tracker" };
 const SHELLS = WINDOWS ? ["powershell", "pwsh"] : process.platform === "darwin" ? ["sh", "zsh"] : ["sh"];
@@ -170,12 +171,13 @@ const callsIn = (logs) => logs.filter((log) => existsSync(log))
 const sshLogs = [];
 
 /** `npm root -g` is asked before anything writes; a world that isn't temporary stops the run. */
-async function world(agents, usersOwnCodex = false) {
+async function world(agents, usersOwnCodex = false, withBun = false) {
   // The native form also turns a short Windows name (RUNNER~1) into the full one, as where.exe prints it.
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), "opum-check-")));
   worlds.push(base);
   const home = join(base, "home");
   const prefix = join(base, "prefix");
+  const bunInstall = join(home, ".bun");
   // Codex on Windows asks Windows for the user's folder and doesn't look at USERPROFILE, so a made-up
   // home is told to it by name; CODEX_HOME has to be there. On GitHub's machines one world leaves the
   // name out and so uses the folder that a person's Codex uses.
@@ -188,11 +190,14 @@ async function world(agents, usersOwnCodex = false) {
     ? [`${process.env.SystemRoot}\\System32`, `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0`,
         dirname(where("git")), dirname(where("pwsh"))]
     : ["/usr/bin", "/bin"];
-  const path = [join(base, "no-ssh"), bin, value("--npm"), ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)),
-    ...system];
+  // Bun's command folder comes before npm's and Node's: where node and npm sit in
+  // the same folder, the opum that Bun installed must still be the one that wins.
+  const path = [join(base, "no-ssh"), ...(withBun ? [join(bunInstall, "bin"), BUN] : []), bin, value("--npm"),
+    ...agents.map((name) => AGENTS[name]), value("--node", dirname(process.execPath)), ...system];
   const env = {
     PATH: path.filter(Boolean).join(delimiter),
     HOME: home,
+    ...(withBun && { BUN_INSTALL: bunInstall }),
     npm_config_prefix: prefix,
     npm_config_cache: join(base, "cache"),
     npm_config_update_notifier: "false",
@@ -212,7 +217,7 @@ async function world(agents, usersOwnCodex = false) {
       ...(!own && { CODEX_HOME: codexHome }),
     }),
   };
-  const at = { base, home, prefix, codexHome, env, agents, earlier: new Set(processes().map(([id]) => id)) };
+  const at = { base, home, prefix, bunInstall, codexHome, env, agents, earlier: new Set(processes().map(([id]) => id)) };
   // Every ssh on the path: the stand-in first, and on Windows no ssh.exe at all,
   // which a program would start in place of a .cmd file.
   const found = spawnSync(WINDOWS ? "where.exe" : "which", WINDOWS ? ["ssh"] : ["-a", "ssh"], { env, encoding: "utf8" })
@@ -236,6 +241,25 @@ async function world(agents, usersOwnCodex = false) {
   if (!realpathLike(root.out.trim()).startsWith(realpathLike(prefix))) {
     console.log("not the temporary global folder; stopping");
     stopNow(1);
+  }
+  // Bun's command folder is asked before anything writes: `bun add -g` writes
+  // there, so a Bun that names a folder outside the world stops the run.
+  if (withBun) {
+    // Older Buns answer only when their global folder has a package.json. It gets
+    // an empty one for this question alone: the scenario starts with a Bun that
+    // has installed nothing.
+    const bunGlobal = join(bunInstall, "install", "global");
+    mkdirSync(bunGlobal, { recursive: true });
+    writeFileSync(join(bunGlobal, "package.json"), "{}\n");
+    const bunBin = await run(at, "bun", ["pm", "bin", "-g"]);
+    rmSync(join(bunInstall, "install"), { recursive: true });
+    const folder = bunBin.out.trim();
+    console.log(`world ${base}: bun ${where("bun", env)}, command folder ${folder}`);
+    const sameFolder = (one, two) => realpathLike(one.replaceAll("\\", "/")).startsWith(`${realpathLike(two.replaceAll("\\", "/"))}/`);
+    if (!sameFolder(folder, base)) {
+      console.log("not Bun's temporary command folder; stopping");
+      stopNow(1);
+    }
   }
   return at;
 }
@@ -571,6 +595,9 @@ async function update(what, versions, kept = false) {
   holds(`${what}: the script replaces the older Core`, done.out, `Replacing Opum Core ${wanted.core}`);
   const afterScript = await installed(at);
   same(`${what}: Core after the script`, afterScript.core, CORE_UNDER, done.out);
+  // The proof that npm 12 wrote the files that the update has to recognise.
+  if (WINDOWS && value("--npm"))
+    holds(`${what}: npm 12's form of the command file`, readFileSync(join(at.prefix, "opum-tasks"), "utf8"), "PROG_EXE=");
   const updated = await run(at, "opum", ["update"]);
   same(`${what}: exit code of opum update`, updated.code, 0, updated.out);
   const afterUpdate = await installed(at);
@@ -618,6 +645,46 @@ const scenarios = {
     stoppedWith("a product that doesn't exist", done, 2);
     holds("a product that doesn't exist: the refusal", done.out, "no-such-product");
     for (const id of PRODUCTS.split(",")) same(`a product that doesn't exist: ${id} installed`, present(product, id), false);
+  },
+  // Every system, once, with the real Bun the workflow hands over: a Core 1.0.2
+  // that Bun installed is replaced, and the other global package stays.
+  async bun() {
+    if (!BUN) return;
+    const at = await world([], false, true);
+    const bunRoot = join(at.bunInstall, "install", "global", "node_modules");
+    const seeded = await run(at, "bun", ["add", "-g", "--ignore-scripts", "@opum-ai/core@1.0.2", "typescript@5.9.3"],
+      { npm_config_registry: PUBLIC });
+    same("bun: exit code of installing Core 1.0.2 and typescript@5.9.3", seeded.code, 0, seeded.out);
+    const first = await install(at, ["--yes", "--products", "none"]);
+    same("bun: exit code of the script", first.code, 0, first.out);
+    holds("bun: the script replaces the older Core", first.out, "Replacing Opum Core 1.0.2");
+    const versionDone = await run(at, "opum", ["--version"]);
+    same("bun: exit code of opum --version", versionDone.code, 0, versionDone.out);
+    report(coreVersionAgrees(CORE_UNDER, versionDone.stdout), `bun: opum --version prints Core ${CORE_UNDER}`,
+      `printed "${versionDone.stdout.trim()}"`);
+    const helpDone = await run(at, "opum", ["setup", "--help"]);
+    same("bun: exit code of opum setup --help", helpDone.code, 0, helpDone.out);
+    // typescript@5.9.3, a devDependency of this repository: its command is tsc, it has no dependencies.
+    same("bun: typescript@5.9.3 kept its version",
+      JSON.parse(readFileSync(join(bunRoot, "typescript", "package.json"), "utf8")).version, "5.9.3");
+    same("bun: npm's global folder holds no Core",
+      existsSync(join(at.prefix, WINDOWS ? "" : "lib", "node_modules", "@opum-ai", "core")), false);
+    const global = join(at.bunInstall, "install", "global");
+    const before = contents(global);
+    const second = await install(at, ["--yes", "--products", "none"]);
+    same("bun: second run: exit code", second.code, 0, second.out);
+    holds("bun: second run: is already installed", second.out, "is already installed");
+    const after = contents(global);
+    report(before.files > 0, "bun: second run: files to compare", before.files);
+    same("bun: second run: contents of Bun's global folder", after.digest, before.digest);
+    // Setup's file, not opum's own: without that one Bun's command is a dead link,
+    // and on macOS and Linux nobody finds an opum there any more.
+    rmSync(join(bunRoot, "@opum-ai", "core", "dist", "setup", "run.js"));
+    const broken = contents(global);
+    const repair = await install(at, ["--yes", "--products", "none"]);
+    report(repair.code !== 0, "bun: exit code after a file of setup is gone", `got ${repair.code}, expected one other than 0`, repair.out);
+    holds("bun: the repair words", repair.out, "Repairing with Bun also installs your other global Bun packages again");
+    same("bun: the repair changed nothing", contents(global).digest, broken.digest);
   },
   // After publishing only: the public scripts are the repository's.
   async site() {
@@ -775,7 +842,7 @@ try {
       report(false, `${name} ran to its end`, error.message, error.stack);
     }
     const ran = checks - before;
-    const wanted = expectedChecks(name, { shells: SHELLS.length, products: PRODUCTS.split(",").length, windows: WINDOWS });
+    const wanted = expectedChecks(name, { shells: SHELLS.length, products: PRODUCTS.split(",").length, windows: WINDOWS, npm12: WINDOWS && Boolean(value("--npm")) });
     scenarioChecks += ran;
     scenarioExpected += wanted;
     report(ranAsExpected(ran, wanted), `${name}: checks run`, `got ${ran}, expected ${wanted}`);

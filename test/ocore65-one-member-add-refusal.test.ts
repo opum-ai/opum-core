@@ -140,7 +140,7 @@ test("opum add context with tracker installed never locks to tracker's version",
   });
   expect(main(["add", "context"], latest, fakeLauncher(), latestDeps)).toBe(0);
   expect(latestDeps.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.5.0`] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${CONTEXT}@1.5.0`] },
   ]);
 
   // Tracker at 2.3.4 and Tasks at 1.4.0: Context locks to Tasks' installed
@@ -152,7 +152,7 @@ test("opum add context with tracker installed never locks to tracker's version",
   });
   expect(main(["add", "context"], paired, fakeLauncher(), pairedDeps)).toBe(0);
   expect(pairedDeps.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${CONTEXT}@1.4.0`] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${CONTEXT}@1.4.0`] },
   ]);
   expect(pairedDeps.runs[0]?.args).not.toContain(`${CONTEXT}@2.3.4`);
 
@@ -165,6 +165,6 @@ test("opum add context with tracker installed never locks to tracker's version",
   });
   expect(main(["add", "tasks"], tasks, fakeLauncher(), tasksDeps)).toBe(0);
   expect(tasksDeps.runs).toEqual([
-    { manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TASKS}@1.5.0`] },
+    { manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TASKS}@1.5.0`] },
   ]);
 });

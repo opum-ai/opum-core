@@ -14,6 +14,7 @@ import {
   type InstallerDeps,
 } from "../installer/install.js";
 import { isNewerVersion } from "../installer/install.js";
+import { foreignCommand, foreignCommandText, npmRootUnknown, packageCommands } from "../installer/commands-answer.js";
 import { opumCmdInManagerFolder, watchOpum } from "../installer/powershell.js";
 import { KNOWN_MODULES } from "../modules/known-modules.js";
 import { installEnv, managerExecutable, type ManagerEnv } from "../installer/package-manager.js";
@@ -106,8 +107,8 @@ interface Selection {
   bunless: boolean;
   /** Lines under `Not installed`. */
   readonly missing: string[];
-  /** Whether a question was put to the person while the choices were made. */
-  asked: boolean;
+  /** Whether the person said yes to a product or Bun, or picked a skill. */
+  agreed: boolean;
 }
 
 export async function runSetup(argv: readonly string[], io: SetupIo, deps: SetupDeps): Promise<number> {
@@ -225,6 +226,25 @@ async function checkAndInstall(
   for (const id of plan.refused) chosen.missing.push(texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[id]}`, texts.versionRefused, `opum add ${id}`));
   if (!facts.manager.usable) otherTool(facts.manager.name, facts, chosen, deps, (text) => void io.stderr.write(texts.wrap(text)), say);
   if (await stopped()) return stoppedEarly();
+  // OCORE-99: before any change, including a dry run and --yes, every npm install
+  // step of the final plan checks the command paths it would write.
+  const npmRoot = deps.installer.globalRoot("npm");
+  const setupManager = facts.manager.usable ? facts.manager.name : null;
+  for (const step of plan.steps) {
+    if (step.kind === "agent") continue;
+    const tool = step.kind === "bun" ? "npm" : setupManager;
+    if (tool !== "npm") continue;
+    if (npmRoot === null) {
+      io.stderr.write(npmRootUnknown);
+      return exitCodes.validationOrDrift;
+    }
+    const name = step.kind === "bun" ? "bun" : packageName(step.id);
+    const foreign = foreignCommand(npmRoot, facts.system.platform, name, packageCommands(npmRoot, name));
+    if (foreign !== null) {
+      io.stderr.write(foreignCommandText(foreign));
+      return exitCodes.validationOrDrift;
+    }
+  }
   if (options.dryRun) {
     say(dryRun(facts, plan, deps));
     if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
@@ -237,45 +257,59 @@ async function checkAndInstall(
     return plan.refused.length === 0 ? exitCodes.success : exitCodes.validationOrDrift;
   }
 
-  // OCORE-95: before the first change, the Bun `--force` repairs are said, and one
-  // Continue question asks, when no earlier question covered what the plan changes.
-  const forcedSteps = plan.steps.filter(
-    (step): step is Extract<Step, { kind: "product" }> => step.kind === "product" && step.args.includes("--force"),
+  // OCORE-95, OCORE-99: before the first change, the Bun `--force` repairs are
+  // said, and one Continue question asks for every repair and for anything
+  // else no earlier question covered.
+  const broken = new Set(facts.products.filter((product) => product.kind === "broken").map((product) => product.id));
+  const repairSteps = plan.steps.filter(
+    (step): step is Extract<Step, { kind: "product" }> => step.kind === "product" && broken.has(step.id),
   );
+  const forcedSteps = repairSteps.filter((step) => step.args.includes("--force"));
   if (forcedSteps.length > 0) say(texts.BUN_FORCE);
   if (questions !== null) {
-    // The repair with Bun is asked about also when questions were asked before;
-    // everything else is asked about only when nothing was.
-    if (forcedSteps.length > 0 || (!chosen.asked && planChanges(facts, plan))) {
+    if (repairSteps.length > 0 || (!chosen.agreed && planChanges(facts, plan))) {
+      for (const step of repairSteps) say(texts.repair(`Opum ${texts.PRODUCT_NAMES[step.id]}`));
       const answer = await questions.confirm(texts.CONTINUE);
       // Ctrl-C right after the answer is close()'s to report; either way nothing starts.
       const late = questions.close() === "stopped";
       if (answer === null || late) return stoppedEarly();
       if (!answer) {
-        // The repairs with Bun are left out and the other steps go on when an
-        // earlier question covered them (OCORE-95). Without one, Continue was
-        // the only question the person got, and No ends everything.
-        if (forcedSteps.length > 0 && chosen.asked) {
-          for (const step of forcedSteps)
+        if (repairSteps.length > 0) {
+          const tool = facts.manager.usable ? facts.manager.name : "npm";
+          for (const step of repairSteps) {
+            const command = `${tool === "bun" ? "bun" : texts.npmCommand(facts.system.platform)} ${step.args.join(" ")}`;
             chosen.missing.push(
-              texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[step.id]}`, texts.bunRepairLeftOut, `bun ${step.args.join(" ")}`),
+              texts.notInstalled(
+                `Opum ${texts.PRODUCT_NAMES[step.id]}`,
+                tool === "bun" ? texts.bunRepairLeftOut : texts.repairLeftOut,
+                command,
+              ),
             );
-          const dropped = new Set<Step>(forcedSteps);
-          // The plugin of a left-out product isn't installed either, as after
-          // a failed install; an agent's marketplace step goes too when no
-          // plugin step of that agent is left.
-          const names = new Set(forcedSteps.flatMap((step) => (PRODUCT_PLUGINS[step.id] === undefined ? [] : [PRODUCT_PLUGINS[step.id] as string])));
-          for (const step of plan.steps)
-            if (step.kind === "agent" && step.action.kind === "plugin" && names.has(step.action.name)) dropped.add(step);
-          for (const step of plan.steps)
-            if (
-              step.kind === "agent" &&
-              step.action.kind === "marketplace" &&
-              !plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin" && !dropped.has(later))
-            )
-              dropped.add(step);
-          plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
-          if (plan.steps.length === 0) {
+          }
+          if (chosen.agreed) {
+            const dropped = new Set<Step>(repairSteps);
+            // Bun is only there for Tracker.
+            if (repairSteps.some((step) => step.id === "tracker")) for (const step of plan.steps) if (step.kind === "bun") dropped.add(step);
+            // The plugin of a left-out product isn't installed either, as after
+            // a failed install; an agent's marketplace step goes too when no
+            // plugin step of that agent is left.
+            const names = new Set(repairSteps.flatMap((step) => (PRODUCT_PLUGINS[step.id] === undefined ? [] : [PRODUCT_PLUGINS[step.id] as string])));
+            for (const step of plan.steps)
+              if (step.kind === "agent" && step.action.kind === "plugin" && names.has(step.action.name)) dropped.add(step);
+            for (const step of plan.steps)
+              if (
+                step.kind === "agent" &&
+                step.action.kind === "marketplace" &&
+                !plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin" && !dropped.has(later))
+              )
+                dropped.add(step);
+            plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
+            if (plan.steps.length === 0) {
+              if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
+              say(texts.NOTHING_CHANGED);
+              return exitCodes.success;
+            }
+          } else {
             if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
             say(texts.NOTHING_CHANGED);
             return exitCodes.success;
@@ -297,9 +331,22 @@ async function checkAndInstall(
     say(texts.stoppedWhileInstalling([`Opum Core ${facts.coreVersion}`, ...done], agentRun.stopped.underWay));
     return STOPPED;
   }
-  say(lastScreen(options, facts, agents, chosen, done, olderBun, agentRun.outcomes, agentRun.marketplaces, list));
+  say(showBunRepairWarnings(lastScreen(options, facts, agents, chosen, done, olderBun, agentRun.outcomes, agentRun.marketplaces, list)));
   const all = chosen.missing.length === 0 && agentRun.marketplaces.unmet.size === 0 && olderBun === null;
   return all ? exitCodes.success : exitCodes.validationOrDrift;
+}
+
+/** A repair message that needs the Bun `--force` warning before it on its screen. */
+const BUN_REPAIR_MARK = "\u0000opum-bun-repair\u0000";
+const markBunRepair = (text: string, forcedRepair: boolean): string => (forcedRepair ? BUN_REPAIR_MARK + text : text);
+/** Once per screen, before the first Bun repair command. */
+function showBunRepairWarnings(text: string): string {
+  let shown = false;
+  return text.replaceAll(BUN_REPAIR_MARK, () => {
+    if (shown) return "";
+    shown = true;
+    return texts.BUN_FORCE;
+  });
 }
 
 /**
@@ -327,7 +374,8 @@ async function installProducts(
       onFirstPress: () => say(`\n${texts.waitingFor(tool, facts.system.platform)}`),
       onStillWorking: () => say(texts.STILL_DOWNLOADING),
     });
-    return [{ step, tool, start, repair: `${tool === "npm" ? npm : tool} ${(tool === "bun" && !step.args.includes("--force") ? forced(step.args) : step.args).join(" ")}` }];
+    const repair = `${tool === "npm" ? npm : tool} ${(tool === "bun" && !step.args.includes("--force") ? forced(step.args) : step.args).join(" ")}`;
+    return [{ step, tool, start, repair, forcedRepair: repair.split(" ").includes("--force") }];
   });
   if (ask && plan.steps.length > 0) say("\n");
 
@@ -338,7 +386,7 @@ async function installProducts(
   /** What to say where the Bun just installed is not the one PATH finds. */
   let olderBun: string | null = null;
   const sofar = (): string[] => [`Opum Core ${facts.coreVersion}`, ...done];
-  for (const { step, tool, start, repair } of installs) {
+  for (const { step, tool, start, repair, forcedRepair } of installs) {
     const name = step.kind === "bun" ? "Bun" : `Opum ${texts.PRODUCT_NAMES[step.id]}`;
     const short = step.kind === "bun" ? "Bun" : texts.PRODUCT_NAMES[step.id];
     const command = step.kind === "bun" ? repair : `opum add ${step.id}`;
@@ -355,7 +403,7 @@ async function installProducts(
     if (result.outcome === "stopped") {
       // However it ended: a second Ctrl-C can reach npm itself, so look what is there.
       const there = whatIsThere(deps, facts, step, tool);
-      if (there === "broken") say(`\n${texts.stoppedBroken(sofar(), name, repair)}`);
+      if (there === "broken") say(`\n${showBunRepairWarnings(markBunRepair(texts.stoppedBroken(sofar(), name, repair), forcedRepair))}`);
       else {
         if (there === "installed") done.push(short);
         say(`\n${texts.stoppedWhileInstalling(sofar(), there === "not-installed" ? name : null)}`);
@@ -370,7 +418,10 @@ async function installProducts(
       if (whole === null || whole !== step.version) {
         say("\n");
         chosen.missing.push(
-          whole === null ? texts.mayNotStart(name, repair) : texts.stillAt(name, whole, step.version, repair),
+          markBunRepair(
+            whole === null ? texts.mayNotStart(name, repair) : texts.stillAt(name, whole, step.version, repair),
+            forcedRepair,
+          ),
         );
         without.add(PRODUCT_PLUGINS[step.id] ?? "");
       } else {
@@ -646,23 +697,18 @@ async function choose(
   say: (text: string) => void,
   questions: Questions | null,
 ): Promise<Selection | null> {
-  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [], asked: false };
+  const chosen: Selection = { products: [], skills: [], installBun: false, bunless: false, missing: [], agreed: false };
   const ask =
     questions === null
       ? null
       : {
-          confirm: async (question: string): Promise<boolean | null> => {
-            chosen.asked = true;
-            return questions.confirm(question);
-          },
-          pick: async (listText: string, items: readonly PickItem[]): Promise<readonly string[] | null> => {
-            chosen.asked = true;
-            return questions.pick(listText, items);
-          },
+          confirm: (question: string): Promise<boolean | null> => questions.confirm(question),
+          pick: (listText: string, items: readonly PickItem[]): Promise<readonly string[] | null> => questions.pick(listText, items),
           close: () => questions.close(),
         };
   /** A stop can come after the last answer and before close(). */
   let late = false;
+  const agreed = new Set<ProductId>();
   try {
     for (const id of PRODUCT_ORDER) {
       const state = facts.products.find((product) => product.id === id) as Facts["products"][number];
@@ -674,6 +720,7 @@ async function choose(
         const answer = await ask.confirm(texts.PRODUCT_QUESTIONS[id]);
         if (answer === null) return null;
         wanted = answer;
+        if (answer) agreed.add(id);
       }
       if (wanted) chosen.products.push(id);
     }
@@ -687,7 +734,10 @@ async function choose(
       const answer = bunAsked === null ? false : await bunAsked.confirm(texts.bunQuestion(facts.bunVersion));
       if (answer === null) return null;
       chosen.installBun = answer;
+      // For a broken Tracker, Continue asks about the repair itself.
+      if (answer && tracker?.kind === "missing") agreed.add("tracker");
       if (!answer) {
+        agreed.delete("tracker");
         chosen.products.splice(chosen.products.indexOf("tracker"), 1);
         const platform = facts.system.platform;
         // Asked for by name, it counts as missing; else it was never asked for.
@@ -721,8 +771,11 @@ async function choose(
         const picked = await pickSkills(list, facts, agents, ask, say);
         if (picked === null) return null;
         chosen.skills.push(...picked);
+        chosen.agreed = picked.length > 0;
       }
     }
+    // A No, or a Yes that fell away with Bun, asks for nothing.
+    chosen.agreed ||= agreed.size > 0;
   } finally {
     // While the terminal is read, Ctrl-C is not a signal.
     late = ask?.close() === "stopped";

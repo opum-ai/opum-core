@@ -604,6 +604,7 @@ runTest("Windows opum add reaches the package manager through the shell-free pat
   expect(recorded.argv).toEqual([
     "install",
     "-g",
+    "--no-force",
     "--ignore-scripts",
     "@opum-ai/tasks@9.9.9",
   ]);

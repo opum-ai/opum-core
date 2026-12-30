@@ -80,6 +80,11 @@ jobs:
             npm install -g --prefix "$RUNNER_TEMP/npm$major" "npm@$major"
           done
 
+      # npm 12 writes its Windows command files in another form than npm 10 and 11.
+      - name: npm 12, for Windows
+        if: runner.os == 'Windows'
+        run: npm install -g --prefix "$RUNNER_TEMP/npm12" npm@12
+
       - name: what every step below runs
         id: ready
         run: |
@@ -110,6 +115,13 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" 2>&1 | tee "$RUNNER_TEMP/logs/checks.log"
 
+      - name: an old Core installed with a real Bun
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          bun="$(dirname "$(command -v bun)")"
+          if [ "$RUNNER_OS" = Windows ]; then bun="$(cygpath -w "$bun")"; fi
+          node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --bun "$bun" --only bun 2>&1 | tee "$RUNNER_TEMP/logs/bun.log"
+
       - name: the scripts on opum.ai are the repository's
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.SOURCE == 'npm' }}
         run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only site 2>&1 | tee "$RUNNER_TEMP/logs/site.log"
@@ -127,6 +139,10 @@ jobs:
               tee "$RUNNER_TEMP/logs/npm$major.log" || failed=1
           done
           exit $failed
+
+      - name: the same update with npm 12, on Windows
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
+        run: node scripts/installer-check/run.mjs $CHECK --claude "$CLAUDE" --only update --npm "$RUNNER_TEMP/npm12" 2>&1 | tee "$RUNNER_TEMP/logs/npm12.log"
 
       - name: which Claude Code is the oldest we name
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && matrix.os == 'ubuntu-24.04' }}
