@@ -211,7 +211,7 @@ test("the clean workflows scan clean, and the prove step's byte pin holds the wh
 
 test("every package-path, attestation and tag rule goes red when its line is mutated", () => {
   const mutations: Array<[string, string, RegExp]> = [
-    ["a build step left running on the candidate path", inJob("package", "candidate", (job) => job.replace("        if: inputs.candidate_run_id == ''\n        shell: bash\n        run: |\n          bun install", "        shell: bash\n        run: |\n          bun install")), /package step 7 keys|package step 7 if/],
+    ["a build step left running on the candidate path", inJob("package", "candidate", (job) => job.replace("        if: inputs.candidate_run_id == ''\n        shell: bash\n        run: |\n          bun install", "        shell: bash\n        run: |\n          bun install")), /package step 8 keys|package step 8 if/],
     ["the candidate path's receipt check replaced by a copy", inJob("package", "candidate", (job) => job.replace("          node scripts/verify-candidate.mjs \\\n", "          cp candidate-dl/opum-ai-core-${VERSION}.tgz release-out/ #\n")), /not byte for byte/],
     ["the release commit no longer given", inJob("package", "candidate", (job) => job.replace("  --sha \"$PROVEN\" \\\n", "")), /not byte for byte/],
     ["the M-on-main check dropped", inJob("package", "candidate", (job) => job.replace("  --head-reachable-from origin/main \\\n", "")), /not byte for byte/],
