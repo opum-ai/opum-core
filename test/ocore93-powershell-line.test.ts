@@ -66,7 +66,7 @@ const LEFT_OUT: readonly string[] = [
   t.dryRun(["npm install -g @opum-ai/tasks@1.0.2"], []), // "Setup would run:"
   "opum: opum add and opum update work with npm and bun, but this opum was installed with pnpm. Nothing was changed. Use pnpm add -g to install @opum-ai/context and @opum-ai/tasks both at the same new version with pnpm.\n", // managerRefusalText
   "To use Opum Context in Claude Code, run (skip this if the plugin is already installed):\nclaude plugin marketplace add opum-ai/opum-marketplace\nclaude plugin install opum-context@opum\n", // printPluginCommands
-  "Opum Core 1.0.4 is out, and you have 1.0.3. opum update doesn't update Core itself. Run:\n  npm install -g @opum-ai/core@latest\n", // coreBehind
+  "Opum Core 1.0.4 is out, and you have 1.0.3. opum update doesn't update Core itself. Run:\n  npm install -g --no-force @opum-ai/core@latest\n", // coreBehind
 ];
 
 test.each(LEFT_OUT.map((text) => [text]))("the rule leaves out: %#", (text) => {

@@ -149,7 +149,7 @@ export function refusedCommand(command: string, env: LookupEnv = {}): string | n
   if (refusedIn === null) return null;
   const known = KNOWN_MODULES.find((module) => module.command === command);
   const next = known
-    ? `install it globally with npm install -g ${known.packageName}, or run it with npx ${known.packageName}.`
+    ? `install it globally with npm install -g --no-force ${known.packageName}, or run it with npx ${known.packageName}.`
     : `install ${command} globally.`;
   return `${command} was found only in ${refusedIn}, and Opum doesn't start programs from there; ${next}`;
 }

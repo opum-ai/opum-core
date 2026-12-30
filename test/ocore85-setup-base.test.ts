@@ -107,13 +107,13 @@ test("2.4, checks and warnings, with npm.cmd on Windows", () => {
       t.newerCore("1.0.4", "1.0.3", "npm", "linux"),
   ).toBe(screen(
     "Tracker was left out, because it needs Bun. To add it later:",
-    "  npm install -g --allow-scripts=bun bun",
+    "  npm install -g --no-force --allow-scripts=bun bun",
     "  opum add tracker",
     "This Opum Core was installed with pnpm, so setup can't install the products itself. Run:",
     "  pnpm add -g @opum-ai/tasks@1.0.2 @opum-ai/context@1.0.2",
     "The earlier commands lore 0.15.1 and quest 0.15.1 are installed. They can stay.",
     "If you update them, update both together:",
-    "  npm install -g @opum-ai/lore@latest @opum-ai/quest@latest",
+    "  npm install -g --no-force @opum-ai/lore@latest @opum-ai/quest@latest",
     "To move a project to Opum Tasks and Opum Context, run in it:",
     "  opum tasks migrate",
     "  opum context migrate",
@@ -122,7 +122,7 @@ test("2.4, checks and warnings, with npm.cmd on Windows", () => {
     '  export PATH="/Users/sam/.npm-global/bin:$PATH"',
     "The marketplace also has rust-skills. Setup has no details about it yet, so it wasn't offered.",
     "Opum Core 1.0.4 is out, and you have 1.0.3. To update it, run:",
-    "  npm install -g @opum-ai/core@latest",
+    "  npm install -g --no-force @opum-ai/core@latest",
     "",
   ));
   for (const text of [t.bunLeftOut("win32"), t.newerCore("1.0.4", "1.0.3", "npm", "win32"), t.npmNotWritable("C:\\n", "win32")])
@@ -152,9 +152,9 @@ test("the stops end with 'Nothing was changed.', and a long skill name keeps one
 });
 
 test("2.9 to 2.11, --dry-run, help and wrong options", () => {
-  expect(t.dryRun(["npm install -g --ignore-scripts @opum-ai/tasks@1.0.2"], ["Opum Tracker 1.0.0"])).toBe(screen(
+  expect(t.dryRun(["npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2"], ["Opum Tracker 1.0.0"])).toBe(screen(
     "Setup would run:",
-    "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+    "  npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2",
     "Already right:",
     "  Opum Tracker 1.0.0",
     "",
@@ -209,7 +209,7 @@ test("the other texts of section 2, word for word", () => {
         "  mkdir -p ~/.npm-global", "  npm config set prefix ~/.npm-global", '  export PATH="$HOME/.npm-global/bin:$PATH"',
         "Add the last line to your shell's profile too, so that it stays.", "This moves the folder for all of npm's global packages.",
         "Or install Node.js with a version manager such as nvm or fnm.", "Then install Opum Core there, and run the Opum command again:",
-        "  npm install -g @opum-ai/core",
+        "  npm install -g --no-force @opum-ai/core",
       ),
     ],
     [
@@ -219,7 +219,7 @@ test("the other texts of section 2, word for word", () => {
         '  npm.cmd config set prefix "$HOME\\npm-global"', '  $env:Path = "$HOME\\npm-global;$env:Path"',
         "Add that folder to Path in the Windows settings too, so that it stays.", "This moves the folder for all of npm's global packages.",
         "Or install Node.js with a version manager such as nvm or fnm.", "Then install Opum Core there, and run the Opum command again:",
-        "  npm.cmd install -g @opum-ai/core",
+        "  npm.cmd install -g --no-force @opum-ai/core",
       ),
     ],
     [

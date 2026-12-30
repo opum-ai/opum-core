@@ -109,7 +109,7 @@ test("the 0.0.0 stub is refused with exit 6 before any install, and 1.0.0 still 
   const ok = io();
   const good = deps({ latest: { [TASKS]: { version: "1.0.0" } } });
   expect(addModule("tasks", ok, good)).toBe(0);
-  expect(good.runs).toEqual([{ manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TASKS}@1.0.0`] }]);
+  expect(good.runs).toEqual([{ manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TASKS}@1.0.0`] }]);
 });
 
 test("a deprecated version is refused with exit 6 before any install, and a current one installs", () => {
@@ -123,7 +123,7 @@ test("a deprecated version is refused with exit 6 before any install, and a curr
   const ok = io();
   const current = deps({ latest: { [TASKS]: { version: "1.2.3" } } });
   expect(addModule("tasks", ok, current)).toBe(0);
-  expect(current.runs).toEqual([{ manager: "npm", args: ["install", "-g", "--ignore-scripts", `${TASKS}@1.2.3`] }]);
+  expect(current.runs).toEqual([{ manager: "npm", args: ["install", "-g", "--no-force", "--ignore-scripts", `${TASKS}@1.2.3`] }]);
 });
 
 test("the pair-mate's exact version is still taken, and the floor and deprecation apply to it too", () => {

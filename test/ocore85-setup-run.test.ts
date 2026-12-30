@@ -258,7 +258,7 @@ test("S7: --yes installs the products and their plugins, and leaves Tracker out 
     "run opum setup --agents claude (or codex), or opum setup --no-agents.",
     "",
     "Tracker was left out, because it needs Bun.",
-    "  npm install -g --allow-scripts=bun bun",
+    "  npm install -g --no-force --allow-scripts=bun bun",
     "  opum add tracker",
     "Installing Opum Tasks ...            1.0.2",
     "Installing Opum Context ...          1.0.2",
@@ -322,8 +322,8 @@ test("2.9: --dry-run shows the commands and what is right, and starts nothing", 
     "",
     "Checking this computer ...",
     "Setup would run:",
-    "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
-    "  npm install -g --ignore-scripts @opum-ai/context@1.0.2",
+    "  npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2",
+    "  npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2",
     "  claude add marketplace",
     "  claude add opum-tasks",
     "  claude add opum-context",
@@ -352,7 +352,7 @@ test("Ctrl-C ends with 130 and says what is done", async () => {
   expect(asking.out).toEndWith(t.stoppedAtQuestion("1.0.3"));
   const installing = await setup(["--yes"], { installs: { [PACKAGES.context]: "stopped" }, halfway: [PACKAGES.context], agents: [CLAUDE] });
   expect([installing.code, installing.actions]).toEqual([130, []]);
-  expect(installing.out).toEndWith(t.stoppedBroken(["Opum Core 1.0.3", "Tasks"], "Opum Context", "npm install -g --ignore-scripts @opum-ai/context@1.0.2"));
+  expect(installing.out).toEndWith(t.stoppedBroken(["Opum Core 1.0.3", "Tasks"], "Opum Context", "npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2"));
   const plugin = await setup(["--yes"], { actions: { "opum-tasks": { kind: "stopped" } }, agents: [CLAUDE] });
   expect(plugin.code).toBe(130);
   expect(plugin.actions).toEqual(["claude marketplace", "claude opum-tasks"]);
@@ -444,15 +444,15 @@ test("--dry-run starts with its title, and Bun is installed with npm whatever ow
     "",
     "Checking this computer ...",
     "Tracker was left out, because it needs Bun.",
-    "  npm install -g --allow-scripts=bun bun",
+    "  npm install -g --no-force --allow-scripts=bun bun",
     "  opum add tracker",
     "Setup would run:",
-    "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
-    "  npm install -g --ignore-scripts @opum-ai/context@1.0.2",
+    "  npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2",
+    "  npm install -g --no-force --ignore-scripts @opum-ai/context@1.0.2",
   ));
   const world: World = { manager: { ok: true, manager: "bun" }, bun: "1.2.0", terminal: true };
   const shown = await setup(["--dry-run"], world);
-  expect(shown.out).toContain("  npm install -g --allow-scripts=bun bun\n  bun add -g");
+  expect(shown.out).toContain("  npm install -g --no-force --allow-scripts=bun bun\n  bun add -g");
   const run = await setup([], world);
   expect(run.managers).toEqual(["bun", "bun", "npm", "bun"]);
 });
@@ -462,7 +462,7 @@ test("another tool's commands name exact versions, under the rules of opum add",
   const run = await setup(["--yes"], { manager });
   expect(run.out).toContain("    pnpm add -g @opum-ai/tasks@1.0.2\n");
   expect(run.out).toContain(
-    "Tracker was left out, because it needs Bun.\n  npm install -g --allow-scripts=bun bun\n  pnpm add -g @opum-ai/tracker@1.0.2\n",
+    "Tracker was left out, because it needs Bun.\n  npm install -g --no-force --allow-scripts=bun bun\n  pnpm add -g @opum-ai/tracker@1.0.2\n",
   );
   expect(run.out).not.toContain("opum add tracker");
   for (const info of [at("0.9.0"), { version: "1.0.2", deprecated: true }, null]) {
@@ -613,7 +613,7 @@ test("an install: the first press and the long wait are said, and a second press
     "Stopped.",
     "Installed: Opum Core 1.0.3.",
     "Opum Tasks may not start now. To repair it, run:",
-    "  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+    "  npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2",
     "To go on, run: opum setup",
   ));
   // npm got through although it was asked to stop: the product counts, and nothing new starts.
@@ -657,7 +657,7 @@ test("after a stop, the repair command is shown only when the product is not all
   // A first install that npm rolled back completely left nothing to repair.
   const undone = await setup(["--yes"], { installs: stop.installs, ended: { status: 1, ending: "own" } });
   expect(undone.out).toEndWith(t.stoppedWhileInstalling(["Opum Core 1.0.3"], null));
-  const repair = "Opum Tasks may not start now. To repair it, run:\n  npm install -g --ignore-scripts @opum-ai/tasks@1.0.2\n";
+  const repair = "Opum Tasks may not start now. To repair it, run:\n  npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2\n";
   // Ended by itself, as after a Ctrl-C that reached npm directly, and yet incomplete.
   const broken = await setup(["--yes"], { ...stop, ended: { status: 1, ending: "own" } });
   expect([broken.code, broken.out.includes(repair)]).toEqual([130, true]);
@@ -799,8 +799,11 @@ test("a product that is not all there is installed again, without a product ques
   expect(run.out).toContain("Installed: Tasks.\n");
   expect(run.out).not.toContain(t.alreadyInstalled("tasks", "1.0.2"));
   // Its folder alone, without a manifest, is the same: not a question either.
-  const bare = await setup([], { terminal: true, halfway: [PACKAGES.tasks], answers: [false, false] });
-  expect([bare.installs, bare.asked]).toEqual([["@opum-ai/tasks@1.0.2"], [t.PRODUCT_QUESTIONS.context, t.PRODUCT_QUESTIONS.tracker]]);
+  const bare = await setup([], { terminal: true, halfway: [PACKAGES.tasks], answers: [false, false, true] });
+  expect([bare.installs, bare.asked]).toEqual([
+    ["@opum-ai/tasks@1.0.2"],
+    [t.PRODUCT_QUESTIONS.context, t.PRODUCT_QUESTIONS.tracker, t.CONTINUE],
+  ]);
 });
 
 test("the wait for npm or Bun names the open window on Windows only", () => {
@@ -907,19 +910,19 @@ test("another version after a done install is never Installed, and its plugins a
   expect(run.out).toContain(screen(
     "Not installed:",
     "  Opum Tasks: is still 1.0.0, not 1.0.2. To repair it, run:",
-    "    npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+    "    npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2",
   ));
   expect(run.out).not.toContain("Installed: Tasks");
   expect(run.out).toContain("Installed: Context.\n");
 });
 
 test("a global folder that can't be read any more: may not start, never Installed", async () => {
-  const run = await setup(["--yes"], { globalRoot: null });
+  const run = await setup(["--yes"], { wholeVersion: () => null });
   expect([run.code, run.installs]).toEqual([6, BOTH]);
   expect(run.out).toContain(screen(
     "Not installed:",
     "  Opum Tasks: may not start now. To repair it, run:",
-    "    npm install -g --ignore-scripts @opum-ai/tasks@1.0.2",
+    "    npm install -g --no-force --ignore-scripts @opum-ai/tasks@1.0.2",
   ));
   expect(run.out).not.toContain("Installed: Tasks");
 });
@@ -999,7 +1002,7 @@ test("a plugin that failed in an agent older than the marketplace asks for says 
   expect(codex.out).toContain(screen(
     "Not installed:",
     `  opum-tasks in Codex: it needs Codex 999.0.0 or newer; you have ${CODEX.version}. To update, if you installed Codex with npm:`,
-    "    npm install -g @openai/codex@latest",
+    "    npm install -g --no-force @openai/codex@latest",
     "  Then try again:",
     "    codex add opum-tasks",
   ));
@@ -1281,6 +1284,9 @@ test("No at Continue leaves a product and its plugin out together; without an ea
     answers: [false],
   });
   expect([only.code, only.installs, only.actions, only.asked]).toEqual([0, [], [], [t.CONTINUE]]);
+  expect(only.out).toContain(
+    t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"),
+  );
   expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
 });
 

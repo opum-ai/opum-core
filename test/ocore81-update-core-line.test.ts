@@ -16,7 +16,7 @@ const CORE = "@opum-ai/core";
 const CONTEXT = "@opum-ai/context";
 const TASKS = "@opum-ai/tasks";
 
-const lines = (latest: string, current: string, command = "npm install -g") =>
+const lines = (latest: string, current: string, command = "npm install -g --no-force") =>
   `Opum Core ${latest} is out, and you have ${current}. opum update doesn't update Core itself. Run:\n` +
   `  ${command} @opum-ai/core@latest\n`;
 
@@ -62,8 +62,8 @@ const at = (version: string, deprecated = false): VersionInfo => ({ version, dep
 const PAIR = { [CONTEXT]: at("1.0.2"), [TASKS]: at("1.0.2") };
 test("a newer Core is named after the normal output, with the manager's command, and is not installed", () => {
   for (const [manager, platform, command] of [
-    ["npm", "linux", "npm install -g"],
-    ["npm", "win32", "npm.cmd install -g"],
+    ["npm", "linux", "npm install -g --no-force"],
+    ["npm", "win32", "npm.cmd install -g --no-force"],
     ["bun", "linux", "bun add -g"],
     ["bun", "win32", "bun add -g"],
   ] as const) {
@@ -156,7 +156,7 @@ test("planAdd finds the version or refuses it, and installs nothing", () => {
     product: KNOWN_MODULES.find((module) => module.id === "tasks")!,
     manager: "npm",
     version: "1.0.1",
-    args: ["install", "-g", "--ignore-scripts", `${TASKS}@1.0.1`],
+    args: ["install", "-g", "--no-force", "--ignore-scripts", `${TASKS}@1.0.1`],
   });
   expect(out.state).toEqual({ out: "", err: "" });
   const bad = fake({}, { [TASKS]: at("1.0.2", true) });

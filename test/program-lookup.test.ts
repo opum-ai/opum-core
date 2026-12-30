@@ -88,7 +88,7 @@ function refusal(name: string, folder: string): string {
 }
 
 function moduleRefusal(id: string, folder: string): string {
-  return `opum-${id} was found only in ${folder}, and Opum doesn't start programs from there; install it globally with npm install -g @opum-ai/${id}, or run it with npx @opum-ai/${id}.`;
+  return `opum-${id} was found only in ${folder}, and Opum doesn't start programs from there; install it globally with npm install -g --no-force @opum-ai/${id}, or run it with npx @opum-ai/${id}.`;
 }
 
 /** A package in `node_modules/@opum-ai`, with one command. */
