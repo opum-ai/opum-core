@@ -595,6 +595,9 @@ async function update(what, versions, kept = false) {
   holds(`${what}: the script replaces the older Core`, done.out, `Replacing Opum Core ${wanted.core}`);
   const afterScript = await installed(at);
   same(`${what}: Core after the script`, afterScript.core, CORE_UNDER, done.out);
+  // The proof that npm 12 wrote the files that the update has to recognise.
+  if (WINDOWS && value("--npm"))
+    holds(`${what}: npm 12's form of the command file`, readFileSync(join(at.prefix, "opum-tasks"), "utf8"), "PROG_EXE=");
   const updated = await run(at, "opum", ["update"]);
   same(`${what}: exit code of opum update`, updated.code, 0, updated.out);
   const afterUpdate = await installed(at);
@@ -839,7 +842,7 @@ try {
       report(false, `${name} ran to its end`, error.message, error.stack);
     }
     const ran = checks - before;
-    const wanted = expectedChecks(name, { shells: SHELLS.length, products: PRODUCTS.split(",").length, windows: WINDOWS });
+    const wanted = expectedChecks(name, { shells: SHELLS.length, products: PRODUCTS.split(",").length, windows: WINDOWS, npm12: WINDOWS && Boolean(value("--npm")) });
     scenarioChecks += ran;
     scenarioExpected += wanted;
     report(ranAsExpected(ran, wanted), `${name}: checks run`, `got ${ran}, expected ${wanted}`);
