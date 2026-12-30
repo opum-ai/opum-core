@@ -310,7 +310,7 @@ Lists are separated by commas: --products tasks,context
             if ($item.Length -gt 100000) { return $false }
             $content = [IO.File]::ReadAllText($path)
         } catch { return $false }
-        Test-NpmShimContent $kind $content $commandFolder $coreFolder
+        Test-NpmShimContent -kind $kind -text $content -commandFolder $commandFolder -coreFolder $coreFolder
     }
     # The opum in a folder, by its full path.
     function Get-CommandFile([string]$folder, [string[]]$files) {
@@ -543,7 +543,7 @@ Lists are separated by commas: --products tasks,context
                     @('opum.ps1', 'ps1')
                 )) {
                     $shim = Join-Path $commandFolder $part[0]
-                    if (-not (Test-NpmShim $shim $part[1] $commandFolder $core)) {
+                    if (-not (Test-NpmShim -path $shim -kind $part[1] -commandFolder $commandFolder -coreFolder $core)) {
                         Write-Host ($text.ForeignNpm -f $shim)
                         return Complete-Install 1
                     }

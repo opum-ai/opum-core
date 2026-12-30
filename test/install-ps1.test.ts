@@ -57,7 +57,9 @@ test("both install scripts know the options src/setup lists, and print its help"
   expect(missing).toEqual([]);
 });
 
-/** npm's own three command files, as npm 10 and npm 12 write them for Core. */
+/** npm writes its .cmd file with Windows line ends, the other two without. */
+const crlf = (text: string) => text.replaceAll("\n", "\r\n");
+/** npm's own three command files for Core, word for word as npm 10.9.4 and npm 12.2.3 write them. */
 const NPM_SHIMS = {
   "10": {
     sh: `#!/bin/sh
@@ -73,11 +75,11 @@ esac
 
 if [ -x "$basedir/node" ]; then
   exec "$basedir/node"  "$basedir/node_modules/@opum-ai/core/bin/opum.cjs" "$@"
-else
+else 
   exec node  "$basedir/node_modules/@opum-ai/core/bin/opum.cjs" "$@"
 fi
 `,
-    cmd: `@ECHO off
+    cmd: crlf(`@ECHO off
 GOTO start
 :find_dp0
 SET dp0=%~dp0
@@ -94,7 +96,7 @@ IF EXIST "%dp0%\\node.exe" (
 )
 
 endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@opum-ai\\core\\bin\\opum.cjs" %*
-`,
+`),
     ps1: `#!/usr/bin/env pwsh
 $basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent
 
@@ -128,17 +130,39 @@ exit $ret
   "12": {
     sh: `#!/bin/sh
 basedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")
-basedir_win="$(echo "$basedir" | sed -e 's,/,\\\\,g')"
+basedir_win="$basedir"
 
-if [ -x "$basedir/node.exe" ]; then
-  PROG_EXE="$basedir/node.exe"
-else
-  PROG_EXE="node"
+case \`uname -a\` in
+  *CYGWIN*|*MINGW*|*MSYS*)
+    if command -v cygpath > /dev/null 2>&1; then
+      basedir_win=\`cygpath -w "$basedir"\`
+    fi
+  ;;
+  *WSL2*)
+    if command -v wslpath > /dev/null 2>&1; then
+      basedir_win="$(wslpath -w "$basedir" 2> /dev/null)"
+      if [ $? -ne 0 ] || [ -z "$basedir_win" ]; then
+        echo "Error: wslpath failed to convert path. WSL environment may be misconfigured." >&2
+        exit 1
+      fi
+    fi
+  ;;
+esac
+
+PROG_EXE="$basedir/node.exe"
+if ! [ -x "$PROG_EXE" ]; then
+  PROG_EXE="$basedir/node"
+  if ! [ -x "$PROG_EXE" ]; then
+    PROG_EXE=node
+    if ! [ -x "$PROG_EXE" ]; then
+      PROG_EXE=node.exe
+    fi
+  fi
 fi
 
-exec "$PROG_EXE" "$basedir_win/node_modules/@opum-ai/core/bin/opum.cjs" "$@"
+exec "$PROG_EXE"  "$basedir_win/node_modules/@opum-ai/core/bin/opum.cjs" "$@"
 `,
-    cmd: `@ECHO off
+    cmd: crlf(`@ECHO off
 GOTO start
 :find_dp0
 SET dp0=%~dp0
@@ -151,11 +175,10 @@ IF EXIST "%dp0%\\node.exe" (
   SET "_prog=%dp0%\\node.exe"
 ) ELSE (
   SET "_prog=node"
-  SET PATHEXT=%PATHEXT:;.JS;=;%
 )
 
-endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@opum-ai\\core\\bin\\opum.cjs" %*
-`,
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\node_modules\\@opum-ai\\core\\bin\\opum.cjs" %*
+`),
     ps1: `#!/usr/bin/env pwsh
 $basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent
 
@@ -400,10 +423,13 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
   const add = (dir: string, tool: string) => {
     // Found from the file's own folder, as cmd.exe reads a .cmd file in the console's code page.
     const stub = relative(dir, join(base, "stub.cjs"));
-    const run = `"${process.execPath}" ${windows ? `"%~dp0${stub}"` : `"\${0%/*}/${stub}"`} ${tool}`;
+    const run = `"${process.execPath}" ${windows ? `"%dp0%${stub}"` : `"\${0%/*}/${stub}"`} ${tool}`;
     // npm is looked up as npm.cmd on every system.
     const file = join(dir, tool === "npm" ? "npm.cmd" : windows ? `${tool}.cmd` : tool);
-    writeFileSync(file, windows ? `@${run} %*\r\n` : `#!/bin/sh\nexec ${run} "$@"\n`);
+    // npm's opum.cmd starts "node" in quotes from PATH; %~dp0 then names the wrong folder,
+    // except in a subroutine. npm's own files do the same.
+    const start = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET \"dp0=%~dp0\"\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n";
+    writeFileSync(file, windows ? `${start}${run} %*\r\n` : `#!/bin/sh\nexec ${run} "$@"\n`);
     chmodSync(file, 0o755);
   };
   for (const tool of tools) add(bin, tool);
@@ -479,7 +505,7 @@ function world({ tools = ["node", "git", "npm"], env = {}, installed, owner, rea
       const formVersion = shims ?? "10";
       const formPreamble = npmLayout ? testPreamble(base, coreEntry) : "";
       const form = foreign.name === "opum" ? NPM_SHIMS[formVersion].sh : foreign.name === "opum.cmd" ? formPreamble + NPM_SHIMS[formVersion].cmd : NPM_SHIMS[formVersion].ps1;
-      writeFileSync(target, form.replaceAll("@opum-ai/core", "@opum-ai/other"));
+      writeFileSync(target, form.replace(/@opum-ai([\\/])core/g, "@opum-ai$1other"));
       chmodSync(target, 0o755);
     } else if (foreign.kind === "link") {
       const dest = join(base, "elsewhere.cjs");
@@ -1180,7 +1206,7 @@ describe.skipIf(!enabled)("install.ps1 in PowerShell", () => {
         const formVersion = setup.shims ?? "10";
         const formPreamble = testPreamble(base, join(r.prefix, "node_modules", "@opum-ai", "core", "bin", "opum.cjs"));
         const form = shim === "opum" ? NPM_SHIMS[formVersion].sh : shim === "opum.cmd" ? formPreamble + NPM_SHIMS[formVersion].cmd : NPM_SHIMS[formVersion].ps1;
-        expect(readFileSync(path, "utf8")).toBe(form.replaceAll("@opum-ai/core", "@opum-ai/other"));
+        expect(readFileSync(path, "utf8")).toBe(form.replace(/@opum-ai([\\/])core/g, "@opum-ai$1other"));
       } else if (kind === "folder") {
         expect(lstatSync(path).isDirectory()).toBe(true);
         expect(readFileSync(join(path, "keep"), "utf8")).toBe("keep");
