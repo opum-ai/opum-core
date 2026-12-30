@@ -252,19 +252,36 @@ async function checkAndInstall(
       const late = questions.close() === "stopped";
       if (answer === null || late) return stoppedEarly();
       if (!answer) {
-        if (forcedSteps.length > 0) {
-          // The repairs with Bun are left out; everything else goes on.
+        // The repairs with Bun are left out and the other steps go on when an
+        // earlier question covered them (OCORE-95). Without one, Continue was
+        // the only question the person got, and No ends everything.
+        if (forcedSteps.length > 0 && chosen.asked) {
           for (const step of forcedSteps)
             chosen.missing.push(
               texts.notInstalled(`Opum ${texts.PRODUCT_NAMES[step.id]}`, texts.bunRepairLeftOut, `bun ${step.args.join(" ")}`),
             );
           const dropped = new Set<Step>(forcedSteps);
+          // The plugin of a left-out product isn't installed either, as after
+          // a failed install; an agent's marketplace step goes too when no
+          // plugin step of that agent is left.
+          const names = new Set(forcedSteps.flatMap((step) => (PRODUCT_PLUGINS[step.id] === undefined ? [] : [PRODUCT_PLUGINS[step.id] as string])));
+          for (const step of plan.steps)
+            if (step.kind === "agent" && step.action.kind === "plugin" && names.has(step.action.name)) dropped.add(step);
+          for (const step of plan.steps)
+            if (
+              step.kind === "agent" &&
+              step.action.kind === "marketplace" &&
+              !plan.steps.some((later) => later.kind === "agent" && later.agent === step.agent && later.action.kind === "plugin" && !dropped.has(later))
+            )
+              dropped.add(step);
           plan = { ...plan, steps: plan.steps.filter((step) => !dropped.has(step)) };
           if (plan.steps.length === 0) {
+            if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
             say(texts.NOTHING_CHANGED);
             return exitCodes.success;
           }
         } else {
+          if (chosen.missing.length > 0) say(texts.NOT_INSTALLED + chosen.missing.join(""));
           say(texts.NOTHING_CHANGED);
           return exitCodes.success;
         }
@@ -436,6 +453,8 @@ function thereOrChosen(options: SetupOptions, facts: Facts, id: ProductId): bool
 function changeableAgents(facts: Facts, agents: readonly AgentId[], options: SetupOptions): readonly AgentId[] {
   if (options.agents !== null || agents.length === 0) return [];
   const wanted = new Set(PRODUCT_ORDER.filter((id) => thereOrChosen(options, facts, id)).flatMap((id) => PRODUCT_PLUGINS[id] ?? []));
+  // With no plugin wanted, nothing changes in an agent, so none is named.
+  if (wanted.size === 0) return [];
   return agents.filter((id) => {
     const state = facts.states[id] ?? null;
     if (state?.marketplace === "elsewhere" || state?.marketplace === "unreadable") return false;
@@ -528,8 +547,16 @@ async function installPlugins(
           if (result.kind === "no-marketplace") {
             // The add didn't take and the list still shows no marketplace of
             // ours: no plugin is asked for, and each is not installed, with
-            // the add command first (OCORE-95).
-            const why = result.timedOut ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries);
+            // the add command first (OCORE-95). An agent older than the
+            // marketplace asks for is named by its version, as for a plugin.
+            const old = result.timedOut ? null : await tooOld(id, agent.version);
+            // `tooOld` can read the list of skills, which takes seconds: a
+            // stop in that time is not lost, even when this was the last step.
+            if (!result.timedOut && (await signalled())) {
+              stopped ??= { underWay: null };
+              return;
+            }
+            const why = old ?? (result.timedOut ? texts.noAnswer(PLUGIN_MINUTES, result.tries) : texts.agentFailed(id, result.tries));
             const add = `${again}\n    `;
             for (const later of steps.slice(at + 1))
               if (later.action.kind === "plugin")

@@ -943,6 +943,29 @@ test("no marketplace after a failed add: no plugin is asked for, each is named",
   }
 });
 
+test("a failed marketplace add in an agent older than the marketplace asks for is named by version", async () => {
+  const skills = { ...SKILLS, oldest: { claude: "2.1.400" } };
+  const run = await setup(["--yes"], { agents: [CLAUDE], actions: { marketplace: { kind: "no-marketplace", timedOut: false, tries: 2 } }, skills });
+  expect([run.code, run.actions]).toEqual([6, ["claude marketplace"]]);
+  expect(run.out).toContain(screen(
+    "Not installed:",
+    "  opum-tasks in Claude Code: it needs Claude Code 2.1.400 or newer; you have 2.1.358. To update:",
+    "    claude update",
+    "  Then try again:",
+    "    claude add marketplace",
+    "    claude add opum-tasks",
+    "  opum-context in Claude Code: it needs Claude Code 2.1.400 or newer; you have 2.1.358. To update:",
+    "    claude update",
+    "  Then try again:",
+    "    claude add marketplace",
+    "    claude add opum-context",
+  ));
+  // A timeout keeps the ordinary reason: there is no answer to compare with.
+  const slow = await setup(["--yes"], { agents: [CLAUDE], actions: { marketplace: { kind: "no-marketplace", timedOut: true, tries: 2 } }, skills });
+  expect(slow.out).toContain("  opum-tasks in Claude Code: no answer after 3 minutes, tried twice. To try again:");
+  expect(slow.out).not.toContain("or newer");
+});
+
 test("another opum first in PATH is named; this Core by any way is not", async () => {
   const other = t.wrap(t.otherOpumFirst("1.0.3", "/old/bin/bun", "/g/bin"));
   for (const opum of ["0.9.0", null]) expect((await setup(["--yes"], { opum })).out).toContain(other);
@@ -1148,6 +1171,13 @@ test("the line names the agents setup will change, and only where something can 
   expect(asked.out).toContain(`Core      1.0.3\n\n${LINE_ONE}\n`);
 });
 
+test("with only Tracker chosen there is no plugin, so no agent is named", async () => {
+  const run = await setup(["--yes", "--products", "tracker"], { installed: { [PACKAGES.tracker]: "1.0.2" }, agents: [CLAUDE] });
+  expect([run.code, run.installs, run.actions]).toEqual([0, [], []]);
+  expect(run.out).not.toContain("Setup also adds");
+  expect(run.out).toContain("Done. Nothing had to be changed.");
+});
+
 test("Continue is asked once right before changes no one asked about; No changes nothing", async () => {
   const states = { claude: { marketplace: "added" as const, plugins: ["opum-tasks"] } };
   const argv = ["--products", "tasks,context,tracker", "--skills", "none"];
@@ -1202,6 +1232,54 @@ test("a repair with Bun says the sentence and asks once; No leaves it out and go
   // --dry-run: the sentence stands under the step.
   const dry = await setup(["--dry-run", "--products", "tasks"], { manager: BUN, installed: { [PACKAGES.context]: "1.0.2" }, halfway: [PACKAGES.tasks] });
   expect(dry.out).toContain(`  bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2\n${t.bunForceUnderStep()}\n`);
+});
+
+test("No at Continue leaves a product and its plugin out together; without an earlier question it ends everything", async () => {
+  // Claude Code is there and has neither plugin.
+  const states = { claude: { marketplace: "missing" as const, plugins: [] } };
+  // A product question came before (Context was asked for): the other steps go
+  // on, but neither the repair of Tasks nor its plugin is installed.
+  const asked = await setup([], {
+    terminal: true,
+    manager: BUN,
+    installed: { [PACKAGES.tracker]: "1.0.2" },
+    halfway: [PACKAGES.tasks],
+    states,
+    agents: [CLAUDE],
+    answers: [true, false],
+  });
+  expect([asked.code, asked.installs, asked.actions]).toEqual([6, ["@opum-ai/context@1.0.2"], ["claude marketplace", "claude opum-context"]]);
+  expect(asked.out).toContain(t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"));
+  // Nothing was asked before (all products are there): No at the one Continue
+  // question ends everything, in no agent either.
+  const only = await setup(["--products", "tasks,context,tracker", "--skills", "none"], {
+    terminal: true,
+    manager: BUN,
+    installed: ALL,
+    halfway: [PACKAGES.tasks],
+    states,
+    agents: [CLAUDE],
+    answers: [false],
+  });
+  expect([only.code, only.installs, only.actions, only.asked]).toEqual([0, [], [], [t.CONTINUE]]);
+  expect(only.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
+});
+
+test("No with nothing left to do still lists what isn't installed", async () => {
+  // Context was refused in its question, so the person was asked; No to the
+  // repair of Tasks leaves no step, and the left-out product is named.
+  const run = await setup([], {
+    terminal: true,
+    manager: BUN,
+    installed: { [PACKAGES.tracker]: "1.0.2" },
+    halfway: [PACKAGES.tasks],
+    states: { claude: { marketplace: "added" as const, plugins: ["opum-tasks", "opum-context"] } },
+    agents: [CLAUDE],
+    answers: [false, false],
+  });
+  expect([run.code, run.installs, run.actions]).toEqual([0, [], []]);
+  expect(run.out).toContain(t.notInstalled("Opum Tasks", t.bunRepairLeftOut, "bun add -g --ignore-scripts --force @opum-ai/tasks@1.0.2"));
+  expect(run.out).toEndWith(`\n${t.wrap(t.NOTHING_CHANGED)}`);
 });
 
 test("an agent too old for its marketplaces is named by version, not by the unreadable list", async () => {

@@ -171,13 +171,17 @@ posixTest("npm gets npm_config_force=false for every install Core starts, whatev
   mkdirSync(home);
   mkdirSync(binDir);
   const said = join(base, "force-said");
-  writeFileSync(join(binDir, "npm"), `#!/bin/sh\necho "$npm_config_force" >> ${said}\n`);
+  // The stand-in also says when the other spelling is there at all: npm reads
+  // NPM_CONFIG_FORCE too, and a person's "true" there must not overwrite ours.
+  writeFileSync(join(binDir, "npm"), `#!/bin/sh\necho "$npm_config_force" >> ${said}\n[ -z "\${NPM_CONFIG_FORCE+x}" ] || echo "npm got NPM_CONFIG_FORCE" >> ${said}\n`);
   chmodSync(join(binDir, "npm"), 0o755);
   writeFileSync(join(binDir, "bun"), `#!/bin/sh\necho "bun sees $npm_config_force" >> ${said}\n`);
   chmodSync(join(binDir, "bun"), 0o755);
   const env = { packageRoot: base, path: [binDir, "/bin"].join(delimiter), startFolder: base, home };
   const saved = process.env.npm_config_force;
+  const savedUpper = process.env.NPM_CONFIG_FORCE;
   process.env.npm_config_force = "true"; // the person's setting must not win
+  process.env.NPM_CONFIG_FORCE = "true"; // nor the other spelling of it
   try {
     const setup = await realSetupDeps(base, env).prepareInstall("npm", ["install", "-g", "x@1.0.0"], {})();
     expect(setup).toMatchObject({ outcome: "done" });
@@ -189,7 +193,10 @@ posixTest("npm gets npm_config_force=false for every install Core starts, whatev
   } finally {
     if (saved === undefined) delete process.env.npm_config_force;
     else process.env.npm_config_force = saved;
+    if (savedUpper === undefined) delete process.env.NPM_CONFIG_FORCE;
+    else process.env.NPM_CONFIG_FORCE = savedUpper;
   }
-  // npm got "false" over the person's "true"; a bun install is left as it is.
+  // npm got "false" over the person's "true", and no NPM_CONFIG_FORCE at all;
+  // a bun install is left as it is.
   expect(readFileSync(said, "utf8").trim().split("\n")).toEqual(["false", "false", "false", "bun sees true"]);
 });
