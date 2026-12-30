@@ -9,6 +9,7 @@ import {
   coreVersionAgrees,
   expectedChecks,
   mainSkillLoaded,
+  plainCommandRefused,
   pluginState,
   productVersionAgrees,
   ranAsExpected,
@@ -66,6 +67,14 @@ test("a product's printed answer must contain the published version, never empty
   assert.equal(productVersionAgrees("1.0.2", ""), false);
 });
 
+test("with the settings Windows ships, a bare opum --version never prints the version", () => {
+  const refused = "opum : File C:\\Users\\a\\prefix\\opum.ps1 cannot be loaded because running scripts is disabled on this system.\n";
+  assert.equal(plainCommandRefused("1.0.3", refused), true);
+  assert.equal(plainCommandRefused("1.0.3", ""), true);
+  assert.equal(plainCommandRefused("1.0.3", "1.0.3\n"), false);
+  assert.equal(plainCommandRefused("1.0.3", "Opum Core 1.0.3"), false);
+});
+
 test("the expected checks follow the scenario's shape: shells, products, agents", () => {
   assert.equal(expectedChecks("yes", { shells: 2, products: 2 }), 54);
   assert.equal(expectedChecks("yes", { shells: 1, products: 2 }), 32);
@@ -76,6 +85,8 @@ test("the expected checks follow the scenario's shape: shells, products, agents"
   assert.equal(expectedChecks("tracker", { shells: 1, products: 2 }), 9);
   assert.equal(expectedChecks("broken", { shells: 1, products: 2 }), 12);
   assert.equal(expectedChecks("site", { shells: 1, products: 2 }), 4);
+  assert.equal(expectedChecks("settings", { shells: 2, products: 2, windows: true }), 9);
+  assert.equal(expectedChecks("settings", { shells: 2, products: 2, windows: false }), 0);
   assert.equal(expectedChecks("no such scenario", { shells: 1, products: 2 }), 0);
 });
 

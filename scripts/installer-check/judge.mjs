@@ -47,13 +47,18 @@ export function productVersionAgrees(expected, printed) {
   return typeof printed === "string" && printed.trim() !== "" && printed.includes(expected);
 }
 
+/** With the settings Windows ships, a bare `opum --version` never prints the version. */
+export function plainCommandRefused(expected, printed) {
+  return typeof printed === "string" && !printed.includes(expected);
+}
+
 /**
  * The checks one scenario must run, counted from its shape: how many times
  * `same`, `holds` and `report` are called when every step runs to its end. It
  * depends on the number of shells, products and agents, so a scenario that
  * silently skips checks fails the comparison at its end.
  */
-export function expectedChecks(name, { shells, products }) {
+export function expectedChecks(name, { shells, products, windows }) {
   const listedPerAgent = 1 + 2 * products; // exit code, and per product: its state and its files
   const works = 2 + 2 * products; // per command: exit code and the printed version
   const doneWords = 3 + products; // "Done.", each product named, and no failure words
@@ -74,6 +79,8 @@ export function expectedChecks(name, { shells, products }) {
       return 12;
     case "site":
       return 4;
+    case "settings": // Windows only: per shell, opum.cmd (exit code, version), npm.cmd, and the control
+      return windows ? 1 + shells * 4 : 0;
     default:
       return 0;
   }
